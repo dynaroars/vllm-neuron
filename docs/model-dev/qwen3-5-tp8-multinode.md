@@ -19,10 +19,28 @@ per-rank memory is unchanged from the recorded run (6.79 GiB of weights,
 
 ## The answer
 
-**Inter-node Neuron collectives do not work on `trn2.3xlarge`.** TP=8 across
-two of these instances cannot be made to work by configuration, and the
-blocker is below vLLM, below `vllm-neuron`, and below `torch-neuronx`. It is
-in the Neuron collectives library.
+**EFA does not carry traffic between these instances at all.** TP=8 across two
+of them cannot be made to work, and the blocker is below vLLM, below
+`vllm-neuron`, below `torch-neuronx`, and below the Neuron collectives
+library: it is the fabric itself.
+
+> ### Correction
+>
+> An earlier revision of this note concluded that the root cause was a missing
+> device-to-NIC entry in `libnccom`. **That was wrong**, and the error is worth
+> understanding because it was a reasonable-looking inference from real
+> evidence.
+>
+> `libnccom` really does fail its NIC lookup on this platform, and that error
+> really is logged first, so it reads like the head of the causal chain. But
+> every test that produced it had `libnccom` in the path. Taking it out --
+> an 80-line libfabric program with no MPI, no Neuron and no collectives
+> library -- shows the same failure. So the NIC-table gap cannot be *the*
+> cause: something below it is already broken.
+>
+> The general lesson: the first error in a log is not the same as the first
+> error in the system, and a shared component across all your tests is a
+> shared blind spot. The fix was to find a test that removed it.
 
 The failure is always the same, whatever drives it:
 
@@ -66,7 +84,77 @@ The only instance-size strings in `libnccom.so.2.34.10` are `48xlarge` and
 tells the same story from the other side: sixteen BDFs, one per device, which
 is a 48xlarge's topology and not this one's.
 
-### Three independent confirmations
+### The decisive test: libfabric alone
+
+`tools/qwen3_5/efa_pair_probe.c` (kept with this note) is ~150 lines of plain
+libfabric on the SRD `efa` fabric. It creates an endpoint, exchanges the raw
+32-byte EFA addresses over an ordinary TCP socket -- which we know works
+between these hosts -- inserts the peer into the address vector, and posts one
+send and one receive. Nothing else is involved.
+
+| run | result |
+|---|---|
+| **loopback**, one host, sending to itself | **PASS** -- 2 completions, payload intact |
+| **two hosts**, addresses exchanged over TCP | **TIMEOUT** -- 0/2 completions on *both* sides |
+
+Both sides get as far as `peer address inserted into AV` and then hear
+nothing. The adapter's own hardware counters say the same thing, and say it
+more precisely than any log:
+
+```
+            send_wrs   tx_pkts   rx_pkts   rx_drops   retrans_pkts
+before  A      46         1         0         0            0
+after   A      47         1         0         0            0
+before  B      42         2         0         0            0
+after   B      43         2         0         0            0
+```
+
+`send_wrs` rises, so software really did post the send. `tx_pkts` does not
+move, so **no packet is ever put on the wire**. `rx_pkts` is zero and
+`rx_drops` is zero, so nothing arrived and nothing was discarded. Over the
+entire life of these instances, `tx_pkts` is 1 and 2 -- essentially no EFA
+packet has ever been transmitted.
+
+That pattern is the opposite of what a blocked-network story predicts. A
+security-group or routing problem sends packets that are then dropped:
+`tx_pkts` would climb and `rx_pkts` would stay flat. Here nothing is
+transmitted in the first place.
+
+Two of my own earlier readings of this were wrong and are worth flagging so
+they are not repeated:
+
+- A `fi_pingpong` timeout was nearly read as a broken fabric. `fi_pingpong`
+  times out on **loopback on a single host** here, so it is not a valid probe
+  at all.
+- A first libfabric probe "proved" the adapter was dead. It had two bugs:
+  `fi_getinfo` had selected the **`efa-direct`** fabric, which does not carry
+  two-sided send/recv, and the code treated `-FI_EAGAIN` from `fi_send` as
+  fatal when it is ordinary flow control. Fixing both turned the loopback
+  case from TIMEOUT into PASS. An MPI-over-EFA hang is likewise not
+  evidence -- AWS's own `nccom-test` deliberately runs MPI over TCP
+  (`--mca mtl ^ofi --mca btl tcp,self`), so MPI-over-OFI is not an
+  expected configuration here.
+
+### Every documented EFA requirement is satisfied
+
+Checked directly, because "Unreachable remote" invites exactly this list and
+the runtime prints AWS's stock security-group banner on any such timeout:
+
+| requirement | status |
+|---|---|
+| Same Availability Zone (**hard** requirement) | ✓ both `ap-southeast-4c` |
+| Security group allowing **all** traffic from itself | ✓ `sg-01f0060ecba7c55b5`, inbound `IpProtocol: -1` from itself |
+| **All** nodes actually in that group | ✓ all four verified via IMDS, not assumed |
+| ENI is EFA-enabled | ✓ `InterfaceType: efa` (`describe-network-interfaces`) |
+| Same subnet | ✓ `subnet-06d62c20994e8b93f` (and cross-subnet EFA is supported since 2024 anyway) |
+| EFA port up | ✓ `state: ACTIVE`, `phys_state: LinkUp`, 50 Gb/s |
+| Driver / locked memory | ✓ `efa 3.1.0g` loaded, `ulimit -l unlimited` |
+| Cluster placement group | ✗ **absent** — but AWS documents this as *recommended*, not required |
+
+The only unmet item is the placement group, and it is not a documented
+requirement. It is nevertheless the one cheap thing left to try.
+
+### Three further confirmations, higher up the stack
 
 The point of running all three is that each removes a layer of our own code
 from suspicion.
@@ -146,9 +234,32 @@ them, the 8-rank gloo world forms correctly across both instances and node
 1's global ranks 4-7 land on its own local cores 0-3. That part works; it is
 simply not sufficient.
 
-**The collectives blocker is not fixable from this repository.** The
-device-to-NIC table is inside `libnccom.so`, a closed AWS binary, and is keyed
-on the instance platform. Three specific avenues were checked and closed:
+**The fabric blocker may well be fixable, and is the one to chase first.**
+Because it sits below the Neuron stack entirely, it is an infrastructure
+question rather than a code one, and the things worth trying are cheap:
+
+1. **Relaunch the instances in a cluster placement group.** The only
+   documented EFA recommendation these instances do not satisfy. Not a stated
+   requirement, so this may change nothing -- but it is one `run-instances`
+   flag against a defect that otherwise needs AWS.
+2. **Open an AWS ticket with the libfabric reproducer.** This is now a far
+   stronger artifact than the Neuron-level story was: *two trn2.3xlarge, same
+   AZ, same subnet, same security group with the self-referencing all-traffic
+   rule, ENI `InterfaceType: efa`, port ACTIVE — libfabric self-send passes,
+   libfabric between the two instances never transmits a packet.* No
+   Anthropic, Neuron, vLLM or PyTorch code is in that sentence, and the
+   counters make it unarguable.
+3. **Ask AWS directly whether inter-instance EFA is enabled for
+   `trn2.3xlarge`.** The size is absent from the Trn2 architecture page and
+   `libnccom` carries no NIC table for it, which together suggest the answer
+   is no by design. If so, no configuration will fix it and the instance type
+   is simply the wrong one — but that is a question with an answer, and
+   currently we are guessing at it.
+
+**The separate `libnccom` gap is not fixable from this repository**, and would
+still be waiting behind the fabric problem even if the fabric were fixed
+tomorrow. The device-to-NIC table is inside `libnccom.so`, a closed AWS
+binary, keyed on the instance platform. Three avenues were checked and closed:
 
 - **No environment knob supplies a NIC.** The env-var strings exported by
   `libnccom` are `NCCL_TOPO_FILE`, `NCCL_SOCKET_IFNAME`,
