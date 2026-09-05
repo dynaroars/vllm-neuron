@@ -137,32 +137,110 @@ single host, so it says nothing about the fabric. An earlier reading of a
 cross-node `fi_pingpong` timeout as evidence of a broken fabric would have
 been wrong, which is why `nccom-test` is the tool this note relies on.
 
-## What to do instead
+## Is any of it fixable?
 
-**Serve the 27B at TP=4 on one `trn2.3xlarge` and run four independent
-replicas behind a load balancer.** One instance is one Trainium2 = 4 logical
-cores = 96 GiB, and TP=4 needs no inter-node collectives at all. The
-head-count arithmetic works: 24 query heads / 4 = 6, 16 KV heads / 4 = 4, and
-48 GDN value heads / 4 = 12 rows per rank, an even count, so the chunk-scan
-kernel launches at grid 2 (see `qwen3-5-tp8-device-bringup.md` on why grid 1
-is fatal).
+Splitting the layers, because they have very different answers.
 
-The memory is the open question and it is the reason this is a
-recommendation rather than a recorded result: at TP=8 the weights measured
-6.79 GiB/rank, so TP=4 should be about 13.6 GiB/rank against a 24 GiB core,
-leaving roughly 10 GiB for the KV/state pool and the compiled graph's arena.
-The recorded 16K x 8-request configuration needed 2.18 GiB/rank of blocks, so
-it ought to fit -- but `num_gpu_blocks_override` had to be tuned by running
-the configuration on the 48xlarge, and it will have to be tuned again here.
-Do not carry `344` over; it was derived for TP=8.
+**The five configuration blockers below are fixable and are fixed.** With
+them, the 8-rank gloo world forms correctly across both instances and node
+1's global ranks 4-7 land on its own local cores 0-3. That part works; it is
+simply not sufficient.
 
-Four TP=4 replicas also buy something TP=8 did not: four times the
-concurrency, and no cross-instance failure domain.
+**The collectives blocker is not fixable from this repository.** The
+device-to-NIC table is inside `libnccom.so`, a closed AWS binary, and is keyed
+on the instance platform. Three specific avenues were checked and closed:
 
-If TP=8 is genuinely required for a single request, the instance type has to
-change -- a `trn2.48xlarge`, or whatever smaller trn2 size AWS confirms
-supports inter-node collectives. That is a question for AWS support, and the
-`nccom-test` output above is the artifact to send them.
+- **No environment knob supplies a NIC.** The env-var strings exported by
+  `libnccom` are `NCCL_TOPO_FILE`, `NCCL_SOCKET_IFNAME`,
+  `NEURON_CCOM_SOCK_TIMEOUT`, `NEURON_RT_FAKE_INSTANCE_TYPE` and the usual
+  `NCCL_*` logging set. None of them accepts a device-to-NIC BDF mapping.
+- **`NEURON_RT_FAKE_INSTANCE_TYPE=trn2.48xlarge` makes things worse, and is
+  informative about why.** It does not merely change NIC selection -- it
+  changes device topology, and the run dies earlier and harder:
+  `NMGR:kmgr_xu_get_compl_seq [Logical Core 0] Failed to find Neuron Core
+  execution unit for Logical Core`. The platform identity drives real device
+  enumeration, so it cannot be spoofed into lending its NIC table.
+- **The SDK is already current.** `aws-neuronx-collectives 2.34.10.0` is the
+  newest version in `apt.repos.neuron.amazonaws.com`; there is no upgrade to
+  take. If AWS adds 3xlarge inter-node support it will be in a *future*
+  release.
+
+So the realistic paths are an AWS support ticket (send the `nccom-test`
+output -- it establishes the defect with none of our code on the path, and
+also answers whether this instance type is *meant* to do inter-node
+collectives at all), a future Neuron release, or a different instance type.
+
+### Ray does not help, and the reason generalises
+
+Ray replaces the executor -- how ranks are *started*. It does not carry
+tensor-parallel activations: the per-layer all-reduce goes through the Neuron
+runtime's CCOM/EFA path whatever launched the processes. Two facts settle it
+without an experiment:
+
+- The failure is inside `torch.distributed.init_process_group` ->
+  `_nrt_barrier`, before any model, scheduler or RPC work exists. An executor
+  swap cannot move a barrier that fires that early.
+- **`nccom-test` already is a different launcher.** It runs over MPI, not
+  vLLM's `mp` executor and not Ray, and fails identically. "Try another
+  launcher" has therefore been tested.
+
+The general shape: the **control plane is healthy** -- the gloo rendezvous
+forms an 8-rank world across both instances over TCP every time. It is the
+**data plane** that is dead. Anything that only changes process launching or
+RPC leaves the data plane exactly where it is. (There is also no supported
+mode that routes Neuron TP collectives over gloo/TCP instead, and a per-layer
+all-reduce over TCP across 64 layers would not be a usable serving
+configuration if there were.)
+
+## The obvious fallback, TP=4, is blocked too -- for an unrelated reason
+
+The natural workaround is to drop to **TP=4 on a single instance** and run
+four independent replicas: one Trainium2 is 4 logical cores, so TP=4 needs no
+inter-node collectives, and the head counts divide cleanly (24 query / 4 = 6,
+16 KV / 4 = 4, 48 GDN value / 4 = 12 rows per rank -- an even count, so the
+chunk-scan kernel launches at grid 2 rather than the fatal grid 1 of
+`qwen3-5-tp8-device-bringup.md`).
+
+It was tried on the real 27B and it does not compile. Two failures, in order:
+
+1. **KV pool OOM**, fixed by bounding it. Without an override vLLM sized the
+   pool to fill HBM and died at `allocated=24868881408 ... total_hbm=
+   25769803776` while asking for one more `requested_size=444006400` pool.
+   The unified page at TP=4 is **819,200 B** (`444006400 / 542`, where 542 is
+   vLLM's own block count) across 16 pools, so bytes/rank = `blocks x 819200
+   x 16`. Overriding to 16 or 160 blocks removes the OOM.
+
+2. **SBUF overflow in the fused QKV kernel**, which is the real wall:
+
+   ```
+   [NCC_INKI016] Kernel validation exception: SBUF budget exceeded even after
+   reducing weight buffers:
+   sbuf_tile_space_non_buffered=229380, available=212984
+   ```
+
+   At TP=4 each rank holds twice the heads, so `qkv_weights` is
+   `(5120, 3584)` instead of `(5120, 1792)`, and the kernel's tile space
+   exceeds SBUF by **7.7%**. Identical at 16 and at 160 blocks, so it is not
+   a KV-sizing artifact.
+
+`NF.qkv_proj` *does* have a PyTorch fallback, but `_can_use_qkv_kernel`
+tests structural constraints (layouts, dtypes, quantization) only. SBUF
+capacity is not knowable until the compiler runs, so the fallback never
+fires and the run dies instead of degrading.
+
+**Unlike the collectives blocker, this one is ours and looks addressable** --
+teach `_can_use_qkv_kernel` to fall back when the QKV tile space will not fit,
+or tune the kernel's tiling (`sbm_upper_bound` / `use_auto_allocation`,
+neither of which the Qwen3.5 call site currently passes) to claw back 7.7%.
+Falling back to torch for QKV on all 64 layers would cost throughput, so
+tuning the tiling is the better of the two. Neither was attempted here; this
+note records the measurement, not a fix.
+
+The consequence, stated plainly: **with today's kernels the 27B does not run
+on a `trn2.3xlarge` at any tensor-parallel degree** -- TP=8 needs two
+instances and the collectives do not cross, TP=4 fits on one instance but
+overflows SBUF. Getting this model onto 3xlarges requires the SBUF work
+above; there is no configuration that avoids it.
 
 ## Fixes made along the way
 
