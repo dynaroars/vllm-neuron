@@ -170,6 +170,32 @@ output -- it establishes the defect with none of our code on the path, and
 also answers whether this instance type is *meant* to do inter-node
 collectives at all), a future Neuron release, or a different instance type.
 
+### What AWS's documentation says
+
+Two findings, and they line up with the measurements:
+
+- **For Trn1 the exclusion is explicit.** The multi-node setup guide states:
+  *"EFA is currently not available on the smaller instances sizes and they
+  cannot be used for running multi-node jobs."* Only `trn1.32xlarge` /
+  `trn1n.32xlarge` are documented for multi-node, with 8 and 16 EFA devices
+  respectively.
+- **For Trn2 the 3xlarge is not documented at all.** The Trn2 architecture
+  page lists exactly three sizes -- `trn2.48xlarge`, `trn2u.48xlarge` and the
+  Trn2 UltraServer. `trn2.3xlarge` does not appear, and the only inter-instance
+  path described for Trn2 is NeuronLink-v3 between UltraServer members.
+
+Be precise about the difference, because the Trn1 sentence does not transfer
+verbatim: a `trn1.2xlarge` has **no** EFA, whereas our `trn2.3xlarge` **does**
+(`1d0f:efa2`, one adapter). The hardware is present; what is missing is the
+Neuron device-to-NIC mapping for it. The shape of the policy is the same --
+small sizes are single-node -- but the mechanism here is a table entry, not an
+absent adapter.
+
+Searching for the runtime message itself (`No matching NIC found for referred
+NIC BDF`) returns nothing, so this is not a publicly tracked bug with a known
+workaround. That is a further reason to open a ticket rather than keep
+hunting for a setting.
+
 ### Ray does not help, and the reason generalises
 
 Ray replaces the executor -- how ranks are *started*. It does not carry
