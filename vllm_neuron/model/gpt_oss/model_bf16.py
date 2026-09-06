@@ -63,6 +63,8 @@ import vllm_neuron.nn as neuron_nn
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 
+from vllm_neuron.parallel.pipeline import PipelineStage, pipeline_stage_or_none
+
 from .config import GptOssConfig
 
 # Token-count (B*S) threshold at/above which the cross-DP-EP decode combine uses
@@ -1515,7 +1517,9 @@ def _precompute_decode_attn_masks(
     attn_metadata: dict,
     positions: torch.Tensor,
     num_q_heads_after_a2a: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    swa_layer_name: str | None,
+    full_layer_name: str | None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Pre-compute the shared decode attention masks for one decode step.
 
     Returns ``(swa_mask, full_mask)`` consumed by even-idx (SWA) and odd-idx
@@ -1538,6 +1542,13 @@ def _precompute_decode_attn_masks(
         attn_metadata: Per-layer metadata dict from the model runner.
         positions: [B*S_decode] absolute position ids for the active tokens.
         num_q_heads_after_a2a: Query heads per rank after attention-DP A2A.
+        swa_layer_name: Attention-metadata key of an even-indexed (SWA) layer
+            this rank owns, or None if it owns none. Under pipeline
+            parallelism a stage holds a contiguous *global* layer run, so it
+            cannot assume ``layers.0`` is present -- and parity follows the
+            global index, so which of its layers are SWA depends on where the
+            run starts.
+        full_layer_name: Likewise for an odd-indexed (full-attention) layer.
 
     Returns:
         Tuple of (swa_mask, full_mask), each
@@ -1548,21 +1559,42 @@ def _precompute_decode_attn_masks(
         ...     128, attn_metadata, positions, num_q_heads_after_a2a=8
         ... )
     """
-    first_layer_name = "layers.0.self_attn"
-    block_size = attn_metadata[first_layer_name]["block_size"]
-    block_table = attn_metadata[first_layer_name]["block_table_tensor"]
+    ref_layer_name = swa_layer_name or full_layer_name
+    if ref_layer_name is None:
+        raise ValueError(
+            "_precompute_decode_attn_masks needs at least one owned attention "
+            "layer to read block geometry from"
+        )
+    block_size = attn_metadata[ref_layer_name]["block_size"]
+    block_table = attn_metadata[ref_layer_name]["block_table_tensor"]
     B_local = block_table.shape[0]
     S_decode = positions.shape[0] // B_local
     pos_ids_flat = positions.reshape(1, B_local * S_decode)
 
     # --- SWA mask (even layers) ---
-    swa_max_blocks = attn_metadata[first_layer_name]["max_blocks_per_seq"]
+    # Skipped entirely when this pipeline stage owns no even-indexed layer,
+    # which a single-layer stage starting on an odd global index does not.
+    # The decoder loop only reaches for the mask matching a layer's parity, so
+    # the None never gets dereferenced.
+    swa_mask = None
+    if swa_layer_name is None:
+        return swa_mask, _full_decode_attn_mask(
+            attn_metadata,
+            full_layer_name,
+            pos_ids_flat,
+            B_local,
+            S_decode,
+            block_size,
+            num_q_heads_after_a2a,
+        )
+
+    swa_max_blocks = attn_metadata[swa_layer_name]["max_blocks_per_seq"]
     S_ctx_swa = swa_max_blocks * block_size
 
     swa_pos_ids = pos_ids_flat
     swa_start_pos_ids = None
     if sliding_window is not None:
-        swa_kv_pos_offset = attn_metadata[first_layer_name].get("swa_kv_pos_offset")
+        swa_kv_pos_offset = attn_metadata[swa_layer_name].get("swa_kv_pos_offset")
         if swa_kv_pos_offset is not None:
             swa_pos_ids = pos_ids_flat - swa_kv_pos_offset.reshape(B_local, 1).expand(
                 B_local, S_decode
@@ -1595,16 +1627,40 @@ def _precompute_decode_attn_masks(
         block_len=block_size,
     )
 
-    # --- Full causal mask (odd layers) ---
-    # GPT-OSS alternates SWA (even idx) and full-attention (odd idx) layers,
-    # so layer 1 is always the first full-attention layer and its untrimmed
-    # block table gives the full-mask context length. GPT-OSS always has >= 2
-    # layers (20B: 24, 120B: 36), so this index is safe.
-    non_swa_layer_name = "layers.1.self_attn"
-    full_max_blocks = attn_metadata[non_swa_layer_name]["max_blocks_per_seq"]
+    full_mask = _full_decode_attn_mask(
+        attn_metadata,
+        full_layer_name,
+        pos_ids_flat,
+        B_local,
+        S_decode,
+        block_size,
+        num_q_heads_after_a2a,
+    )
+
+    return swa_mask, full_mask
+
+
+def _full_decode_attn_mask(
+    attn_metadata,
+    full_layer_name: str | None,
+    pos_ids_flat: torch.Tensor,
+    B_local: int,
+    S_decode: int,
+    block_size: int,
+    num_q_heads_after_a2a: int,
+):
+    """Full causal decode mask for the odd-indexed (non-SWA) layers.
+
+    ``None`` when this pipeline stage owns no odd-indexed layer. The untrimmed
+    block table of *an* owned full-attention layer gives the context length;
+    every full-attention layer in the group shares it.
+    """
+    if full_layer_name is None:
+        return None
+    full_max_blocks = attn_metadata[full_layer_name]["max_blocks_per_seq"]
     S_ctx_full = full_max_blocks * block_size
 
-    full_mask = NF.gen_attention_decode_mask(
+    return NF.gen_attention_decode_mask(
         pos_ids=pos_ids_flat.to(torch.float32),
         bs=B_local,
         q_head=num_q_heads_after_a2a,
@@ -1613,8 +1669,6 @@ def _precompute_decode_attn_masks(
         start_pos=None,
         block_len=block_size,
     )
-
-    return swa_mask, full_mask
 
 
 class GptOssDecoderLayer(nn.Module):
@@ -1811,6 +1865,35 @@ class GptOssModel(nn.Module):
         super().__init__()
         self.config = config
 
+        # >>> PARALLELISM: PP — which decoder layers does this process own? <<<
+        # Resolved once here and never recomputed: the module names, the KV
+        # spec, the checkpoint mapping and the compiled graph are all built
+        # against this one answer. Absent a descriptor (CPU-only construction,
+        # tooling) the model is whole, which is exactly PP=1.
+        stage = pipeline_stage_or_none()
+        if stage is None or not stage.enabled:
+            # No pipeline (or a placeholder descriptor from a caller that never
+            # supplied a layer count): the model is whole. Deriving the
+            # descriptor from the config here keeps single-stage construction
+            # independent of whether distributed init happened to be told the
+            # layer count.
+            stage = PipelineStage.single(
+                config.num_hidden_layers,
+                tensor_parallel_size=(
+                    stage.tensor_parallel_size if stage is not None else 1
+                ),
+            )
+        elif stage.num_layers != config.num_hidden_layers:
+            # A real pipeline partition that does not match the model it is
+            # about to build is unrecoverable: the layer IDs this stage would
+            # instantiate, and the KV caches vLLM already sized, were derived
+            # from the other number.
+            raise ValueError(
+                f"pipeline stage was partitioned over {stage.num_layers} "
+                f"decoder layers but this model has {config.num_hidden_layers}"
+            )
+        self.stage = stage
+
         # >>> PARALLELISM: TP group for SP <<<
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
@@ -1832,24 +1915,39 @@ class GptOssModel(nn.Module):
         self.embedding_tp_rank = emb_tp_group.rank_in_group
         self.mlp_dp_group = get_neuron_mlp_dp_group()
 
-        # >>> PARALLELISM: Vocab-sharded embedding <<<
-        self.embed_tokens = VocabDimShardedEmbedding(
-            vocab_size=config.vocab_size,
-            embed_dim=config.hidden_size,
-            dtype=config.torch_dtype,
-            tp_group=emb_device_group,
+        # >>> PARALLELISM: Vocab-sharded embedding — first stage only <<<
+        # Tokens enter the pipeline once. Later stages receive hidden states,
+        # so building the embedding there would only reserve HBM for a table
+        # nothing reads.
+        self.embed_tokens = (
+            VocabDimShardedEmbedding(
+                vocab_size=config.vocab_size,
+                embed_dim=config.hidden_size,
+                dtype=config.torch_dtype,
+                tp_group=emb_device_group,
+            )
+            if self.stage.is_first
+            else None
         )
 
         # <-- MODEL-SPECIFIC: Stack of decoder layers
-        self.layers = nn.ModuleList(
-            [
-                GptOssDecoderLayer(config, batch_size, layer_idx)
-                for layer_idx in range(config.num_hidden_layers)
-            ]
+        # >>> PARALLELISM: PP — only this stage's contiguous layer run <<<
+        # A ModuleDict keyed by the *global* layer ID, not a ModuleList. The
+        # names it produces ("layers.12.self_attn") are the global ones, so
+        # checkpoint mappings, KV-cache layer names, tensor-capture module
+        # paths and the compiled graph's parameter names all keep meaning the
+        # same thing on every stage. At PP=1 the keys are "0".."N-1" and the
+        # resulting parameter names are identical to the ModuleList they
+        # replace, so nothing about a single-stage model changes.
+        self.layers = nn.ModuleDict(
+            {
+                str(layer_idx): GptOssDecoderLayer(config, batch_size, layer_idx)
+                for layer_idx in self.stage.layer_ids
+            }
         )
 
-        # <-- MODEL-SPECIFIC: Final RMSNorm
-        self.norm = GptOssRMSNorm(config)
+        # <-- MODEL-SPECIFIC: Final RMSNorm — last stage only
+        self.norm = GptOssRMSNorm(config) if self.stage.is_last else None
         self.rotary_emb = GptOssRotaryEmbedding(config)
 
         # Weight loaders: shard embedding on vocab dim, pad hidden dim
@@ -1857,23 +1955,73 @@ class GptOssModel(nn.Module):
             sharding_weight_loader_with_padding,
         )
 
-        emb_loader = sharding_weight_loader_with_padding(
-            shard_dim=0,
-            shard_size=self.embed_tokens.vocab_size_per_rank,
-            num_shards=self.embed_tokens.tp_size,
-            pad_dim=1,
-            padded_size=config.hidden_size,
-            unpadded_size=config.unpadded_hidden_size,
-        )
-        emb_loader = with_rank_override(emb_loader, rank=self.embedding_tp_rank)
-        set_weight_loader(self.embed_tokens.weight, emb_loader)
-        set_weight_loader(
-            self.norm.weight, last_dim_padding_weight_loader(config.hidden_size)
-        )
+        if self.embed_tokens is not None:
+            emb_loader = sharding_weight_loader_with_padding(
+                shard_dim=0,
+                shard_size=self.embed_tokens.vocab_size_per_rank,
+                num_shards=self.embed_tokens.tp_size,
+                pad_dim=1,
+                padded_size=config.hidden_size,
+                unpadded_size=config.unpadded_hidden_size,
+            )
+            emb_loader = with_rank_override(emb_loader, rank=self.embedding_tp_rank)
+            set_weight_loader(self.embed_tokens.weight, emb_loader)
+        if self.norm is not None:
+            set_weight_loader(
+                self.norm.weight, last_dim_padding_weight_loader(config.hidden_size)
+            )
 
         # Eagle3 speculative decoding: layer indices whose hidden states
         # are collected for the draft model.  Empty until the drafter sets them.
         self.aux_hidden_state_layers = []
+
+    # ── Stage-local layer access ─────────────────────────────────────────
+    # Everything that used to index ``layers[0]`` or enumerate the list now
+    # goes through these, so no caller has to know whether it is holding the
+    # whole model or one stage of it.
+
+    def owned_layers(self):
+        """Yield ``(global_layer_id, layer_module)`` for this stage, in order."""
+        for global_id in self.stage.layer_ids:
+            yield global_id, self.layers[str(global_id)]
+
+    @property
+    def first_owned_layer(self) -> nn.Module:
+        """The first decoder layer this stage owns."""
+        return self.layers[str(self.stage.first_layer)]
+
+    @property
+    def first_layer_name(self) -> str:
+        """Attention-metadata key for this stage's first owned layer.
+
+        The runner keys attention metadata by the KV-cache layer names it got
+        from :meth:`GptOssForCausalLM.get_kv_spec`, which are global. On stage
+        0 that first key is ``layers.0.self_attn`` -- the literal the model
+        used to hard-code -- and on stage *k* it is the first layer *k* owns.
+        """
+        return f"layers.{self.stage.first_layer}.self_attn"
+
+    @property
+    def first_swa_layer_name(self) -> str | None:
+        """First owned layer with a sliding window, by global-index parity.
+
+        <-- MODEL-SPECIFIC: GPT-OSS slides the window on even-indexed layers.
+        The index that decides is the *global* one, so a stage whose run starts
+        on an odd layer finds its first SWA layer one step in -- and a
+        single-layer stage on an odd index has none at all, hence the None.
+        """
+        for global_id in self.stage.layer_ids:
+            if global_id % 2 == 0:
+                return f"layers.{global_id}.self_attn"
+        return None
+
+    @property
+    def first_full_attention_layer_name(self) -> str | None:
+        """First owned full-attention (odd-indexed) layer, or None if it owns none."""
+        for global_id in self.stage.layer_ids:
+            if global_id % 2 == 1:
+                return f"layers.{global_id}.self_attn"
+        return None
 
     def forward(
         self,
@@ -1883,6 +2031,7 @@ class GptOssModel(nn.Module):
         rank: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         is_token_ids: torch.Tensor | None = None,
+        hidden_states_in: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """
         Args:
@@ -1892,38 +2041,64 @@ class GptOssModel(nn.Module):
             rank: [1] local rank tensor
             inputs_embeds: [T, H] user-provided embeddings (or None)
             is_token_ids: [T] bool mask — True for token-ID positions, False for embed positions
+            hidden_states_in: activations handed over by the previous pipeline
+                stage. Required on every stage but the first, and ignored on
+                the first. Its layout is whatever the previous stage's last
+                decoder layer produced: sequence-sharded ``[T/TP, H]`` during
+                prefill, replicated ``[T, H]`` during decode.
 
         Returns:
-            hidden_states: [T, H]
+            hidden_states: ``[T, H]`` on the last stage (normalized and, in
+                prefill, all-gathered back to the full sequence). On an
+                intermediate stage, the raw post-decoder-layer activations in
+                the same layout they arrived in — normalization belongs to the
+                last stage alone.
             aux_hidden_states: list of hidden states at Eagle3 draft layers (empty if not using Eagle3)
         """
-        first_layer_name = "layers.0.self_attn"
+        first_layer_name = self.first_layer_name
         max_query_len = attn_metadata[first_layer_name]["max_query_len"]
         decode_token_threshold = attn_metadata[first_layer_name][
             "decode_token_threshold"
         ]
         is_prefill = max_query_len > decode_token_threshold
 
-        # >>> PARALLELISM: Embedding DP — gather input_ids (tiny, just token IDs) <<<
-        if not is_prefill and self.embedding_dp_size > 1:
-            input_ids = self.embedding_dp_group.all_gather(input_ids, dim=0)
+        if self.stage.is_first:
+            # >>> PARALLELISM: Embedding DP — gather input_ids <<<
+            # (tiny: just token IDs)
+            if not is_prefill and self.embedding_dp_size > 1:
+                input_ids = self.embedding_dp_group.all_gather(input_ids, dim=0)
 
-        # >>> PARALLELISM: VocabDimShardedEmbedding handles SP internally <<<
-        # scatter_tokens=True (prefill): reduce_scatter → [T/world_size, H]
-        # scatter_tokens=False (decode): all_reduce → [T, H]
-        emb_rank = rank
-        if rank is not None and self.embedding_dp_size > 1:
-            emb_rank = rank + (self.embedding_tp_rank - self.rank)
-        hidden_states = self.embed_tokens(
-            input_ids, scatter_tokens=is_prefill, rank=emb_rank
-        )
-        # Decode: embedding output at emb_dp gathered state
-
-        # >>> PARALLELISM: Transition emb_dp → mlp_dp for decoder layers <<<
-        if not is_prefill:
-            hidden_states = _dp_transition(
-                hidden_states, self.embedding_dp_group, self.mlp_dp_group
+            # >>> PARALLELISM: VocabDimShardedEmbedding handles SP internally <<<
+            # scatter_tokens=True (prefill): reduce_scatter → [T/world_size, H]
+            # scatter_tokens=False (decode): all_reduce → [T, H]
+            emb_rank = rank
+            if rank is not None and self.embedding_dp_size > 1:
+                emb_rank = rank + (self.embedding_tp_rank - self.rank)
+            hidden_states = self.embed_tokens(
+                input_ids, scatter_tokens=is_prefill, rank=emb_rank
             )
+            # Decode: embedding output at emb_dp gathered state
+
+            # >>> PARALLELISM: Transition emb_dp → mlp_dp for decoder layers <<<
+            if not is_prefill:
+                hidden_states = _dp_transition(
+                    hidden_states, self.embedding_dp_group, self.mlp_dp_group
+                )
+        else:
+            # >>> PARALLELISM: PP — the pipeline supplies this stage's input <<<
+            # The transport preserved the sending stage's layout exactly, so
+            # this tensor is already in the shape the first owned decoder layer
+            # expects and needs no re-scatter.
+            if hidden_states_in is None:
+                raise ValueError(
+                    f"{self.stage.describe()} requires incoming hidden states "
+                    "from the previous stage, but none were provided."
+                )
+            hidden_states = hidden_states_in
+            # Prompt embeddings are merged into the token embedding on stage 0;
+            # by here they are already part of the activations.
+            inputs_embeds = None
+            is_token_ids = None
 
         # <-- MODEL-SPECIFIC: GPT-OSS accepts unpadded prompt embeds and pads
         # them to the runtime hidden dim used by this model variant.
@@ -1972,16 +2147,24 @@ class GptOssModel(nn.Module):
                 sliding_window=self.config.sliding_window,
                 attn_metadata=attn_metadata,
                 positions=positions,
-                num_q_heads_after_a2a=self.layers[0].self_attn.num_q_heads_after_a2a,
+                num_q_heads_after_a2a=(
+                    self.first_owned_layer.self_attn.num_q_heads_after_a2a
+                ),
+                swa_layer_name=self.first_swa_layer_name,
+                full_layer_name=self.first_full_attention_layer_name,
             )
 
         # Run through decoder layers, collecting Eagle3 auxiliary hidden states
         aux_hidden_states = []
-        for idx, decoder_layer in enumerate(self.layers):
-            if idx in self.aux_hidden_state_layers:
+        for global_idx, decoder_layer in self.owned_layers():
+            if global_idx in self.aux_hidden_state_layers:
                 aux_hidden_states.append(hidden_states)
             # <-- MODEL-SPECIFIC: Sliding window on alternating (even) layers
-            attn_mask = swa_mask if idx % 2 == 0 else full_mask
+            # >>> PARALLELISM: PP — parity is a property of the *global* layer
+            # index, not of this stage's local position. A stage that starts on
+            # an odd global layer would flip every window if it counted from
+            # its own zero.
+            attn_mask = swa_mask if global_idx % 2 == 0 else full_mask
             hidden_states = decoder_layer(
                 hidden_states,
                 positions=positions,
@@ -1990,6 +2173,16 @@ class GptOssModel(nn.Module):
                 attn_metadata=attn_metadata,
                 rank=rank,
             )
+
+        # >>> PARALLELISM: PP — an intermediate stage stops here <<<
+        # It hands over the activations exactly as its last decoder layer left
+        # them: unnormalized and, in prefill, still sequence-sharded. Both the
+        # final norm and the SP all-gather belong to the last stage, and doing
+        # either early would change the arithmetic. GPT-OSS closes its residual
+        # connections inside each layer, so this single tensor is the whole
+        # boundary state -- no separate residual accompanies it.
+        if not self.stage.is_last:
+            return hidden_states, aux_hidden_states
 
         hidden_states = self.norm(hidden_states)
 
@@ -2026,6 +2219,9 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
         super().__init__()
         self.config = config
         self.model = GptOssModel(config, batch_size)
+        # Same descriptor object the backbone resolved; read it from there
+        # rather than resolving twice, so the two can never disagree.
+        self.stage = self.model.stage
 
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
@@ -2063,37 +2259,46 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
             config.neuron_config is not None and config.neuron_config.max_logprobs != 0
         ) or debug_logits_enabled
 
-        # >>> PARALLELISM: Column-parallel LM head <<<
-        self.lm_head = neuron_nn.ColumnParallelLinear(
-            config.hidden_size,
-            config.vocab_size,
-            bias=False,
-            dtype=config.torch_dtype,
-            gather_output=not self.on_device_sampling_config,
-            tp_group=lm_head_device_group,
+        # >>> PARALLELISM: Column-parallel LM head — last stage only <<<
+        # The vocabulary projection is the single largest tensor in the model
+        # after the experts; building it on every stage would multiply that
+        # cost by the stage count for no purpose, since only the last stage
+        # ever produces logits.
+        self.lm_head = (
+            neuron_nn.ColumnParallelLinear(
+                config.hidden_size,
+                config.vocab_size,
+                bias=False,
+                dtype=config.torch_dtype,
+                gather_output=not self.on_device_sampling_config,
+                tp_group=lm_head_device_group,
+            )
+            if self.stage.is_last
+            else None
         )
 
-        if self.on_device_sampling_config is not None:
+        if self.on_device_sampling_config is not None and self.stage.is_last:
             self.sampler = Sampler(
                 self.on_device_sampling_config,
                 process_group=lm_head_device_group,
             )
 
         # >>> PARALLELISM: Shard lm_head on vocab dim (dim 0), pad hidden dim (dim 1) <<<
-        from vllm_neuron.utils.weight_loader import (
-            sharding_weight_loader_with_padding,
-        )
+        if self.lm_head is not None:
+            from vllm_neuron.utils.weight_loader import (
+                sharding_weight_loader_with_padding,
+            )
 
-        lm_head_loader = sharding_weight_loader_with_padding(
-            shard_dim=0,
-            shard_size=self.lm_head.out_features_per_rank,
-            num_shards=self.lm_head.tp_size,
-            pad_dim=1,
-            padded_size=config.hidden_size,
-            unpadded_size=config.unpadded_hidden_size,
-        )
-        lm_head_loader = with_rank_override(lm_head_loader, rank=lm_head_tp_rank)
-        set_weight_loader(self.lm_head.weight, lm_head_loader)
+            lm_head_loader = sharding_weight_loader_with_padding(
+                shard_dim=0,
+                shard_size=self.lm_head.out_features_per_rank,
+                num_shards=self.lm_head.tp_size,
+                pad_dim=1,
+                padded_size=config.hidden_size,
+                unpadded_size=config.unpadded_hidden_size,
+            )
+            lm_head_loader = with_rank_override(lm_head_loader, rank=lm_head_tp_rank)
+            set_weight_loader(self.lm_head.weight, lm_head_loader)
 
     @torch.no_grad()
     def forward(
@@ -2108,11 +2313,12 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
         spec_decode_metadata=None,
         logit_mask: torch.Tensor | None = None,
         rank: torch.Tensor | None = None,
+        hidden_states_in: torch.Tensor | None = None,
         **kwargs,  # @async_speculative_decoding injects async-spec args
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         positions = positions.to(torch.int32)
 
-        first_layer_name = "layers.0.self_attn"
+        first_layer_name = self.model.first_layer_name
         max_query_len = attn_metadata[first_layer_name]["max_query_len"]
         decode_token_threshold = attn_metadata[first_layer_name][
             "decode_token_threshold"
@@ -2134,7 +2340,17 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
             rank=rank,
             inputs_embeds=inputs_embeds,
             is_token_ids=is_token_ids,
+            hidden_states_in=hidden_states_in,
         )
+
+        # >>> PARALLELISM: PP — an intermediate stage returns its activations <<<
+        # No logits, no sampling, no aux states: whatever this stage computed
+        # is the next stage's input and nothing else. The runner ships it over
+        # the pipeline transport; keeping the transport *outside* the compiled
+        # forward is deliberate, so the graph a stage compiles is a plain
+        # tensor-in/tensor-out function with no collective at its edge.
+        if not self.stage.is_last:
+            return hidden_states
 
         # >>> PARALLELISM: Slice to local before sampling position selection <<<
         mlp_dp = self.mlp_dp_group.world_size
@@ -2259,7 +2475,10 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
     def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
         if self.model.aux_hidden_state_layers:
             return tuple(self.model.aux_hidden_state_layers)
-        num_layers = len(self.model.layers)
+        # Global layer count: the default draft layers are picked over the
+        # whole model, not over one stage's share. (Speculative decoding is
+        # rejected under PP>1, so in practice this only runs at PP=1.)
+        num_layers = self.model.stage.num_layers
         return (2, num_layers // 2, num_layers - 3)
 
     # ── KV Cache Management ──────────────────────────────────────────────
@@ -2267,9 +2486,17 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
     # <-- MODEL-SPECIFIC: sliding_window_size varies by layer
 
     def get_kv_spec(self):
-        """Returns KV cache specification for vLLM integration."""
+        """Returns KV cache specification for vLLM integration.
+
+        >>> PARALLELISM: PP — only this stage's layers appear here. <<<
+        vLLM merges the per-worker specs in the engine core, groups them over
+        the whole model, and then sizes every worker's pool to the most
+        constrained stage, so declaring only what this stage owns is both
+        correct and what caps the block count at the tightest stage.
+        The names stay global, which is what lets that merge line the stages up.
+        """
         layers = []
-        for i, layer in enumerate(self.model.layers):
+        for i, layer in self.model.owned_layers():
             layer_name = f"layers.{i}.self_attn"
             layers.append(
                 LayerSpec(
@@ -2284,8 +2511,12 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
         return KVSpec(layers=layers)
 
     def bind_kv_cache(self, kv_caches: dict[str, list[torch.Tensor, torch.Tensor]]):
-        """Binds pre-allocated KV cache tensors to attention layers."""
-        for i, layer in enumerate(self.model.layers):
+        """Binds pre-allocated KV cache tensors to attention layers.
+
+        Keyed by global layer ID, so a stage looks up exactly the caches vLLM
+        allocated for the layers it declared in :meth:`get_kv_spec`.
+        """
+        for i, layer in self.model.owned_layers():
             layer_name = f"layers.{i}.self_attn"
             if layer_name not in kv_caches:
                 raise Exception(f"KV cache for layer {layer_name} not initialized")
@@ -2324,7 +2555,17 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
 
         mappings = dict()
 
-        for layer_id in range(len(self.model.layers)):
+        # >>> PARALLELISM: PP — map only the layers this stage owns. <<<
+        # load_sharded_pipelined walks ``model.named_parameters()``, so a
+        # checkpoint tensor is read, dequantized and moved to device only if
+        # some local parameter maps to it. Restricting the mapping to owned
+        # global layer IDs is therefore what makes a stage load its share of
+        # the checkpoint and nothing more -- the same mechanism that keeps
+        # strict-mode validation of *required* local weights intact, because
+        # every local parameter still has to find its key.
+        owned_layer_ids = list(self.model.stage.layer_ids)
+
+        for layer_id in owned_layer_ids:
             layer_prefix = f"model.layers.{layer_id}"
 
             # <-- MODEL-SPECIFIC: Attention weight mappings
@@ -2375,7 +2616,7 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
             "gate_up_proj_blocks" in k for k in checkpoint.get_tensor_names()
         )
 
-        for layer_id in range(len(self.model.layers)):
+        for layer_id in owned_layer_ids:
             layer_prefix = f"model.layers.{layer_id}"
             if has_mxfp4:
                 mappings[f"{layer_prefix}.mlp.experts.gate_up_proj_weight"] = [
@@ -2427,8 +2668,8 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
 
         vllm_config = get_current_vllm_config()
 
-        for layer_id in range(len(self.model.layers)):
-            attn = self.model.layers[layer_id].self_attn
+        for layer_id, layer in self.model.owned_layers():
+            attn = layer.self_attn
 
             if vllm_config.cache_config.cache_dtype not in QUANTIZED_KV_CACHE_DTYPES:
                 continue

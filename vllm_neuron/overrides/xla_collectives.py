@@ -37,10 +37,17 @@ def _get_reduce_type(reduceOp: str) -> str:
 
 
 def _get_replica_groups_from_group_name(group_name):
-    """Extract replica groups from group name."""
+    """Extract replica groups from group name, in stage-local numbering.
+
+    See ``vllm_neuron.compile.stage_local``: the Neuron runtime numbers replicas
+    within a single pipeline stage, while torch.distributed reports global
+    ranks. Identity when pipeline parallelism is not active.
+    """
+    from vllm_neuron.compile.stage_local import stage_local_ranks
+
     try:
         group = _resolve_process_group(group_name)
-        ranks = dist.get_process_group_ranks(group)
+        ranks = stage_local_ranks(dist.get_process_group_ranks(group))
         return [ranks]  # xm APIs expect list of lists
     except Exception as e:
         logger.error(f"Could not resolve process group '{group_name}': {e}")

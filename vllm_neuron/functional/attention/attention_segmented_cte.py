@@ -625,8 +625,13 @@ def _nki_segmented_attention_cp_impl(
     q_scaled = q * scale
 
     # The kernel's replica_groups arg is a tuple of rank indices (converted to
-    # ReplicaGroup inside the NKI kernel). Use cp_group.ranks.
-    group_ranks = tuple(cp_group.ranks)
+    # ReplicaGroup inside the NKI kernel). Use cp_group.ranks, renumbered into
+    # the stage-local space the Neuron runtime uses -- identity at PP=1, and
+    # context parallelism is rejected under PP>1, but the numbering rule is the
+    # same everywhere a replica group reaches the runtime.
+    from vllm_neuron.compile.stage_local import stage_local_ranks
+
+    group_ranks = tuple(stage_local_ranks(list(cp_group.ranks)))
 
     # Pass the full k/v cache. The kernel uses k_cache.shape[0] to compute
     # max_prior_tokens and iterates accordingly. The runtime kvp_q_offset

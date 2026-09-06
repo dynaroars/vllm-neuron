@@ -140,6 +140,24 @@ def _get_checkpoint_source(
         return _HFCheckpointSource(model_name_or_path, file_extension, cache_dir)
 
 
+def _page_cache_store_prefix() -> str:
+    """Key-space prefix for the page-cache readiness store.
+
+    Empty outside pipeline parallelism, so the existing key layout is
+    unchanged; ``"pp<k>/"`` inside one, so each stage's ranks coordinate only
+    among themselves.
+    """
+    try:
+        from vllm_neuron.parallel.pipeline import pipeline_stage_or_none
+
+        stage = pipeline_stage_or_none()
+    except Exception:  # pragma: no cover - defensive; PP is simply not active
+        return ""
+    if stage is None or not stage.enabled:
+        return ""
+    return f"pp{stage.stage_index}/"
+
+
 class SafetensorsCheckpoint:
     """
     Manages multi-process loading of tensors from safetensors checkpoint files distributed across multiple files.
@@ -330,6 +348,13 @@ class SafetensorsCheckpoint:
         cached_files_store: torch.distributed.Store = (
             torch.distributed.distributed_c10d._get_default_store()
         )
+        # The store is world-wide but the page cache is per host. Under pipeline
+        # parallelism the stages are separate cohorts -- often on separate hosts
+        # -- that each page in their own subset of files. Sharing one key space
+        # would let stage 1 see stage 0's "file ready" flag and start reading a
+        # file its own host has neither paged in nor, for a HuggingFace-backed
+        # checkpoint, downloaded yet. Give each cohort its own key prefix.
+        store_prefix = _page_cache_store_prefix()
 
         tensor_queue: queue.Queue = (
             queue.Queue()
@@ -365,6 +390,7 @@ class SafetensorsCheckpoint:
                 world_size,
                 cached_files_store,
                 shutdown_event,
+                store_prefix,
             )
             device_future = executor.submit(
                 self._load_to_device,
@@ -385,7 +411,7 @@ class SafetensorsCheckpoint:
                 for file_name in self._safetensor_file_names:
                     if file_name in processed_files:
                         continue
-                    if cached_files_store.check([file_name]):
+                    if cached_files_store.check([store_prefix + file_name]):
                         processed_files.add(file_name)
 
                         # Update tensor-to-file mapping for this file
@@ -487,6 +513,7 @@ class SafetensorsCheckpoint:
         world_size: int,
         cached_files_store: torch.distributed.Store,
         shutdown_event: threading.Event,
+        store_prefix: str = "",
     ) -> None:
         """
         Loads this rank's portion of checkpoint files into the OS page cache.
@@ -504,6 +531,8 @@ class SafetensorsCheckpoint:
                 to track which files have been successfully cached. Keys are file names,
                 values are local file paths.
             shutdown_event: Event to signal early termination if an error occurs elsewhere.
+            store_prefix: Key-space prefix isolating this cohort of ranks in the
+                world-wide store. Empty outside pipeline parallelism.
         """
         import time
 
@@ -530,7 +559,7 @@ class SafetensorsCheckpoint:
                             pass
 
                     # Add to distributed store so other threads/processes know this file is ready
-                    cached_files_store.add(file_name, 1)
+                    cached_files_store.add(store_prefix + file_name, 1)
                     cached_files.append(file_name)
 
         except Exception as e:

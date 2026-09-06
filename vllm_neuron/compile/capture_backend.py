@@ -53,15 +53,25 @@ def setup_workdir_common(
     workdir = f"{base_workdir}/{compilation_hash}"
     if per_rank and dist.is_initialized():
         from vllm_neuron.compile.platform import get_server_prefix
+        from vllm_neuron.compile.stage_local import stage_artifact_namespace
         from vllm.distributed.parallel_state import get_tp_group
 
         tp_group = get_tp_group()
         tp_local_rank = tp_group.rank_in_group
         prefix = get_server_prefix()
+        # Every worker of a pipeline shares one NEURON_VISIBLE_DEVICES window,
+        # so get_server_prefix() cannot tell stage 0 rank 0 from stage 1 rank 0
+        # -- both would write "dev0_3.rank0" and the later one would overwrite
+        # the earlier one's captures. The stage fragment separates them; it is
+        # empty at PP=1, leaving existing capture paths exactly as they were.
+        stage_ns = stage_artifact_namespace()
+        leaf = f"rank{tp_local_rank}"
+        if stage_ns:
+            leaf = f"{stage_ns}.{leaf}"
         if prefix:
-            workdir = f"{workdir}/{prefix}.rank{tp_local_rank}"
+            workdir = f"{workdir}/{prefix}.{leaf}"
         else:
-            workdir = f"{workdir}/rank{tp_local_rank}"
+            workdir = f"{workdir}/{leaf}"
     return workdir, compilation_hash, base_workdir
 
 

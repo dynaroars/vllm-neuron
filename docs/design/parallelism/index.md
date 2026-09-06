@@ -11,6 +11,7 @@ in the features guide.
 | [Data parallelism](data_parallelism.md) | Data parallelism overview |
 | [Decode Context Parallelism](dcp.md) | KV cache sequence sharding for long contexts |
 | [Expert parallelism](expert_parallelism.md) | Expert parallelism for MoE |
+| [Pipeline parallelism](pipeline-parallelism.md) | Contiguous decoder-layer stages over TCP, for models that do not fit |
 | [Tensor parallelism](tensor_parallelism.md) | Tensor parallelism overview |
 | [Vision encoder parallelism](vision_encoder_parallelism.md) | Independent TP/DP for vision encoders |
 
@@ -23,6 +24,7 @@ component_dp_sharding
 data_parallelism
 dcp
 expert_parallelism
+pipeline-parallelism
 tensor_parallelism
 vision_encoder_parallelism
 :::

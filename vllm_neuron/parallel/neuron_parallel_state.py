@@ -99,6 +99,11 @@ _NEURON_INTERNODE_EP: GroupCoordinator | None = None
 # Node group (all ranks on the same server), independent of any parallelism dim
 _NEURON_NODE_GROUP: GroupCoordinator | None = None
 
+# Pipeline-parallel activation transport (None when PP=1). Not a
+# GroupCoordinator: the pipeline only ever does point-to-point send/recv of
+# host tensors, so it holds a raw Gloo process group with a bounded timeout.
+_NEURON_PIPELINE_TRANSPORT = None
+
 # Stashed original so our destroy wrapper can call through
 _ORIGINAL_DESTROY_MODEL_PARALLEL = None
 
@@ -820,6 +825,110 @@ def _create_neuron_groups(
         _NEURON_VISION_DP = None
 
 
+def _create_pipeline_state(
+    pipeline_parallel_size: int,
+    tensor_parallel_size: int,
+    num_hidden_layers: int,
+    pipeline_layer_counts: list[int] | None,
+    timeout: timedelta | None,
+) -> None:
+    """Install this rank's pipeline stage descriptor and activation transport.
+
+    Runs on every rank, PP=1 included: the descriptor is what lets the rest of
+    the codebase ask "which layers do I own?" without branching on whether the
+    pipeline is split. Only the transport is PP>1-only, because with one stage
+    there is no boundary to cross.
+
+    Rank ordering is stage-major (``global_rank = pp_rank * TP + tp_rank``),
+    matching vLLM's own reshape of the world into ``[..., PP, TP]``. The
+    transport groups are therefore *columns* of that layout: all stages at one
+    tensor-parallel position. Rank ``t`` of stage ``k`` talks only to rank ``t``
+    of stages ``k-1`` and ``k+1``, so an activation shard never changes hands
+    between TP positions and never needs re-laying out.
+
+    ``dist.new_group`` is collective, so every column group is created by every
+    rank in the same order; each rank then keeps the one it belongs to.
+    """
+    import torch.distributed as dist
+
+    from vllm_neuron.parallel.pipeline import PipelineStage, set_pipeline_stage
+    from vllm_neuron.parallel.pipeline_transport import PipelineTransport
+
+    global _NEURON_PIPELINE_TRANSPORT
+
+    world_rank = dist.get_rank() if dist.is_initialized() else 0
+    pp_rank = world_rank // tensor_parallel_size
+
+    stage = PipelineStage.build(
+        stage_index=pp_rank,
+        num_stages=pipeline_parallel_size,
+        num_layers=num_hidden_layers,
+        layer_counts=pipeline_layer_counts,
+        tensor_parallel_size=tensor_parallel_size,
+    )
+    set_pipeline_stage(stage)
+    logger.info("Pipeline: rank %d is %s", world_rank, stage.describe())
+
+    if pipeline_parallel_size == 1:
+        _NEURON_PIPELINE_TRANSPORT = None
+        return
+
+    # A bounded timeout is the pipeline's only liveness mechanism. A worker that
+    # raises does not die -- MultiprocExecutor's busy loop logs the exception and
+    # keeps looping, and only the output rank's reply is ever read -- so a failed
+    # upstream stage would otherwise leave the downstream stage blocked in recv
+    # forever and the engine waiting on a reply that never comes. With a timeout,
+    # the stall surfaces on the output rank as a raised error and propagates
+    # through the executor's normal failure path.
+    timeout_seconds = timeout.total_seconds() if timeout is not None else 600.0
+    group_timeout = timedelta(seconds=timeout_seconds)
+
+    my_group = None
+    for tp_position in range(tensor_parallel_size):
+        column_ranks = [
+            pp * tensor_parallel_size + tp_position
+            for pp in range(pipeline_parallel_size)
+        ]
+        group = dist.new_group(
+            ranks=column_ranks, backend="gloo", timeout=group_timeout
+        )
+        if world_rank in column_ranks:
+            my_group = group
+
+    if my_group is None:
+        raise RuntimeError(
+            f"rank {world_rank} did not land in any pipeline column group for "
+            f"PP={pipeline_parallel_size}, TP={tensor_parallel_size}"
+        )
+
+    tp_position = world_rank % tensor_parallel_size
+    prev_rank = (
+        None if stage.is_first else (pp_rank - 1) * tensor_parallel_size + tp_position
+    )
+    next_rank = (
+        None if stage.is_last else (pp_rank + 1) * tensor_parallel_size + tp_position
+    )
+
+    _NEURON_PIPELINE_TRANSPORT = PipelineTransport(
+        group=my_group,
+        prev_global_rank=prev_rank,
+        next_global_rank=next_rank,
+        timeout_seconds=timeout_seconds,
+    )
+    logger.info(
+        "Pipeline transport: rank %d recv<-%s send->%s (gloo, timeout %.0fs)",
+        world_rank,
+        prev_rank,
+        next_rank,
+        timeout_seconds,
+    )
+
+
+def get_neuron_pipeline_transport():
+    """Return this rank's :class:`PipelineTransport`, or None when PP=1."""
+    return _NEURON_PIPELINE_TRANSPORT
+
+
 def _patch_destroy() -> None:
     """Wrap vLLM's ``destroy_model_parallel`` to also destroy Neuron groups."""
     global _ORIGINAL_DESTROY_MODEL_PARALLEL
@@ -865,6 +974,7 @@ def _patch_getters() -> None:
     vllm_parallel_state.get_neuron_internode_ep_group = get_neuron_internode_ep_group
     vllm_parallel_state.get_node_group = get_node_group
     vllm_parallel_state.is_internode_group = is_internode_group
+    vllm_parallel_state.get_neuron_pipeline_transport = get_neuron_pipeline_transport
 
 
 def _neuron_destroy_model_parallel() -> None:
@@ -899,6 +1009,8 @@ def init_neuron_distributed_environment(
     vision_dp_size: int = 1,
     nnodes: int = 1,
     timeout: timedelta | None = None,
+    num_hidden_layers: int | None = None,
+    pipeline_layer_counts: list[int] | None = None,
 ) -> None:
     """
     Initialize all distributed state for Neuron in one call.
@@ -925,6 +1037,11 @@ def init_neuron_distributed_environment(
         vision_tp_size: Vision TP degree (default 1 means no vision TP).
         vision_dp_size: Vision DP degree (default 1 means no vision DP).
         nnodes: Number of nodes in the deployment.
+        num_hidden_layers: Decoder-layer count of the model being served.
+            Required when ``pipeline_parallel_size > 1`` so the layers can be
+            partitioned across stages; ignored at PP=1.
+        pipeline_layer_counts: Optional explicit per-stage layer counts. See
+            ``vllm_neuron.parallel.pipeline.partition_layers``.
     """
     # 1. vLLM distributed init (dist.init_process_group + _WORLD)
     init_distributed_environment(
@@ -945,7 +1062,24 @@ def init_neuron_distributed_environment(
         backend=backend,
     )
 
-    # 3. Neuron-specific groups (EP, Sampling DP, attention DP, DCP KV, etc.)
+    # 3. Pipeline stage descriptor + activation transport. Before the Neuron
+    #    groups because those are stage-local and the descriptor defines what
+    #    "this stage" means.
+    if pipeline_parallel_size > 1 and num_hidden_layers is None:
+        raise ValueError(
+            "pipeline_parallel_size > 1 requires the model's decoder-layer "
+            "count to partition the layers across stages, but none was passed "
+            "to init_neuron_distributed_environment()."
+        )
+    _create_pipeline_state(
+        pipeline_parallel_size=pipeline_parallel_size,
+        tensor_parallel_size=tensor_parallel_size,
+        num_hidden_layers=num_hidden_layers if num_hidden_layers else 1,
+        pipeline_layer_counts=pipeline_layer_counts,
+        timeout=timeout,
+    )
+
+    # 4. Neuron-specific groups (EP, Sampling DP, attention DP, DCP KV, etc.)
     _create_neuron_groups(
         ep_degree,
         sampling_dp_degree,
@@ -958,7 +1092,7 @@ def init_neuron_distributed_environment(
         nnodes,
     )
 
-    # 4. Patch vLLM's module with getters and destroy wrapper
+    # 5. Patch vLLM's module with getters and destroy wrapper
     _patch_getters()
     _patch_destroy()
 
@@ -1073,6 +1207,10 @@ def initialize_neuron_parallel_state(
     vision_dp_size: int = 1,
     dcp_size: int = 1,
     nnodes: int = 1,
+    pipeline_parallel_size: int = 1,
+    num_hidden_layers: int | None = None,
+    pipeline_layer_counts: list[int] | None = None,
+    timeout: timedelta | None = None,
     *,
     tp_global_ranks: list[int] | None = None,
     local_rank: int | None = None,
@@ -1099,6 +1237,11 @@ def initialize_neuron_parallel_state(
         vision_tp_size: Vision TP degree (default 1, full DP).
         vision_dp_size: Vision DP degree (1 means no vision DP).
         nnodes: Number of nodes in the deployment.
+        pipeline_parallel_size: Pipeline parallelism degree.
+        num_hidden_layers: Decoder-layer count, required when
+            ``pipeline_parallel_size > 1``.
+        pipeline_layer_counts: Optional explicit per-stage layer counts.
+        timeout: Bound on pipeline transport operations.
         tp_global_ranks: Global ranks forming the TP group for this rank's
             DP replica. When provided, bootstraps vLLM's parallel state.
         local_rank: Local rank on this node.
@@ -1122,6 +1265,20 @@ def initialize_neuron_parallel_state(
             dcp_size=dcp_size,
             nnodes=nnodes,
         )
+    if pipeline_parallel_size > 1 and num_hidden_layers is None:
+        raise ValueError(
+            "pipeline_parallel_size > 1 requires num_hidden_layers to partition "
+            "the decoder layers across stages."
+        )
+    _create_pipeline_state(
+        pipeline_parallel_size=pipeline_parallel_size,
+        tensor_parallel_size=(
+            len(tp_global_ranks) if tp_global_ranks is not None else 1
+        ),
+        num_hidden_layers=num_hidden_layers if num_hidden_layers else 1,
+        pipeline_layer_counts=pipeline_layer_counts,
+        timeout=timeout,
+    )
     _create_neuron_groups(
         ep_degree,
         sampling_dp_degree,
@@ -1470,7 +1627,16 @@ def destroy_neuron_parallel_state() -> None:
     global _NEURON_INTRANODE_EP
     global _NEURON_INTERNODE_EP
     global _NEURON_NODE_GROUP
+    global _NEURON_PIPELINE_TRANSPORT
     global _ORIGINAL_DESTROY_MODEL_PARALLEL
+
+    # The pipeline transport holds a raw Gloo group, not a GroupCoordinator, so
+    # it is dropped here rather than in the coordinator loop below. The stage
+    # descriptor goes with it: a re-init must be free to install a new one.
+    _NEURON_PIPELINE_TRANSPORT = None
+    from vllm_neuron.parallel.pipeline import reset_pipeline_stage
+
+    reset_pipeline_stage()
 
     # Collect unique groups to destroy (some may be aliased)
     seen_ids = set()

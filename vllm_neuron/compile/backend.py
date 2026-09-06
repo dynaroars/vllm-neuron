@@ -193,9 +193,17 @@ def compile(gm: torch.fx.GraphModule, example_inputs, options: dict = {}) -> cal
 
     gm, example_inputs = preprocess_and_validate_inputs(gm, example_inputs)
 
-    # Get device info
-    g_device_id = dist.get_rank() if dist.is_initialized() else 0
-    g_device_count = dist.get_world_size() if dist.is_initialized() else 1
+    # Get device info, in the numbering the Neuron runtime actually uses.
+    #
+    # A stage's collectives run on a communicator of exactly TP participants,
+    # numbered 0..TP-1, whatever window of global ranks the stage occupies. At
+    # PP=1 the global rank *is* that number, which is why this reduces to the
+    # world; at PP>1, rank 2 of a TP=2 pipeline is replica 0 of stage 1, and
+    # handing the runtime a global 2 would ask for a replica the communicator
+    # does not have.
+    from vllm_neuron.compile.stage_local import stage_local_device_identity
+
+    g_device_id, g_device_count = stage_local_device_identity()
 
     # Cache configuration
     use_cache = not envs.VLLM_NEURON_DISABLE_COMPILE_CACHE

@@ -206,6 +206,41 @@ def _offset_comm_id_port(addr: str, data_parallel_index: int) -> str:
     return f"{host}:{int(port) + data_parallel_index}"
 
 
+def _stage_local_ccom_addr(stage) -> str:
+    """Pick a CCOM root endpoint for one pipeline stage.
+
+    Every stage runs its own Neuron communicator, so every stage needs its own
+    bootstrap endpoint -- and the two constraints on that endpoint are that it
+    be unique per stage and that it be reachable from the stage's own ranks.
+
+    A pipeline stage never crosses a host (the platform rejects placements where
+    a tensor-parallel group would), so the stage's own host is the right place
+    to root it. ``MASTER_ADDR`` is not: that is the *engine's* head node, and
+    for a stage living on the second host it would point the bootstrap at a
+    machine none of the stage's ranks runs on.
+
+    The port is keyed on the first Neuron core the stage occupies, which is
+    unique among stages colocated on one host and stable across restarts. Two
+    stages on *different* hosts may land on the same port, which is fine: they
+    are different sockets on different machines.
+    """
+    from vllm.utils.network_utils import get_ip
+    from vllm_neuron.utils.hardware_config import parse_range_list
+
+    host = get_ip()
+    visible = os.environ.get("NEURON_VISIBLE_DEVICES", "")
+    devices = parse_range_list(visible) if visible else []
+    if devices:
+        # This rank's slot within the host's device window, rounded down to the
+        # start of its stage's slice.
+        tp_size = stage.tensor_parallel_size
+        stage_slot = (devices.index(int(os.environ["NEURON_RT_VISIBLE_CORES"]))
+                      // tp_size) * tp_size
+        first_core = devices[stage_slot]
+        return f"{host}:{_CCOM_BASE_PORT + first_core}"
+    return f"{host}:{get_open_port()}"
+
+
 def rendezvous_ccom_bootstrap(data_parallel_index: int = 0):
     """Broadcast NEURON_RT_ROOT_COMM_ID from rank 0 via gloo.
 
@@ -253,6 +288,39 @@ def rendezvous_ccom_bootstrap(data_parallel_index: int = 0):
     import torch.distributed as dist
 
     if envs.VLLM_NEURON_CPU_MODE or envs.VLLM_NEURON_CPU_COMPILE:
+        return
+
+    from vllm_neuron.parallel.pipeline import pipeline_stage_or_none
+
+    stage = pipeline_stage_or_none()
+    if stage is not None and stage.enabled:
+        # >>> PARALLELISM: PP — one bootstrap endpoint *per stage* <<<
+        # The gloo world spans the whole pipeline, but each stage forms its own
+        # Neuron communicator. Broadcasting one endpoint world-wide would make
+        # every stage's ranks race onto a single root socket sized for one
+        # communicator. So the rendezvous happens inside the stage's own TP
+        # group, rooted at that stage's first rank, on an endpoint derived from
+        # the stage's own host and core window.
+        tp_group = get_tp_group()
+        stage_root = tp_group.ranks[0]
+        addr = _stage_local_ccom_addr(stage) if dist.get_rank() == stage_root else None
+        addr_list = [addr]
+        dist.broadcast_object_list(
+            addr_list,
+            src=stage_root,
+            group=tp_group.cpu_group,
+            device=torch.device("cpu"),
+        )
+        addr = addr_list[0]
+        os.environ["NEURON_RT_ROOT_COMM_ID"] = addr
+        logger.info(
+            "CCOM bootstrap rendezvous (pipeline stage %d/%d): "
+            "NEURON_RT_ROOT_COMM_ID=%s (rank %d)",
+            stage.stage_index,
+            stage.num_stages,
+            addr,
+            dist.get_rank(),
+        )
         return
 
     if dist.get_rank() == 0:
@@ -645,9 +713,26 @@ class NeuronWorker(WorkerBase):
         if self._use_neuron_device():
             visible_devices = self._get_visible_devices()
 
-            if os.environ.get("NEURON_SKIP_EFA_AFFINITY", "0") == "0":
+            # >>> PARALLELISM: PP — no EFA anywhere on the pipeline path <<<
+            # Under pipeline parallelism the only cross-host traffic is TCP:
+            # control messages, activations, and the scheduler's token
+            # feedback. Neuron collectives never leave a stage, and the
+            # NIXL/libfabric transfer paths are rejected in config validation.
+            # EFA discovery would still probe /sys/class/infiniband and pin CPU
+            # affinity to an EFA NUMA node that nothing on this path uses -- and
+            # fail loudly on hosts with no EFA device at all -- so skip both.
+            pipeline_active = (
+                self.vllm_config.parallel_config.pipeline_parallel_size > 1
+            )
+            if pipeline_active:
+                logger.info(
+                    "Pipeline parallelism: skipping EFA discovery and "
+                    "EFA-based CPU affinity; cross-stage traffic is TCP only."
+                )
+            elif os.environ.get("NEURON_SKIP_EFA_AFFINITY", "0") == "0":
                 self._set_efa_affinity(visible_devices)
-            self._set_cpu_affinity()
+            if not pipeline_active:
+                self._set_cpu_affinity()
 
             # Set visible cores and platform device count. The worker thread
             # has one visible core, while the platform device count is the
@@ -755,6 +840,16 @@ class NeuronWorker(WorkerBase):
         vnc = VisionNeuronConfig.from_dict(vision_config_dict or {})
         vision_tp_size, vision_dp_size = vnc.resolve_tp_dp(parallel_config.world_size)
 
+        # The stage descriptor is built during distributed init and read from
+        # there for the rest of the process's life, so the layer count and the
+        # requested partition have to be available now -- before the model is
+        # constructed, since construction is what consults the descriptor to
+        # decide which layers to instantiate.
+        num_hidden_layers = getattr(
+            vllm_config.model_config.hf_config, "num_hidden_layers", None
+        )
+        pipeline_layer_counts = neuron_config_dict.get("pipeline_layer_counts")
+
         init_neuron_distributed_environment(
             rank=rank,
             local_rank=local_rank,
@@ -763,6 +858,8 @@ class NeuronWorker(WorkerBase):
             backend=dist_backend,
             tensor_parallel_size=parallel_config.tensor_parallel_size,
             pipeline_parallel_size=parallel_config.pipeline_parallel_size,
+            num_hidden_layers=num_hidden_layers,
+            pipeline_layer_counts=pipeline_layer_counts,
             decode_context_parallel_size=parallel_config.decode_context_parallel_size,
             ep_degree=ep_degree,
             sampling_dp_degree=sampling_dp_degree,

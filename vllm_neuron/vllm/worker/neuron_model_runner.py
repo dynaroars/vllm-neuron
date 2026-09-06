@@ -877,6 +877,28 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self.lm_head_tp_size = lm_head_tp_group.world_size
             self.lm_head_dp_group = get_neuron_lm_head_dp_group()
 
+        # >>> PARALLELISM: PP — this worker's stage, and its two neighbours <<<
+        # The descriptor was built during distributed init; the transport is
+        # None at PP=1. ``_pipeline_step`` is a monotonic per-worker step
+        # counter stamped into every activation header: all stages advance it
+        # in lockstep because all stages consume the same scheduler output, so
+        # a mismatch means the pipeline has desynchronized and is caught at the
+        # boundary rather than fifteen layers later.
+        from vllm_neuron.parallel.neuron_parallel_state import (
+            get_neuron_pipeline_transport,
+        )
+        from vllm_neuron.parallel.pipeline import pipeline_stage_or_none
+
+        self.pipeline_stage = pipeline_stage_or_none()
+        self.pipeline_transport = (
+            get_neuron_pipeline_transport()
+            if self.pipeline_stage is not None and self.pipeline_stage.enabled
+            else None
+        )
+        self._pipeline_step = 0
+        if self.pipeline_transport is not None:
+            logger.info("NeuronModelRunner runs %s", self.pipeline_stage.describe())
+
         # block_size is logged in initialize_kv_cache (post-override). At this
         # point in __init__ it may still hold vLLM's pre-override default.
         logger.info(
@@ -4603,6 +4625,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             rank=rank_tensor,
             logit_mask=dummy_logit_mask,
         )
+        self._maybe_add_warmup_hidden_states(
+            warmup_kwargs, num_tokens=num_tokens, is_prefill=True, device=device
+        )
         if rotary_position_ids is not None:
             warmup_kwargs["rotary_position_ids"] = rotary_position_ids
         if self.supports_mm_inputs:
@@ -4944,6 +4969,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     device=device,
                 )
             )
+        self._maybe_add_warmup_hidden_states(
+            decode_warmup_kwargs,
+            num_tokens=num_tokens,
+            is_prefill=False,
+            device=device,
+        )
         if rotary_position_ids is not None:
             decode_warmup_kwargs["rotary_position_ids"] = rotary_position_ids
         # For multimodal models, decode NEFF does not include the merge path —
@@ -5723,6 +5754,18 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 rotary_position_ids=rotary_position_ids,
                 mm_kwargs=mm_kwargs,
             )
+
+        # >>> PARALLELISM: PP — an intermediate stage's step ends here <<<
+        # Its activations are already on the wire. Leaving execute_model_state
+        # unset makes the executor's follow-up sample_tokens() return None on
+        # this rank, and this rank is never the executor's output rank, so the
+        # value returned here is discarded. The request bookkeeping this stage
+        # still needs -- which tokens were sampled -- reaches it next step
+        # through SchedulerOutput.new_token_ids, which upstream populates
+        # precisely because PP is enabled and scheduling is synchronous.
+        if model_output_tensor is None and self.pipeline_transport is not None:
+            self.kv_connector_output = kv_connector_output
+            return EMPTY_MODEL_RUNNER_OUTPUT
 
         # Store the last-accepted token from the rejection sampler (spec
         # decode only) so the next step's transition handler can use it
@@ -6938,6 +6981,73 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
         )
 
+    # ── Pipeline-parallel boundary ───────────────────────────────────────
+
+    def _maybe_add_warmup_hidden_states(
+        self, warmup_kwargs: dict, num_tokens: int, is_prefill: bool, device
+    ) -> None:
+        """Give a non-first stage a synthetic activation input for warmup.
+
+        Warmup exists to compile this stage's graphs, and a stage that waited
+        for real upstream activations could not compile until the whole
+        pipeline was already running -- a deadlock, since the upstream stage is
+        itself still warming up. So the boundary tensor is synthesized locally,
+        in exactly the shape and dtype the real one will have. Nothing crosses
+        the wire during warmup.
+
+        No-op on stage 0 and at PP=1, where the graph takes token IDs.
+        """
+        if self.pipeline_transport is None or self.pipeline_stage.is_first:
+            return
+        hidden_size = self.model.config.hidden_size
+        rows = num_tokens
+        if is_prefill:
+            rows = num_tokens // self.pipeline_stage.tensor_parallel_size
+        warmup_kwargs["hidden_states_in"] = torch.zeros(
+            rows,
+            hidden_size,
+            dtype=self._pipeline_boundary_dtype(),
+            device=device,
+        )
+
+    def _pipeline_boundary_dtype(self) -> torch.dtype:
+        """Dtype of the activations crossing a pipeline stage boundary."""
+        return self.model.config.torch_dtype
+
+    def _pipeline_boundary_shape(
+        self, input_ids: torch.Tensor, attn_metadata: AttentionMetadata | None
+    ) -> tuple[int, int]:
+        """Shape of the activations crossing a pipeline stage boundary.
+
+        The transport preserves layout, so this mirrors what the model produces
+        rather than imposing anything: prefill runs sequence-parallel, so each
+        rank holds ``T / TP`` rows; decode does not, so each rank holds all
+        ``T``. Both are derived from the same padded ``input_ids`` every stage
+        was handed by the same scheduler output, which is why every stage
+        computes the same answer without exchanging it.
+        """
+        num_tokens = input_ids.shape[0]
+        hidden_size = self.model.config.hidden_size
+        if self._pipeline_step_is_prefill(attn_metadata):
+            tp_world = self.pipeline_stage.tensor_parallel_size
+            if num_tokens % tp_world != 0:
+                raise ValueError(
+                    f"prefill token count {num_tokens} is not divisible by the "
+                    f"tensor-parallel degree {tp_world}; the sequence-parallel "
+                    "activation shard would be ragged across the pipeline "
+                    "boundary."
+                )
+            return (num_tokens // tp_world, hidden_size)
+        return (num_tokens, hidden_size)
+
+    @staticmethod
+    def _pipeline_step_is_prefill(attn_metadata: AttentionMetadata | None) -> bool:
+        """Whether this step runs the prefill graph, from attention metadata."""
+        if not attn_metadata:
+            return False
+        first = next(iter(attn_metadata.values()))
+        return first["max_query_len"] > first["decode_token_threshold"]
+
     def _execute_model_forward(
         self,
         input_ids: torch.Tensor,
@@ -7041,6 +7151,22 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             "rank": self.rank_tensor,
         }
         model_kwargs["logit_mask"] = logit_mask
+
+        # >>> PARALLELISM: PP — take delivery of the previous stage's output <<<
+        # This blocks until the upstream stage has finished its share of the
+        # step, which is what serializes the pipeline: one scheduled batch
+        # traverses the stages at a time. The receive is deliberately here,
+        # outside the compiled forward, so the graph stays a plain
+        # tensor-in/tensor-out function with no collective at its edge.
+        pipeline_step = self._pipeline_step
+        self._pipeline_step += 1
+        if self.pipeline_transport is not None and not self.pipeline_stage.is_first:
+            model_kwargs["hidden_states_in"] = self.pipeline_transport.recv_activations(
+                expected_shape=self._pipeline_boundary_shape(input_ids, attn_metadata),
+                expected_dtype=self._pipeline_boundary_dtype(),
+                device=self.device,
+                step_id=pipeline_step,
+            )
         if rotary_position_ids is not None:
             model_kwargs["rotary_position_ids"] = rotary_position_ids.to(self.device)
 
@@ -7127,6 +7253,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         with self._snapshot_capture_context(positions, spec_decode_metadata):
             with model_forward_context(self.vllm_config):
                 model_output = self.model(**model_kwargs)
+
         if self._tensor_replacer is not None:
             set_active_context(None)
         if self._target_tensor_capture is not None:
@@ -7141,6 +7268,21 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 is_prefill=_is_pf,
                 req_ids=list(self.input_batch.req_ids),
             )
+
+        # >>> PARALLELISM: PP — hand this stage's activations downstream <<<
+        # An intermediate stage's model returns hidden states and nothing else:
+        # no logits, no sampled tokens, no aux states. It ships them and is
+        # done for the step. The runner returns a (None, None, None) triple so
+        # execute_model leaves ``execute_model_state`` unset, which is what
+        # makes the later sample_tokens() a no-op on this rank.
+        #
+        # Placed after the replacement/capture teardown above so a debug
+        # session on an intermediate stage still tears its context down; placed
+        # before the output parsing below because none of it applies -- there
+        # are no logits or sampled tokens on this stage to parse.
+        if self.pipeline_transport is not None and not self.pipeline_stage.is_last:
+            self.pipeline_transport.send_activations(model_output, pipeline_step)
+            return None, None, None
 
         # Determine bucket name for NEFF execution count metric.
         first_attn_metadata = (
@@ -8556,6 +8698,23 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         )
 
         # Initialize the KV Cache tensors
+        #
+        # Log the plan before allocating any of it. A KV pool that does not fit
+        # surfaces as an opaque NRT resource failure inside torch.zeros, with
+        # nothing in the log saying how large the pool was meant to be -- which
+        # is exactly the number needed to tell an over-large budget from a
+        # genuinely too-small device.
+        planned_bytes = sum(t.size for t in kv_cache_config.kv_cache_tensors)
+        logger.info(
+            "KV cache pool: %d blocks, %d tensor(s), %.2f GiB total (%s)",
+            kv_cache_config.num_blocks,
+            len(kv_cache_config.kv_cache_tensors),
+            planned_bytes / (1024**3),
+            ", ".join(
+                f"{t.size / (1024**3):.2f} GiB x{len(t.shared_by)}"
+                for t in kv_cache_config.kv_cache_tensors
+            ),
+        )
         kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
         isolate_shared_tensors = bool(
             getattr(self.model, "requires_independent_kv_cache_tensors", False)

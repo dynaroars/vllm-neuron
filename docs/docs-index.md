@@ -256,6 +256,7 @@ Run the automated debugger pipeline and interpret results.
 | [Data parallelism](design/parallelism/data_parallelism.md) | Data parallelism overview |
 | [Decode Context Parallelism](design/parallelism/dcp.md) | KV cache sequence sharding for long contexts |
 | [Expert parallelism](design/parallelism/expert_parallelism.md) | Expert parallelism for MoE |
+| [Pipeline parallelism](design/parallelism/pipeline-parallelism.md) | Contiguous decoder-layer stages over TCP, for models that do not fit |
 | [Tensor parallelism](design/parallelism/tensor_parallelism.md) | Tensor parallelism overview |
 | [Vision encoder parallelism](design/parallelism/vision_encoder_parallelism.md) | Independent TP/DP for vision encoders |
 

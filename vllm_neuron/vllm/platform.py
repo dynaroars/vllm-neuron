@@ -428,6 +428,7 @@ class NeuronPlatform(Platform):
         cls._maybe_enable_moe_for_component_dp(vllm_config)
 
         cls._validate_dcp_config(vllm_config)
+        cls._validate_pipeline_parallel_config(vllm_config)
         cls._auto_set_neuron_connector_module_path(vllm_config)
         cls._auto_set_neuron_ec_connector_module_path(vllm_config)
         cls._validate_quantization_config(vllm_config)
@@ -798,6 +799,197 @@ class NeuronPlatform(Platform):
                 f"Component DP shards modules across DP replicas and needs "
                 f"multiple DP ranks to function."
             )
+
+    @classmethod
+    def _validate_pipeline_parallel_config(cls, vllm_config: "VllmConfig") -> None:
+        """Validate and finalize the configuration for pipeline parallelism.
+
+        The first pipeline release deliberately supports one shape: GPT-OSS in
+        BF16, tensor-parallel within each stage, one scheduled batch traversing
+        the stages at a time. Everything else that would interact with a stage
+        boundary -- expert parallelism, the component-DP columns, context
+        parallelism, speculative decoding, the disaggregation connectors -- is
+        rejected here with the flag that has to change, rather than being left
+        to fail somewhere inside a stage's forward pass.
+
+        No-op when ``pipeline_parallel_size == 1``, which is why PP=1 serving
+        is byte-for-byte unaffected by any of this.
+        """
+        parallel_config = vllm_config.parallel_config
+        pp_size = parallel_config.pipeline_parallel_size
+        if pp_size <= 1:
+            return
+
+        model_config = vllm_config.model_config
+        neuron_config = vllm_config.additional_config.get("neuron_config", {}) or {}
+
+        def _reject(what: str, fix: str) -> None:
+            raise ValueError(
+                f"pipeline_parallel_size={pp_size} does not support {what}. {fix}"
+            )
+
+        # ── Model family and precision ───────────────────────────────────
+        architecture = getattr(model_config, "architecture", None)
+        if architecture != "GptOssForCausalLM":
+            _reject(
+                f"model architecture {architecture!r}",
+                "Pipeline parallelism currently supports GPT-OSS only "
+                "(GptOssForCausalLM). Other model families are not yet "
+                "partitioned across stages.",
+            )
+        # The GPT-OSS factory picks MXFP4 by default on trn3, and MXFP4 has no
+        # stage-partitioned implementation. Require the choice to be explicit so
+        # a trn3 launch cannot silently select the unsupported path.
+        quantization = neuron_config.get("quantization")
+        if quantization != "bf16":
+            _reject(
+                f"quantization={quantization!r}",
+                'Pass \'"quantization": "bf16"\' in --additional-config '
+                "neuron_config. MXFP4 execution is not yet partitioned across "
+                "pipeline stages.",
+            )
+
+        # ── Parallelism dimensions that must stay collapsed ──────────────
+        if (
+            parallel_config.enable_expert_parallel
+            or neuron_config.get("ep_degree", 1) != 1
+        ):
+            _reject(
+                "expert parallelism",
+                "Each stage keeps every expert belonging to its own layers, "
+                "tensor-sharded. Drop --enable-expert-parallel and leave "
+                "ep_degree at 1.",
+            )
+        if parallel_config.data_parallel_size > 1:
+            _reject(
+                f"data_parallel_size={parallel_config.data_parallel_size}",
+                "Run one pipeline per engine: set --data-parallel-size 1.",
+            )
+        for field in (
+            "attention_dp_size",
+            "embedding_dp_size",
+            "lm_head_dp_size",
+            "mlp_dp_size",
+        ):
+            value = neuron_config.get(field, 1)
+            if value != 1:
+                _reject(
+                    f"{field}={value}",
+                    f"Component data parallelism is not supported across "
+                    f"pipeline stages. Leave {field} at 1.",
+                )
+        ods_config = neuron_config.get("on_device_sampling_config") or {}
+        sampling_dp = int(ods_config.get("sampling_dp_degree", 1)) if ods_config else 1
+        if sampling_dp != 1:
+            _reject(
+                f"sampling_dp_degree={sampling_dp}",
+                "Only the final stage samples. Leave sampling_dp_degree at 1.",
+            )
+        if parallel_config.decode_context_parallel_size > 1:
+            _reject(
+                "decode context parallelism",
+                "Set --decode-context-parallel-size 1.",
+            )
+        if getattr(parallel_config, "prefill_context_parallel_size", 1) > 1:
+            _reject(
+                "prefill context parallelism",
+                "Set --prefill-context-parallel-size 1.",
+            )
+
+        # ── Features whose control flow spans the stage boundary ─────────
+        if vllm_config.speculative_config is not None:
+            _reject(
+                "speculative decoding",
+                "The drafter runs against the full model, which no single "
+                "stage holds. Remove --speculative-config.",
+            )
+        if vllm_config.kv_transfer_config is not None:
+            _reject(
+                "a disaggregated KV connector",
+                "Cross-host pipeline traffic is TCP only; NIXL/libfabric "
+                "transfer paths are not initialized. Remove "
+                "--kv-transfer-config.",
+            )
+        if getattr(vllm_config, "ec_transfer_config", None) is not None:
+            _reject(
+                "a disaggregated encoder connector",
+                "Remove --ec-transfer-config.",
+            )
+
+        # ── Async scheduling ─────────────────────────────────────────────
+        # Under PP, the earlier stages learn each step's sampled tokens from
+        # the *scheduler*: upstream populates SchedulerOutput.new_token_ids for
+        # cached requests only when PP>1 and async scheduling is off
+        # (vllm/v1/core/sched/scheduler.py). With async scheduling on, that
+        # feedback never arrives and the earlier stages would build their next
+        # decode input from stale token IDs. vLLM resolves the async default to
+        # True before this hook runs, so an explicit request has to be
+        # recovered from argv -- the same technique
+        # apply_config_platform_defaults uses for --optimization-level.
+        scheduler_config = vllm_config.scheduler_config
+        explicit_async = any(
+            arg == "--async-scheduling" or arg.startswith("--async-scheduling=")
+            for arg in sys.argv
+        )
+        if explicit_async:
+            _reject(
+                "asynchronous scheduling",
+                "Earlier stages depend on the scheduler feeding back each "
+                "step's sampled tokens, which upstream only does under "
+                "synchronous scheduling. Pass --no-async-scheduling.",
+            )
+        if scheduler_config.async_scheduling:
+            logger.info(
+                "Pipeline parallelism (PP=%d): disabling asynchronous "
+                "scheduling so the scheduler feeds sampled tokens back to the "
+                "earlier stages.",
+                pp_size,
+            )
+            scheduler_config.async_scheduling = False
+
+        # ── Placement ────────────────────────────────────────────────────
+        tp_size = parallel_config.tensor_parallel_size
+        world_size = parallel_config.world_size
+        if world_size != tp_size * pp_size:
+            _reject(
+                f"world_size={world_size} with TP={tp_size}, PP={pp_size}",
+                "Workers must be homogeneous: every stage runs the same "
+                "tensor-parallel degree, so world_size must equal TP * PP.",
+            )
+        local_world_size = parallel_config.local_world_size
+        if local_world_size % tp_size != 0:
+            _reject(
+                f"a placement with {local_world_size} ranks per host and "
+                f"TP={tp_size}",
+                "A tensor-parallel group must not cross a host boundary -- its "
+                "collectives run on Neuron device links, which do not span "
+                "hosts. Choose a placement where the per-host rank count is a "
+                "multiple of the tensor-parallel degree.",
+            )
+
+        # ── Layer partition ──────────────────────────────────────────────
+        # Resolve the partition now so a bad pipeline_layer_counts fails at
+        # startup with the model's real layer count in the message, rather than
+        # at model construction inside a worker subprocess.
+        from vllm_neuron.parallel.pipeline import partition_layers
+
+        num_layers = getattr(model_config.hf_config, "num_hidden_layers", None)
+        if num_layers is None:
+            raise ValueError(
+                "pipeline parallelism needs the model's decoder-layer count, "
+                "but hf_config has no num_hidden_layers."
+            )
+        counts = partition_layers(
+            num_layers, pp_size, neuron_config.get("pipeline_layer_counts")
+        )
+        logger.info(
+            "Pipeline parallelism: %d stages over %d decoder layers, "
+            "partition %s, TP=%d per stage.",
+            pp_size,
+            num_layers,
+            counts,
+            tp_size,
+        )
 
     @classmethod
     def _validate_dcp_config(cls, vllm_config) -> None:

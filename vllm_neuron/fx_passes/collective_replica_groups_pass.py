@@ -72,6 +72,16 @@ class CollectiveReplicaGroupsPass(FXPass):
 
     @staticmethod
     def _resolve_ranks(group_name: str) -> List[int]:
-        """Resolve a process group name to its list of ranks."""
+        """Resolve a process group name to its replica IDs, stage-local.
+
+        ``torch.distributed`` answers in global ranks. The Neuron runtime
+        numbers replicas within one pipeline stage's communicator, so under
+        pipeline parallelism the two disagree: stage 1 of a TP=2 pipeline has
+        global ranks [2, 3] and replicas [0, 1]. Translating here means every
+        consumer -- HLO lowering and the compile-cache key alike -- sees the
+        same numbering the runtime will. Identity at PP=1.
+        """
+        from vllm_neuron.compile.stage_local import stage_local_ranks
+
         group = _resolve_process_group(group_name)
-        return dist.get_process_group_ranks(group)
+        return stage_local_ranks(dist.get_process_group_ranks(group))

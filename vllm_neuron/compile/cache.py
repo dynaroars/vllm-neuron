@@ -259,6 +259,17 @@ def create_cache_hash(
     if replica_groups_str:
         hash_components.append(replica_groups_str)
 
+    # Namespace the key by pipeline stage. Two stages with equal layer counts
+    # and equal TP compile structurally identical graphs, so without this they
+    # would collide on one cache entry -- and the entry records the stage that
+    # produced it, down to which weights the executable expects bound. Empty
+    # outside a pipeline, so PP=1 keys are byte-for-byte what they were.
+    from vllm_neuron.compile.stage_local import stage_artifact_namespace
+
+    stage_ns = stage_artifact_namespace()
+    if stage_ns:
+        hash_components.append(f"pipeline:{stage_ns}")
+
     # Add input tensor metadata
     for inp in example_inputs:
         shape_str = "x".join(map(str, inp.shape))

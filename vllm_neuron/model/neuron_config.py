@@ -167,6 +167,14 @@ class NeuronConfig:
     # for the packed layout (currently GPT-OSS and Llama3, incl. Eagle3) support
     # it; left off by default so other models keep the standard 4-D FP8 cache.
     fp8_packed_kv: bool = False
+    # Explicit decoder-layer partition across pipeline stages: one positive
+    # count per stage, summing to the model's decoder-layer count. Left None
+    # (the default) the layers are split into equal contiguous partitions with
+    # any remainder given to the earlier stages. Only meaningful when
+    # ``pipeline_parallel_size > 1``; see
+    # ``vllm_neuron.parallel.pipeline.partition_layers`` for the exact rules
+    # and docs/design/vllm/pipeline-parallelism.md for how to choose counts.
+    pipeline_layer_counts: list[int] | None = None
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "NeuronConfig":
@@ -244,6 +252,7 @@ class NeuronConfig:
                 "enable_structured_outputs", False
             ),
             fp8_packed_kv=config_dict.get("fp8_packed_kv", False),
+            pipeline_layer_counts=config_dict.get("pipeline_layer_counts"),
         )
 
     def __post_init__(self):
@@ -273,6 +282,28 @@ class NeuronConfig:
                 "enable_structured_outputs must be a boolean, "
                 f"got {self.enable_structured_outputs}"
             )
+        if self.pipeline_layer_counts is not None:
+            # Shape only. Whether the counts partition *this* model's layers is
+            # checked against the real layer count in partition_layers(), which
+            # runs once the model config is known.
+            if not isinstance(self.pipeline_layer_counts, (list, tuple)):
+                raise ValueError(
+                    "pipeline_layer_counts must be a list of positive integers, "
+                    f"got {self.pipeline_layer_counts!r}"
+                )
+            self.pipeline_layer_counts = list(self.pipeline_layer_counts)
+            if not self.pipeline_layer_counts:
+                raise ValueError(
+                    "pipeline_layer_counts must not be empty; omit it to get "
+                    "the default equal contiguous partition."
+                )
+            for i, count in enumerate(self.pipeline_layer_counts):
+                if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+                    raise ValueError(
+                        f"pipeline_layer_counts[{i}] = {count!r} is not a "
+                        "positive integer. Every stage must own at least one "
+                        "layer; empty stages are rejected."
+                    )
 
 
 @dataclass
