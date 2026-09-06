@@ -395,17 +395,17 @@ against `TP=2 PP=1`, never against `TP=1 PP=1`.
 
 Stated rather than implied:
 
-* **A published GPT-OSS checkpoint.** The end-to-end gate uses a tiny
-  random-weight model with the same structure (alternating window/full
-  attention, GQA, MoE with router and sinks), not GPT-OSS-20B or -120B.
-  Numerical equivalence and per-stage residency are established; the capacity
-  claim the feature exists for — that a model too large for one host fits
-  across several — is not.
-* **A published GPT-OSS checkpoint across hosts.** The multi-host run below
-  used the same tiny random-weight fixture as the single-host gate.
-* **Capacity and latency measurements.** No per-stage HBM, compile-time,
-  activation-transfer, TTFT or decode-latency numbers have been collected. Do
-  not quote any.
+* **A published GPT-OSS checkpoint in the automated gate.** The end-to-end gate
+  still uses a tiny random-weight model with the same structure (alternating
+  window/full attention, GQA, MoE with router and sinks). GPT-OSS-20B and -120B
+  have been served by hand across hosts (see below), but neither is in CI.
+* **Per-stage HBM residency and activation-transfer cost.** Weight footprint
+  per core is derived from the checkpoint rather than measured, and the
+  per-hop cost of moving activations between stages has not been isolated from
+  end-to-end latency.
+* **Batching and long context.** The measurements below are batch 1 at a 4096
+  context. Nothing is known about how the pipeline behaves under concurrent
+  load or at the model's full context length.
 * **Chunked prefill across stages.** The gate's prompts fit in one prefill
   bucket. Every stage derives its bucket from the same scheduler output and the
   activation header would catch a disagreement at the boundary, so the
@@ -432,8 +432,37 @@ each stage's device numbering is genuinely stage-local rather than coinciding
 with a global rank. Both are invisible on one host, where every rank shares a
 loopback address and a single core window.
 
-Still not measured: per-stage HBM, compile time, activation-transfer cost, TTFT
-or decode latency. Do not quote any.
+### The capacity claim, on a published checkpoint
+
+**GPT-OSS-120B in bf16 has been served across those same four hosts at
+PP=4 x TP=4**, 36 layers partitioned `[9,9,9,9]`, 16 ranks. This is the claim
+the feature exists for: ~247 GiB of bf16 weights after padding fit on no single
+96 GB host at any tensor-parallel degree, and four hosts hold them at ~15.4 GiB
+per logical core. Seven greedy factual and arithmetic prompts answered
+correctly. Startup ~16 min (engine init 752.6 s, of which 745.9 s compile); KV
+cache 248,485 tokens; decode 217 ms/token (4.6 tok/s) at batch 1, measured from
+streaming inter-token gaps; TTFT ~1.2 s on a short prompt.
+
+GPT-OSS-20B was also served this way and should not be: at ~47 GiB it fits on
+one host, and spreading it over four made it slower without making anything
+possible. A pipeline buys capacity, not speed.
+
+Note the numbers above are batch 1 at a 4096 context, from a single
+configuration. See `examples/vllm_neuron/models/gpt_oss/120b/bf16/multinode_PP/`
+for the launcher and the memory-budget constraints that decide whether a given
+shape starts at all.
+
+### Known gap: replica groups under TP>1
+
+The runtime logs `replica groups have device_id N that is out of range` under
+PP with TP>1. Those are untranslated *global* ranks. `compile/stage_local.py`
+renumbers replica groups into stage-local ids, but the FX pass that applies it
+(`fx_passes/collective_replica_groups_pass.py`) covers only the five
+`_c10d_functional` collectives, so something reaches the NEFF untranslated.
+Generated output is correct — the runtime discards the out-of-range entries —
+so this is latent rather than breaking. It cannot appear on a single host,
+where every global rank id is in range; the single-host gate will not catch a
+regression here.
 
 ## Deferred
 
