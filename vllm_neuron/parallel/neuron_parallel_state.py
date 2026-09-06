@@ -28,6 +28,7 @@ Why this exists:
 """
 
 import logging
+from contextlib import contextmanager
 from datetime import timedelta
 
 import vllm.distributed.parallel_state as vllm_parallel_state
@@ -825,6 +826,80 @@ def _create_neuron_groups(
         _NEURON_VISION_DP = None
 
 
+def _cpu_only_backend(backend: str) -> str:
+    """Reduce a torch backend spec to just its CPU backend.
+
+    ``"cpu:gloo,neuron:neuron"`` becomes ``"gloo"``. Used to build the groups
+    that must not carry a Neuron communicator; see
+    :func:`_pipeline_group_without_neuron_backend`.
+    """
+    if ":" not in backend:
+        return backend
+    for entry in backend.split(","):
+        device, _, name = entry.partition(":")
+        if device.strip() == "cpu":
+            return name.strip()
+    return "gloo"
+
+
+@contextmanager
+def _pipeline_group_without_neuron_backend(backend: str, pipeline_parallel_size: int):
+    """Build vLLM's pipeline-parallel group with a CPU-only torch backend.
+
+    Naming ``neuron`` in a process group's backend spec is not a lazy
+    declaration: ``init_process_group`` routes it to
+    ``torch_neuronx.distributed.backend._create_neuron_process_group``, which
+    runs ``_neuron_runtime_setup`` and a **device barrier** across every rank of
+    that group, then and there. For the *pipeline* group those ranks are one per
+    stage, and stages live on different hosts -- so vLLM's default would build
+    exactly the collective this design says never exists: a Neuron communicator
+    that leaves a stage.
+
+    That is not merely redundant, it cannot work. Cross-stage traffic here is
+    TCP through host memory and EFA is deliberately bypassed, but a Neuron
+    communicator spanning hosts needs libfabric/OFI RDMA over EFA. Without it
+    the bootstrap either never finds its root (every rank dials the localhost
+    address it inherited) or, pointed at a reachable root, fails to register
+    memory on a data rail and dies in ``Failed to execute the device barrier``.
+
+    Nothing on the Neuron path wants it. The pipeline group is used here only
+    for its metadata -- ``rank_in_group``, ``is_last_rank``, ``world_size`` --
+    while the activations themselves ride
+    :class:`~vllm_neuron.parallel.pipeline_transport.PipelineTransport` over a
+    Gloo column group. (vLLM's own ``isend_tensor_dict``/``irecv_tensor_dict``
+    on this group are called from the CUDA worker, never from ours.)
+
+    Only the pipeline group is changed. The tensor-parallel group keeps the
+    Neuron backend, because a TP group never crosses a host boundary -- the
+    platform rejects placements where it would. At ``pipeline_parallel_size ==
+    1`` this is a no-op, so PP=1 serving is unaffected.
+    """
+    if pipeline_parallel_size <= 1:
+        yield
+        return
+
+    cpu_backend = _cpu_only_backend(backend)
+    original = vllm_parallel_state.init_model_parallel_group
+
+    def _init_group(*args, **kwargs):
+        if kwargs.get("group_name") == "pp":
+            # backend is the third positional argument.
+            args = (*args[:2], cpu_backend, *args[3:])
+            kwargs["use_device_communicator"] = False
+        return original(*args, **kwargs)
+
+    vllm_parallel_state.init_model_parallel_group = _init_group
+    try:
+        yield
+    finally:
+        vllm_parallel_state.init_model_parallel_group = original
+    logger.info(
+        "Pipeline parallelism: pipeline group built on %r with no Neuron "
+        "communicator; cross-stage traffic is TCP only.",
+        cpu_backend,
+    )
+
+
 def _create_pipeline_state(
     pipeline_parallel_size: int,
     tensor_parallel_size: int,
@@ -1044,23 +1119,30 @@ def init_neuron_distributed_environment(
             ``vllm_neuron.parallel.pipeline.partition_layers``.
     """
     # 1. vLLM distributed init (dist.init_process_group + _WORLD)
+    # The world group spans every stage, so under pipeline parallelism it must
+    # not name the Neuron backend: that would run a device barrier across hosts
+    # (see _pipeline_group_without_neuron_backend). The stage-local groups built
+    # in step 2 still get it.
     init_distributed_environment(
         world_size=world_size,
         rank=rank,
         local_rank=local_rank,
         distributed_init_method=distributed_init_method,
-        backend=backend,
+        backend=(
+            _cpu_only_backend(backend) if pipeline_parallel_size > 1 else backend
+        ),
         timeout=timeout,
     )
 
     # 2. vLLM model-parallel init (_TP, _PP, _DP, _EP, _DCP, _PCP)
-    ensure_model_parallel_initialized(
-        tensor_parallel_size,
-        pipeline_parallel_size,
-        1,  # pcp=1 (not used on Neuron)
-        decode_context_parallel_size,
-        backend=backend,
-    )
+    with _pipeline_group_without_neuron_backend(backend, pipeline_parallel_size):
+        ensure_model_parallel_initialized(
+            tensor_parallel_size,
+            pipeline_parallel_size,
+            1,  # pcp=1 (not used on Neuron)
+            decode_context_parallel_size,
+            backend=backend,
+        )
 
     # 3. Pipeline stage descriptor + activation transport. Before the Neuron
     #    groups because those are stage-local and the descriptor defines what

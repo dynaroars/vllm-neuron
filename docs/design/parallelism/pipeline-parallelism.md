@@ -190,6 +190,31 @@ host address and core window. `MASTER_ADDR` is deliberately not used: that is
 the *engine's* head node, and for a stage living on the second host it would
 point the bootstrap at a machine none of the stage's ranks runs on.
 
+### The world group is CPU-only
+
+Naming `neuron` in a process group's backend spec is not a declaration of
+intent, it is work done immediately: `init_process_group` routes it to
+`torch_neuronx.distributed.backend._create_neuron_process_group`, which runs
+`_neuron_runtime_setup` over that group — setting `NEURON_RT_ROOT_COMM_ID`,
+pinning NUMA, establishing the process's device numbering, and running an
+`_nrt_barrier` across every rank of the group.
+
+Left alone, that group is the **world**, which under PP spans hosts. The
+barrier then needs libfabric/OFI RDMA over EFA, which is exactly what this
+design bypasses — so it fails, either dialing a root address no other host can
+reach or dying in `Failed to execute the device barrier` when pointed at one it
+can. So under PP the world and pipeline groups are built with the CPU backend
+alone, and the stage's own tensor-parallel group carries `neuron` instead.
+
+`torch_neuronx` guards that setup to run once, on the first neuron group it
+sees, so this makes the setup **stage-local**: `rank` and `size` become the
+stage's, not the world's. Device indices follow, which is why the worker asks
+`_neuron_device_index()` rather than using its local rank — the first rank of
+every stage is device 0 on its own host, whichever stage it is.
+
+At `pipeline_parallel_size == 1` none of this applies and the world group
+carries `neuron` exactly as before.
+
 ### EFA is bypassed
 
 Cross-host pipeline traffic is TCP only. Neuron collectives never leave a stage,
@@ -376,9 +401,8 @@ Stated rather than implied:
   Numerical equivalence and per-stage residency are established; the capacity
   claim the feature exists for — that a model too large for one host fits
   across several — is not.
-* **A two-host launch.** Everything cross-host is exercised only in the sense
-  that the transport is host-memory and TCP by construction, and that EFA is
-  bypassed. A real two-pod run has not been performed.
+* **A published GPT-OSS checkpoint across hosts.** The multi-host run below
+  used the same tiny random-weight fixture as the single-host gate.
 * **Capacity and latency measurements.** No per-stage HBM, compile-time,
   activation-transfer, TTFT or decode-latency numbers have been collected. Do
   not quote any.
@@ -393,6 +417,23 @@ Stated rather than implied:
   (``SchedulerOutput.new_token_ids``), which is not Neuron-specific, but the
   Neuron runner has not been exercised against a cancelled or preempted
   request while a pipeline is in flight.
+
+## Verified across hosts
+
+PP=4 / TP=1 has been run on four `trn2.3xlarge` instances, one stage per host,
+and reproduced the single-host PP=1 baseline's token IDs exactly. Each host ran
+one `vllm serve` joined only by `--nnodes 4 --node-rank N --master-addr`, with
+the activations crossing hosts over the Gloo transport.
+
+Two things that multi-host run established which a single-host run cannot: that
+no Neuron collective spans hosts (a world-spanning one is what the CPU-only
+world group exists to prevent, and it fails loudly when it happens), and that
+each stage's device numbering is genuinely stage-local rather than coinciding
+with a global rank. Both are invisible on one host, where every rank shares a
+loopback address and a single core window.
+
+Still not measured: per-stage HBM, compile time, activation-transfer cost, TTFT
+or decode latency. Do not quote any.
 
 ## Deferred
 

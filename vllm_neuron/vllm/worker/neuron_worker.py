@@ -572,7 +572,7 @@ class NeuronWorker(WorkerBase):
         )
 
         if self._use_neuron_device():
-            self.device = torch.device(f"neuron:{self.local_rank}")
+            self.device = torch.device(f"neuron:{self._neuron_device_index()}")
 
         # Create model runner with vllm_config and device
         from .neuron_model_runner import NeuronModelRunner
@@ -689,6 +689,33 @@ class NeuronWorker(WorkerBase):
         nnodes = parallel_config.nnodes
         ranks_per_node = max(parallel_config.world_size_across_dp // nnodes, 1)
         install_in_the_same_node_as(ranks_per_node)
+
+    def _neuron_device_index(self) -> int:
+        """Index of the Neuron device this worker drives, as the runtime sees it.
+
+        The runtime numbers its devices over whichever process group first
+        carried the Neuron backend -- ``torch_neuronx`` guards that setup so it
+        happens exactly once, on the first such group (see
+        ``torch_neuronx.distributed.backend._create_neuron_process_group``).
+
+        Outside a pipeline that group is the world group, so the local rank is
+        the device index. Under pipeline parallelism the world group is
+        deliberately CPU-only and the stage's own tensor-parallel group carries
+        the Neuron backend instead, so indices are **stage-local**: the first
+        rank of every stage is device 0 on its own host, whichever stage it is.
+
+        Returning the local rank there would ask for a device the process does
+        not have -- ``Device index N is out of range`` -- as soon as a stage
+        sits anywhere but first.
+        """
+        from vllm_neuron.parallel.pipeline import pipeline_stage_or_none
+
+        stage = pipeline_stage_or_none()
+        if stage is not None and stage.enabled:
+            import torch.distributed as dist
+
+            return stage.to_stage_local_rank(dist.get_rank())
+        return self.local_rank
 
     def _init_neuron_distributed_environment_and_runtime(
         self,
@@ -900,7 +927,7 @@ class NeuronWorker(WorkerBase):
         if self._use_neuron_device():
             import torch_neuronx
 
-            torch_neuronx.set_device(self.local_rank)
+            torch_neuronx.set_device(self._neuron_device_index())
 
     def load_model(self) -> None:
         """
@@ -958,7 +985,7 @@ class NeuronWorker(WorkerBase):
         """Query TorchNeuron Native for used/free HBM bytes."""
         import torch_neuronx
 
-        device = self.local_rank
+        device = self._neuron_device_index()
         total_bytes = torch_neuronx.get_device_properties(device).total_memory
         bytes_used = torch_neuronx.memory_reserved(device)
         bytes_free = total_bytes - bytes_used
