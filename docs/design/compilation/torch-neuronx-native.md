@@ -7,14 +7,23 @@ different: install `torch-neuronx`, then compile with
 
 The tested development environment is:
 
-- `torch==2.12.1`
-- `torch-neuronx==2.12.3.0.0+aa8779f4.dev`
+- `torch==2.13.0`
+- `torch-neuronx==2.13.3.0.0+unknown.dev`
 - `vllm==0.24.0`
+- `torchvision==0.28.0`
 
 Install Torch and TorchNeuron first. Install vLLM and this project's remaining
 dependencies without allowing dependency resolution to replace Torch.
 `torch-neuronx` is deliberately not declared in `requirements/core.txt`: it is
 provided by the Neuron SDK environment.
+
+vLLM's own `torchvision==0.26.0` pin is ABI-matched to `torch==2.11.0`, not
+the Torch build above: installing it as vLLM requests raises `RuntimeError:
+operator torchvision::nms does not exist` as soon as anything imports
+`torchvision` (which `transformers`' `modeling_layers.py` does transitively
+for every model, including text-only ones). Re-pin `torchvision` to whatever
+build is ABI-matched to the installed Torch (`setup_venv.sh` does this
+automatically) after installing `requirements/core.txt`.
 
 ## Compilation and cache lifecycle
 

@@ -4,7 +4,15 @@ urllib3>=2.6.0
 
 # TorchNeuron Native is an external prerequisite. Install it first so dependency
 # resolution does not replace its matching PyTorch build. Tested with
-# torch-neuronx==2.12.3.0.0+aa8779f4.dev and torch==2.12.1.
+# torch-neuronx==2.13.3.0.0+unknown.dev and torch==2.13.0.
+#
+# torchvision must also be re-pinned to the build ABI-matched to whatever
+# torch that is (vllm's own torchvision==0.26.0 pin below is ABI-matched to
+# torch==2.11.0, not the pin above -- installing it as-is against a newer
+# torch raises `RuntimeError: operator torchvision::nms does not exist` the
+# moment anything imports torchvision, which transformers' modeling_layers.py
+# does transitively for every model, text-only included). setup_venv.sh
+# handles this automatically.
 
 # vLLM installation
 vllm==0.24.0
