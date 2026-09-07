@@ -147,6 +147,28 @@ class TestKernelEligibility:
             hidden, gate_w, quantization_type=QuantizationType.ROW
         )
 
+    def test_a_packed_input_at_decode_length_is_refused(self, on_device):
+        """A pack is a prefill input; TKG would read the scale bytes as data.
+
+        nkilib unpacks the per-token scale in the CTE loader only -- the decode
+        path quantizes a bf16 input on device and never needs to. Accepting a
+        pack here would hand the decode kernel four bytes of scale to treat as
+        hidden state, so it is refused and the caller's guard explains why.
+        """
+        hidden = self._hidden(8, 5120 + 4, torch.float8_e4m3fn)
+        gate_w = torch.zeros((5120, 2176), dtype=torch.float8_e4m3fn, device="meta")
+        assert not mlp_mod._can_use_kernel(
+            hidden, gate_w, quantization_type=QuantizationType.ROW
+        )
+
+    def test_an_unpacked_bf16_decode_input_is_still_accepted(self, on_device):
+        """The working decode path must be untouched by the guard above."""
+        hidden = self._hidden(8, 5120, torch.bfloat16)
+        gate_w = torch.zeros((5120, 2176), dtype=torch.float8_e4m3fn, device="meta")
+        assert mlp_mod._can_use_kernel(
+            hidden, gate_w, quantization_type=QuantizationType.ROW
+        )
+
 
 def _quantized_meta_args():
     hidden = torch.zeros((256, 5120), dtype=torch.bfloat16, device="meta")

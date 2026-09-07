@@ -455,7 +455,24 @@ def _can_use_kernel(
     if H % 128 != 0:
         return False
 
-    # A ROW-packed FP8 activation also defers to the kernel's own PSUM budgeting.
+    if T <= _TKG_BS_SEQLEN_THRESHOLD:
+        # A ROW-packed activation is a *prefill* input and is not validated on
+        # this path. nkilib reads the packed per-token scale in the CTE loader
+        # (``mlp_cte_basic_tensor_io.load_packed_hidden_scales``); the TKG
+        # decode path quantizes a bf16 input on device and has no need to
+        # unpack one. Returning True here would hand the decode kernel a
+        # tensor whose last four bytes are a scale it will treat as data, so
+        # say no and let the caller's guard raise with the reason -- rather
+        # than silently taking an unvalidated path or a scale-unaware
+        # fallback. The FP8 model never gets here: it packs only on prefill.
+        if packed_row_input:
+            return False
+        # TKG: hidden dim sharded across 2 cores, H1 = H//128 must be even
+        if H % 256 != 0:
+            return False
+        return True
+
+    # A ROW-packed FP8 activation defers to the kernel's own PSUM budgeting.
     # The CTE tiling for a *pre-quantized* input is not the tiling the 2D check
     # below models, and the kernel validates its layout at trace time. Measured
     # on device at H=5120, T=256: I=4352 -- which the check below rejects, since
@@ -463,12 +480,6 @@ def _can_use_kernel(
     # to 2.63%, the e4m3 error floor. Falling back here would be strictly worse
     # than deferring: the torch fallback ignores the weight scales entirely.
     if packed_row_input:
-        return True
-
-    if T <= _TKG_BS_SEQLEN_THRESHOLD:
-        # TKG: hidden dim sharded across 2 cores, H1 = H//128 must be even
-        if H % 256 != 0:
-            return False
         return True
 
     # CTE: PSUM bank constraint on intermediate dimension
