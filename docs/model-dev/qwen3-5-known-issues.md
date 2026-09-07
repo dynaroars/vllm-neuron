@@ -7,6 +7,10 @@ record how each of these was found; this page exists so a reader does not
 have to reconstruct that from the investigation logs. Each entry says what is
 true today, why, and what -- if anything -- would change it.
 
+For the FP8 27B specifically -- what works, the coverage it reaches, and the
+pipeline-parallel work that is *not* done -- see
+`qwen3-8-27b-fp8-deployment.md`.
+
 ## Resolved
 
 ### FP8 weights on Trainium2 -- previously listed as hardware-gated

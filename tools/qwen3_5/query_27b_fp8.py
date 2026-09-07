@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Acceptance query for the FP8 27B server: does it generate, and how fast?
+
+Checks what the plan's acceptance step asks for and can be checked from
+outside the server: correct *multi-step* generation (not just one token), TTFT
+and per-token decode latency, and determinism across two identical greedy
+requests. FP8 weight residency and the absence of cross-host collectives are
+properties of the server process and are read from its log, not from here.
+
+Multi-step matters on its own: a decode path that is subtly wrong often still
+emits a plausible first token, because that one comes from the prefill graph.
+
+  ./query_27b_fp8.py [--port 8200] [--tokens 32]
+"""
+
+import argparse
+import json
+import time
+import urllib.error
+import urllib.request
+
+
+def post(port, path, payload, timeout=600):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def get(port, path, timeout=30):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as r:
+        return json.load(r)
+
+
+def completion(port, model, prompt, tokens, stream=False):
+    return post(
+        port,
+        "/v1/completions",
+        {
+            "model": model,
+            "prompt": prompt,
+            "max_tokens": tokens,
+            "temperature": 0.0,
+            "stream": stream,
+        },
+    )
+
+
+def measure_stream(port, model, prompt, tokens):
+    """TTFT and decode latency, from a streamed completion."""
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/completions",
+        data=json.dumps(
+            {
+                "model": model,
+                "prompt": prompt,
+                "max_tokens": tokens,
+                "temperature": 0.0,
+                "stream": True,
+            }
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    start = time.perf_counter()
+    ttft = None
+    stamps = []
+    text = []
+    with urllib.request.urlopen(req, timeout=900) as r:
+        for raw in r:
+            line = raw.decode().strip()
+            if not line.startswith("data: ") or line == "data: [DONE]":
+                continue
+            chunk = json.loads(line[6:])
+            piece = chunk["choices"][0].get("text", "")
+            if piece:
+                now = time.perf_counter()
+                if ttft is None:
+                    ttft = now - start
+                stamps.append(now)
+                text.append(piece)
+    decode = None
+    if len(stamps) > 1:
+        decode = (stamps[-1] - stamps[0]) / (len(stamps) - 1)
+    return "".join(text), ttft, decode, len(stamps)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8200)
+    ap.add_argument("--tokens", type=int, default=32)
+    ap.add_argument("--prompt", default="The capital of France is")
+    args = ap.parse_args()
+
+    models = get(args.port, "/v1/models")
+    model = models["data"][0]["id"]
+    print(f"model: {model}")
+
+    fails = []
+
+    print("\n== multi-step greedy generation ==")
+    out = completion(args.port, model, args.prompt, args.tokens)
+    text = out["choices"][0]["text"]
+    ntok = out.get("usage", {}).get("completion_tokens")
+    print(f"  prompt : {args.prompt!r}")
+    print(f"  output : {text!r}")
+    print(f"  tokens : {ntok}")
+    if not text.strip():
+        print("  -> FAIL: empty output")
+        fails.append("empty")
+    elif ntok is not None and ntok < 2:
+        print("  -> FAIL: only one token, decode never ran")
+        fails.append("single-token")
+    else:
+        print("  -> OK")
+
+    print("\n== determinism: two identical greedy requests ==")
+    a = completion(args.port, model, args.prompt, args.tokens)["choices"][0]["text"]
+    b = completion(args.port, model, args.prompt, args.tokens)["choices"][0]["text"]
+    if a == b:
+        print("  -> OK (identical)")
+    else:
+        print(f"  -> FAIL: diverged\n     a={a!r}\n     b={b!r}")
+        fails.append("nondeterministic")
+
+    print("\n== latency ==")
+    streamed, ttft, decode, n = measure_stream(
+        args.port, model, args.prompt, args.tokens
+    )
+    print(f"  streamed tokens : {n}")
+    print(f"  TTFT            : {ttft * 1000:.0f} ms" if ttft else "  TTFT: n/a")
+    if decode:
+        print(f"  decode/token    : {decode * 1000:.1f} ms  ({1 / decode:.1f} tok/s)")
+    else:
+        print("  decode/token    : n/a (too few tokens)")
+
+    print(f"\nRESULT: {'ALL PASS' if not fails else 'FAILURES: ' + ', '.join(fails)}")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
