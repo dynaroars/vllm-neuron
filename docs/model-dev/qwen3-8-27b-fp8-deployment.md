@@ -196,8 +196,42 @@ builds a stage descriptor for one layer.
   acceptance configuration and not a benchmark. Measuring what PP is actually
   *for* needs concurrency, and the decode figures above should not be read as
   a comparison of the two topologies' capacity.
-- **The branch's documented untranslated replica-group gap.** It did not
-  surface as an error in these runs, but it is worth closing before relying
-  on this in anger.
+- **The untranslated replica-group gap is still open**, and the first attempt
+  at closing it did nothing. Under PP=4 x TP=4 the runtime logs, at NEFF load,
+
+      ENC:enc_parse_replica_groups ... replica groups have device_id 4 that is
+      out of range (g_comm->ctx_device_id:0)
+
+  192 lines per host: one per rank 4..15, four times, on each of the four
+  devices. A replica group naming all sixteen global ranks is baked into the
+  NEFF; the runtime keeps the four in range and discards the rest. Generation
+  is unaffected, which is the problem -- the symptom is a log line, and it
+  cannot appear at PP=1, where every global rank id is already in range.
+
+  The first fix widened `COLLECTIVE_OPS` in `CollectiveReplicaGroupsPass` from
+  five ops to sixteen and reported success. Clearing the compile caches on all
+  four hosts and recompiling produced a byte-identical warning count. The pass
+  writes `node.meta["replica_groups"]`, and that metadata is read in exactly
+  two places: a debug header in `fxgraph.txt`, and the compile-cache hash key.
+  **Nothing lowers from it.** What reaches the HLO comes from
+  `vllm_neuron/overrides/xla_collectives.py`, which already renumbers into
+  stage-local space -- and would raise on a cross-stage group, which it never
+  did. So the sixteen-wide group does not come from a `_c10d_functional` node
+  at all, and neither the op-coverage theory nor the mistranslation theory
+  survives contact with the evidence.
+
+  Three checks now stand, at increasing distance from guesswork:
+
+  1. the FX pass audits against the *registered* stage-local lowerings
+     (`STAGE_LOCAL_XLA_OVERRIDES`) rather than its own metadata;
+  2. `xla_collectives` asserts at import that its registrations match that
+     declaration, so the two cannot drift;
+  3. `assert_stage_local_replica_groups` reads the emitted HLO -- the artifact
+     the compiler actually consumes -- and refuses any replica group naming a
+     rank the stage does not have.
+
+  The third is what will identify the source, since it inspects the artifact
+  rather than a proxy for it. Under a pipeline these refuse rather than warn:
+  a warning is the channel that let this go unnoticed.
 - Vision, MTP and long-context expansion remain out of scope, as the plan
   states.
