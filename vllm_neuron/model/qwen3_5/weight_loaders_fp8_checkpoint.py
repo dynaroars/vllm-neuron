@@ -1,0 +1,302 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Serving the *official* FP8 Qwen3.5-family checkpoint.
+
+``weight_loaders_fp8`` quantizes a BF16 checkpoint on the loader thread. This
+module handles the other direction: a checkpoint that is **already** FP8, in
+the format the producer chose rather than the one the Neuron kernels want.
+
+``Qwen/Qwen3.8-27B-FP8`` declares::
+
+    {"quant_method": "fp8", "fmt": "e4m3", "activation_scheme": "dynamic",
+     "weight_block_size": [128, 128], "modules_to_not_convert": [...]}
+
+so each quantized linear ships ``weight`` as ``float8_e4m3fn`` plus
+``weight_scale_inv`` holding one fp32 scale per 128x128 tile. The Neuron
+kernels want per-*output-channel* scales (``QuantizationType.ROW``), and
+neither granularity converts into the other: a 128x128 tile spans 128 output
+channels *and* 128 contraction rows, so one tile scale is not a channel scale
+and 128 channel scales are not a tile column.
+
+The route is therefore dequantize-then-requantize, and the order matters:
+
+1. Dequantize the tiles to BF16, in the checkpoint's own ``[out, in]``
+   storage orientation.
+2. Let the model's **existing** loader do the sharding, QKV fusion,
+   transposition and padding. None of that logic is restated here.
+3. Requantize the shard this rank actually owns to ROW FP8.
+
+Doing it in that order is what keeps the result correct at TP>1. A rank owns
+whole output channels of ``gate``/``up``/``qkv`` and a slice of the
+contraction dim of ``down``/``o_proj``; a ROW scale must be the amax over the
+shard the rank ends up holding, which is only knowable after sharding.
+
+Blocks are dequantized **on demand**. :class:`_BlockDequantSlice` presents the
+weight as a normal ``[out, in]`` BF16 slice and materializes only the
+128x128 tiles a given read touches, so a TP=4 rank reading its quarter of
+``gate_proj`` never dequantizes the other three quarters. That matters: the
+27B's ``gate_proj`` is 5120x17408, which is 356 MiB dequantized to fp32 and
+would otherwise be paid 64 times over, per projection.
+
+Note the name: ``weight_scale_inv`` is the *inverse* of a quantization
+divisor, i.e. a dequant **multiplier** -- ``w = codes * scale``. The
+DeepSeek-V3 lineage this format comes from uses the same convention, and
+:func:`dequantize_fp8_blocks` asserts the shape rather than trusting it,
+because a transposed scale grid is the one error here that produces
+plausible-looking output instead of an exception.
+"""
+
+import math
+
+import torch
+
+from vllm_neuron.utils.weight_loader import SafetensorsWeightLoader
+
+from .weight_loaders_fp8 import FP8_DTYPE, broadcast_row_scale, row_scale
+
+#: Tile size for ``weight_block_size: [128, 128]``. Not configurable here: the
+#: caller passes the block shape it read from the checkpoint, and anything
+#: other than a square 128 tile is rejected rather than guessed at.
+FP8_BLOCK = 128
+
+#: Dtype the dequantized weight is presented as. BF16 rather than fp32 because
+#: that is what the model's existing loaders and the requantizer expect, and
+#: the values came from 8 bits -- fp32 would carry no more information and
+#: double the peak footprint of every block read.
+_DEQUANT_DTYPE = torch.bfloat16
+
+
+def dequantize_fp8_blocks(
+    codes: torch.Tensor,
+    scale: torch.Tensor,
+    block: int = FP8_BLOCK,
+) -> torch.Tensor:
+    """``float8_e4m3fn [R, C]`` + one scale per ``block x block`` tile -> BF16.
+
+    ``scale`` is a dequant multiplier (``weight_scale_inv``), so this
+    multiplies. Shapes are checked, not assumed: a scale grid that is
+    transposed or off by one tile still broadcasts arithmetically under a
+    naive implementation and yields weights that look like weights.
+
+    Raises:
+        ValueError: if ``codes`` is not 2-D, if the scale grid does not have
+            exactly one entry per tile, or if any scale is non-finite. A NaN
+            or inf scale would otherwise propagate silently into the requantized
+            amax and take a whole output channel with it.
+    """
+    if codes.ndim != 2:
+        raise ValueError(f"expected a 2-D fp8 weight, got {tuple(codes.shape)}")
+    rows, cols = codes.shape
+    expected = (
+        (rows + block - 1) // block,
+        (cols + block - 1) // block,
+    )
+    if tuple(scale.shape) != expected:
+        raise ValueError(
+            f"fp8 block scale has shape {tuple(scale.shape)} but weight "
+            f"{tuple(codes.shape)} needs {expected} (one scale per "
+            f"{block}x{block} tile). A transposed scale grid is the likely "
+            "cause, and it would otherwise produce plausible-looking weights."
+        )
+    scale = scale.float()
+    if not torch.isfinite(scale).all():
+        raise ValueError(
+            "fp8 block scale contains non-finite values; refusing to "
+            "dequantize. One inf or NaN scale silently destroys every output "
+            "channel in its tile once the shard's amax is taken."
+        )
+    # repeat_interleave rather than an expand/reshape: the last tile in each
+    # dimension is partial whenever the dim is not a multiple of the block, and
+    # a reshape-based expansion silently requires exact divisibility.
+    full = scale.repeat_interleave(block, dim=0).repeat_interleave(block, dim=1)
+    return (codes.float() * full[:rows, :cols]).to(_DEQUANT_DTYPE)
+
+
+def _as_slice(index, extent: int) -> tuple[slice, bool]:
+    """Normalize one dimension of a ``__getitem__`` index to a slice.
+
+    Returns ``(slice, squeeze)`` where ``squeeze`` marks an integer index, so
+    the caller can drop that dimension exactly as a real tensor read would.
+    """
+    if isinstance(index, slice):
+        start, stop, step = index.indices(extent)
+        if step != 1:
+            raise NotImplementedError(
+                "block-dequantizing checkpoint reads support contiguous "
+                f"slices only, got a step of {step}"
+            )
+        return slice(start, stop), False
+    if isinstance(index, int):
+        pos = index + extent if index < 0 else index
+        if not 0 <= pos < extent:
+            raise IndexError(f"index {index} out of range for extent {extent}")
+        return slice(pos, pos + 1), True
+    raise TypeError(
+        f"unsupported index type {type(index).__name__} for a "
+        "block-dequantizing checkpoint read"
+    )
+
+
+class _BlockDequantSlice:
+    """A ``PySafeSlice``-alike presenting FP8 tiles as a BF16 ``[out, in]`` slice.
+
+    Wraps the checkpoint's ``weight`` and ``weight_scale_inv`` slices and
+    dequantizes lazily: a read expands to the 128x128 tile boundaries that
+    cover it, dequantizes just those tiles, and returns the requested window.
+    This is what lets the model's existing sharding loaders run unmodified
+    over an FP8 checkpoint while still only touching the blocks they need.
+    """
+
+    def __init__(self, weight, scale, block: int = FP8_BLOCK):
+        self._weight = weight
+        self._scale = scale
+        self._block = block
+
+    def get_shape(self):
+        return list(self._weight.get_shape())
+
+    @property
+    def shape(self):
+        return tuple(self.get_shape())
+
+    def __getitem__(self, index) -> torch.Tensor:
+        rows, cols = self.get_shape()
+        if not isinstance(index, tuple):
+            index = (index,)
+        if len(index) > 2:
+            raise IndexError(
+                f"expected at most 2 indices for a 2-D weight, got {len(index)}"
+            )
+        row_idx, squeeze_row = _as_slice(
+            index[0] if len(index) > 0 else slice(None), rows
+        )
+        col_idx, squeeze_col = _as_slice(
+            index[1] if len(index) > 1 else slice(None), cols
+        )
+
+        b = self._block
+        r0 = (row_idx.start // b) * b
+        r1 = min(rows, math.ceil(row_idx.stop / b) * b)
+        c0 = (col_idx.start // b) * b
+        c1 = min(cols, math.ceil(col_idx.stop / b) * b)
+        if r0 >= r1 or c0 >= c1:
+            # An empty read (a rank owning nothing) must stay empty rather
+            # than becoming a whole-tile read.
+            return torch.empty(
+                (row_idx.stop - row_idx.start, col_idx.stop - col_idx.start),
+                dtype=_DEQUANT_DTYPE,
+            )
+
+        codes = self._weight[r0:r1, c0:c1]
+        scale = self._scale[r0 // b : math.ceil(r1 / b), c0 // b : math.ceil(c1 / b)]
+        block = dequantize_fp8_blocks(codes, scale, b)
+
+        out = block[
+            row_idx.start - r0 : row_idx.stop - r0,
+            col_idx.start - c0 : col_idx.stop - c0,
+        ]
+        if squeeze_col:
+            out = out.squeeze(1)
+        if squeeze_row:
+            out = out.squeeze(0)
+        return out
+
+
+def _split_weight_and_scale_slices(slices):
+    """Split the flat ``slices`` list into ``[(weight, scale), ...]`` pairs.
+
+    The mapping for a quantized parameter lists its checkpoint keys as
+    ``weight, scale`` per source tensor -- one pair for a plain projection,
+    three for a fused QKV. Interleaved rather than grouped
+    (``w, s, w, s, w, s`` and not ``w, w, w, s, s, s``) so the pairing is
+    local: a fused mapping that grows or shrinks a source cannot silently
+    re-pair the others.
+    """
+    if len(slices) % 2 != 0:
+        raise ValueError(
+            f"expected weight/scale pairs, got {len(slices)} slices. A "
+            "quantized parameter's mapping must list one weight_scale_inv "
+            "key after each weight key."
+        )
+    return [(slices[i], slices[i + 1]) for i in range(0, len(slices), 2)]
+
+
+def block_fp8_weight_loader(
+    base: SafetensorsWeightLoader,
+    block: int = FP8_BLOCK,
+) -> SafetensorsWeightLoader:
+    """Read block-scaled FP8, shard it with ``base``, requantize to ROW FP8.
+
+    ``base`` is the loader the BF16 model already attached, so sharding, QKV
+    fusion, transposition and padding are reused verbatim; this only changes
+    what ``base`` reads *from* and what happens to its result.
+    """
+    base_transform = base.transform or (lambda slices, rank: slices[0][:])
+
+    def transform(slices, rank):
+        pairs = _split_weight_and_scale_slices(slices)
+        dequantized = [_BlockDequantSlice(w, s, block) for w, s in pairs]
+        shard = base_transform(dequantized, rank)
+        scale = row_scale(shard)
+        codes = (shard.float() / scale).clamp(
+            -_row_clamp(), _row_clamp()
+        )
+        return codes.to(FP8_DTYPE)
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
+def block_fp8_scale_loader(
+    base: SafetensorsWeightLoader,
+    block: int = FP8_BLOCK,
+) -> SafetensorsWeightLoader:
+    """The matching ``(128, out)`` ROW scale for :func:`block_fp8_weight_loader`.
+
+    Recomputes from the same checkpoint slices, for the reason given in
+    ``weight_loaders_fp8.fp8_scale_loader``: the two parameters are loaded by
+    independent threads, and threading a cache between them would put
+    cross-parameter state in the one concurrent part of the loader. The second
+    read hits the page cache the first just warmed, and only the blocks this
+    rank's shard covers are dequantized either way.
+    """
+    base_transform = base.transform or (lambda slices, rank: slices[0][:])
+
+    def transform(slices, rank):
+        pairs = _split_weight_and_scale_slices(slices)
+        dequantized = [_BlockDequantSlice(w, s, block) for w, s in pairs]
+        return broadcast_row_scale(row_scale(base_transform(dequantized, rank)))
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
+def bf16_from_block_fp8_loader(
+    base: SafetensorsWeightLoader,
+    block: int = FP8_BLOCK,
+) -> SafetensorsWeightLoader:
+    """Dequantize to BF16 and stop -- for modules that stay unquantized.
+
+    GatedDeltaNet's projections, the embedding and the LM head have no kernel
+    quantization path, so on an FP8 checkpoint they must be *correctly
+    dequantized* rather than either requantized or read raw. Reading them raw
+    is the failure this whole module exists to prevent: the scales land in
+    ``unexpected_keys`` and the FP8 bytes get cast to bf16 as if they were
+    magnitudes.
+    """
+    base_transform = base.transform or (lambda slices, rank: slices[0][:])
+
+    def transform(slices, rank):
+        pairs = _split_weight_and_scale_slices(slices)
+        dequantized = [_BlockDequantSlice(w, s, block) for w, s in pairs]
+        return base_transform(dequantized, rank)
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
+def _row_clamp() -> float:
+    """Trn2's 240 / Trn3's 448, resolved at call time.
+
+    Read through a function so a test can monkeypatch the platform without
+    this module having captured the value at import.
+    """
+    from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+
+    return FP8_CLAMP_MAX
