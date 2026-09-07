@@ -12,14 +12,43 @@ from .base import FXPass
 
 logger = logging.getLogger(__name__)
 
-# _c10d_functional collective ops that carry a group_name argument
-COLLECTIVE_OPS = {
-    torch.ops._c10d_functional.all_reduce,
-    torch.ops._c10d_functional.all_gather_into_tensor,
-    torch.ops._c10d_functional.reduce_scatter_tensor,
-    torch.ops._c10d_functional.all_to_all_single,
-    torch.ops._c10d_functional.broadcast,
-}
+#: Collective ops whose **last positional argument** is a ``group_name``.
+#:
+#: Built by walking the ``_c10d_functional`` namespaces rather than listing
+#: five by hand. The hand-written list missed the ``*_coalesced`` variants and
+#: the whole ``_c10d_functional_autograd`` namespace, and an op that is missed
+#: does not fail -- it reaches the NEFF with **global** ranks, and the runtime
+#: discards them with
+#:
+#:     ENC:enc_parse_replica_groups ... replica groups have device_id 4 that
+#:     is out of range
+#:
+#: one line per rank, at load time, in a log nobody greps. Under PP=4 x TP=4
+#: that was every rank from 4 to 15.
+#:
+#: Point-to-point (``isend``/``irecv``/``batch_p2p_ops``) is deliberately
+#: excluded: it does not take a replica group, and under this design the
+#: pipeline's p2p traffic is TCP/gloo rather than a device collective.
+_P2P_OPS = {"isend", "irecv", "batch_p2p_ops"}
+_NOT_COLLECTIVES = {"wait_tensor", "name"}
+
+
+def _discover_collective_ops() -> set:
+    ops = set()
+    for namespace in ("_c10d_functional", "_c10d_functional_autograd"):
+        ns = getattr(torch.ops, namespace, None)
+        if ns is None:
+            continue
+        for attr in dir(ns):
+            if attr.startswith("_") or attr in _NOT_COLLECTIVES or attr in _P2P_OPS:
+                continue
+            op = getattr(ns, attr, None)
+            if op is not None:
+                ops.add(op)
+    return ops
+
+
+COLLECTIVE_OPS = _discover_collective_ops()
 
 
 class CollectiveReplicaGroupsPass(FXPass):
@@ -60,7 +89,52 @@ class CollectiveReplicaGroupsPass(FXPass):
                 f"Wrote replica_groups={ranks} for {node.target} (group={group_name})"
             )
 
-        return gm, {"resolved_count": resolved_count}
+        untranslated = self._untranslated_collectives(gm)
+        if untranslated:
+            # Do not let this reach the NEFF quietly. Untranslated groups carry
+            # *global* ranks; the runtime discards the out-of-range entries and
+            # logs one warning per rank at load time, so the symptom is a wall
+            # of ENC warnings rather than a failure, and the generated output
+            # still looks right. That is exactly the shape of bug that survives
+            # a passing test run, and it cannot appear on a single host, where
+            # every global rank id is already in range.
+            logger.warning(
+                "pipeline: %d collective node(s) reached lowering without "
+                "stage-local replica groups: %s. Their global ranks will be "
+                "discarded by the runtime ('replica groups have device_id N "
+                "that is out of range'). Add the op to COLLECTIVE_OPS.",
+                len(untranslated),
+                sorted({str(t) for t in untranslated}),
+            )
+
+        return gm, {
+            "resolved_count": resolved_count,
+            "untranslated_collectives": len(untranslated),
+        }
+
+    @staticmethod
+    def _untranslated_collectives(gm: torch.fx.GraphModule) -> list:
+        """Collective nodes that still lack ``replica_groups`` after this pass.
+
+        Recognised structurally -- a call into a ``_c10d_functional*``
+        namespace -- rather than by membership in ``COLLECTIVE_OPS``, so an op
+        this pass does not know about is *reported* instead of ignored. That is
+        the whole point: the previous version could only be wrong silently.
+        """
+        missed = []
+        for node in gm.graph.nodes:
+            if node.op != "call_function":
+                continue
+            target = str(getattr(node, "target", ""))
+            if "_c10d_functional" not in target:
+                continue
+            if any(p in target for p in _P2P_OPS) or any(
+                n in target for n in _NOT_COLLECTIVES
+            ):
+                continue
+            if "replica_groups" not in node.meta:
+                missed.append(node.target)
+        return missed
 
     @staticmethod
     def _extract_group_name(node: torch.fx.Node):
