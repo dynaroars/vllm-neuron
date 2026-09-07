@@ -132,6 +132,25 @@ _PIPELINE_SUPPORTED_ARCHITECTURES: dict[str, frozenset] = {
 }
 
 
+def _decoder_layer_count(hf_config) -> int | None:
+    """The decoder-layer count, wherever this family keeps it.
+
+    GPT-OSS puts ``num_hidden_layers`` at the top level. Every released
+    Qwen3.5-family checkpoint is a multimodal wrapper that keeps it under
+    ``text_config`` instead, so reading only the top level made pipeline
+    parallelism reject every real Qwen checkpoint with "hf_config has no
+    num_hidden_layers" -- while a hand-written text-only config worked.
+
+    The top level is preferred when both exist, so a config that carries the
+    count in the ordinary place is unaffected.
+    """
+    for source in (hf_config, getattr(hf_config, "text_config", None)):
+        count = getattr(source, "num_hidden_layers", None)
+        if count is not None:
+            return count
+    return None
+
+
 class NeuronPlatform(Platform):
     # OOT (Out-Of-Tree) refers to hardware platforms that are integrated with vLLM
     # through plugin projects.
@@ -1013,11 +1032,12 @@ class NeuronPlatform(Platform):
         # at model construction inside a worker subprocess.
         from vllm_neuron.parallel.pipeline import partition_layers
 
-        num_layers = getattr(model_config.hf_config, "num_hidden_layers", None)
+        num_layers = _decoder_layer_count(model_config.hf_config)
         if num_layers is None:
             raise ValueError(
                 "pipeline parallelism needs the model's decoder-layer count, "
-                "but hf_config has no num_hidden_layers."
+                "but neither hf_config nor hf_config.text_config has "
+                "num_hidden_layers."
             )
         counts = partition_layers(
             num_layers, pp_size, neuron_config.get("pipeline_layer_counts")

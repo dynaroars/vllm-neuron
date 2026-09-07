@@ -872,8 +872,15 @@ class NeuronWorker(WorkerBase):
         # requested partition have to be available now -- before the model is
         # constructed, since construction is what consults the descriptor to
         # decide which layers to instantiate.
-        num_hidden_layers = getattr(
-            vllm_config.model_config.hf_config, "num_hidden_layers", None
+        # Reads ``text_config`` too: every released Qwen3.5-family checkpoint is
+        # a multimodal wrapper that keeps the layer count there rather than at
+        # the top level, and the same lookup in platform.py rejected them
+        # outright. Here it would have been quieter and worse -- None means the
+        # stage descriptor is built for one layer.
+        from vllm_neuron.vllm.platform import _decoder_layer_count
+
+        num_hidden_layers = _decoder_layer_count(
+            vllm_config.model_config.hf_config
         )
         pipeline_layer_counts = neuron_config_dict.get("pipeline_layer_counts")
 
