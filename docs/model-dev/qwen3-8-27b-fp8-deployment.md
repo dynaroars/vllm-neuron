@@ -16,11 +16,11 @@ cannot fix.
 | | |
 |---|---|
 | FP8 prefill MLP (packed ROW) | Works. ~2.6% relative error, the e4m3 floor |
-| FP8 QKV projection | Works, via an output-dim split |
+| FP8 QKV projection | Works, via width-based output chunking |
 | FP8 output projection | **Not possible** -- kernel requires head_dim <= 128 |
 | Official block-scaled FP8 checkpoint | Loads. 400/400 quantized keys |
 | GatedDeltaNet under an FP8 checkpoint | Dequantized to BF16, exactly |
-| TP=4 on one host | Works, after the QKV split |
+| TP=4 on one host | Works, after the QKV chunking |
 | TP=4 x PP=4 across four hosts | Not implemented; see "What is left" |
 
 FP8 coverage is ~65.7% of the served weights: the MLP (61.6%) plus the QKV
@@ -33,10 +33,39 @@ Reproduce with, in order:
 tools/qwen3_5/run_fp8_component_gate.py      # packed-ROW MLP, on device
 tools/qwen3_5/run_fp8_fused_norm_device.py   # rmsnorm_quant -> mlp, on device
 tools/qwen3_5/run_fp8_checkpoint_gate.py     # the real 29 GiB checkpoint
-tools/qwen3_5/run_fp8_qkv_sbuf_probe.py      # the TP=4 QKV limit (no device)
+tools/qwen3_5/run_fp8_qkv_numeric_gate.py    # QKV numerics per width, on device
+tools/qwen3_5/run_fp8_qkv_sbuf_probe.py      # the TP=4 SBUF ceiling (no device)
 tools/qwen3_5/serve_27b_fp8_tp4.sh           # the server
 tools/qwen3_5/query_27b_fp8.py               # generation + latency
 ```
+
+## Measured acceptance, single host, TP=4
+
+Serving `Qwen/Qwen3.8-27B-FP8` on one `trn2.3xlarge`: 2048-token context and
+prefill bucket, one concurrent request, synchronous scheduling, CPU sampling,
+prefix caching off.
+
+| | |
+|---|---|
+| Generation | `The capital of France is` -> ` Paris.\nThe capital of Germany is Berlin.\nThe capital of Italy is Rome...` |
+| Determinism | two identical greedy requests agree |
+| TTFT | 1517 ms |
+| Decode | 181.9 ms/token (5.5 tok/s) |
+| KV pool | 64 blocks, 16 tensors, 0.78 GiB/core |
+| Cold start | 24 min 15 s |
+| Warm restart | 8 min 07 s, byte-identical output |
+| FP8 residency | block-scaled FP8 checkpoint read; MLP + QKV per-channel FP8 |
+| EFA | not initialized (`EFA device None not found`); no cross-host collectives |
+
+The KV pool is 16 tensors because only 16 of the 64 layers are full
+attention; the other 48 carry GatedDeltaNet conv and recurrent state.
+
+**The output check earns its place.** Before the width fix below, this same
+server started, loaded the real checkpoint, generated exactly 32 tokens
+deterministically at 5.4 tok/s with a 1511 ms TTFT -- and emitted
+`' 999999999999...'`. Every structural signal was green. `query_27b_fp8.py`
+therefore checks for degenerate output explicitly, because an earlier revision
+of it reported that run as a pass.
 
 ## The three things that were actually blocking
 
@@ -50,16 +79,33 @@ compiler-flag traps, are in the correction section of
 
 Consequence: no calibration set, no `STATIC` migration, no offline artifact.
 
-### 2. The fused QKV does not fit SBUF at TP=4
+### 2. The fused QKV does not fit SBUF at TP=4 -- and the obvious fix is wrong
 
 Width 3584 (`q_gate_size` 3072 + 2x256 KV) exceeds the kernel's
 per-partition SBUF budget by 7.7%, **identically in BF16 and FP8**, at every
 prefill length, with no SBUF knob that lifts it -- and PP keeps TP=4 per
-stage, so it cannot help either. Fixed by splitting the call at
-`q_gate_size`. See `qwen3-5-known-issues.md`.
+stage, so it cannot help either. So the 27B was never servable at TP=4 in
+*any* precision before this work, contrary to what had been recorded.
 
-This means the 27B was never servable at TP=4 in *any* precision before this
-work, contrary to what had been recorded.
+Narrowing the call fixes it, but **not at the q/gate seam**. `q_gate_size` is
+3072 at TP=4, and FP8 ROW at width 3072 compiles cleanly and returns numbers
+122% off:
+
+    512 / 1024 / 1536 / 2048 / 2560 / 2688 / 2816   0.23%  correct
+    2944                                            RuntimeError
+    3072                                            122%   COMPILES, WRONG
+    3584                                            SBUF budget exceeded
+
+That split was chosen from compile results and shipped the `' 999999...'`
+server described above. The width is what matters and the seam is irrelevant
+-- in BF16 a split call is bitwise identical to the fused one -- so the output
+is chunked into verified widths instead: 3584 -> 1792 + 1792.
+
+The deeper gap was procedural: the MLP had a numerical device gate from the
+start and the QKV projection had none. It has one now
+(`run_fp8_qkv_numeric_gate.py`), and it cannot be a unit test --
+`qkv_proj`'s torch fallback raises on quantization rather than dequantizing,
+so FP8 attention has no CPU reference at all. See `qwen3-5-known-issues.md`.
 
 ### 3. The output projection cannot be ROW-quantized at head_dim 256
 
