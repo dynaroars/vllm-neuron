@@ -94,6 +94,9 @@ def run_fx_to_hlo_pipeline(
                 io_map, output_count, fx_to_hlo_time)
     """
     from vllm_neuron.compile.hlo import convert_fx_to_hlo
+    from vllm_neuron.compile.stage_local import (
+        assert_stage_local_replica_groups,
+    )
 
     _setup_compilation_logging(gm, example_inputs, workdir)
     processed_gm, io_map, output_count = _run_fx_passes(gm, options, workdir)
@@ -106,6 +109,12 @@ def run_fx_to_hlo_pipeline(
             aliasing_map=io_map,
         )
     fx_to_hlo_time = fx_timer()
+
+    # Checked here because this is the artifact the compiler actually consumes.
+    # Coverage checks upstream of this point inspect proxies -- FX node metadata
+    # nothing lowers from, or a registry of _c10d_functional overrides that a
+    # kernel-emitted group never passes through.
+    assert_stage_local_replica_groups(hlo_module, where=workdir)
 
     return (
         hlo_module,

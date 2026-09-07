@@ -91,21 +91,28 @@ class CollectiveReplicaGroupsPass(FXPass):
 
         untranslated = self._untranslated_collectives(gm)
         if untranslated:
-            # Do not let this reach the NEFF quietly. Untranslated groups carry
-            # *global* ranks; the runtime discards the out-of-range entries and
-            # logs one warning per rank at load time, so the symptom is a wall
-            # of ENC warnings rather than a failure, and the generated output
-            # still looks right. That is exactly the shape of bug that survives
-            # a passing test run, and it cannot appear on a single host, where
-            # every global rank id is already in range.
-            logger.warning(
-                "pipeline: %d collective node(s) reached lowering without "
-                "stage-local replica groups: %s. Their global ranks will be "
-                "discarded by the runtime ('replica groups have device_id N "
-                "that is out of range'). Add the op to COLLECTIVE_OPS.",
-                len(untranslated),
-                sorted({str(t) for t in untranslated}),
+            # An op without a stage-local XLA lowering carries *global* ranks
+            # into the HLO. The runtime discards the out-of-range entries at
+            # load, logging one line per rank, and then generates
+            # correct-looking output anyway -- so the symptom is a wall of ENC
+            # warnings in a log nobody greps, not a failure. It also cannot
+            # appear on a single host, where every global rank id is already in
+            # range, which is why a passing PP=1 run proves nothing about it.
+            #
+            # Under a pipeline this is refused rather than warned about: a
+            # warning is exactly the channel that let it survive unnoticed.
+            names = sorted({str(t) for t in untranslated})
+            message = (
+                f"{len(untranslated)} collective node(s) have no stage-local "
+                f"XLA lowering: {names}. torch_xla will resolve their process "
+                "group to global ranks and bake those into the NEFF "
+                "('replica groups have device_id N that is out of range'). "
+                "Register a _stage_local_impl for the op in "
+                "vllm_neuron.overrides.xla_collectives."
             )
+            if self._pipeline_active():
+                raise RuntimeError("pipeline: " + message)
+            logger.warning("%s", message)
 
         return gm, {
             "resolved_count": resolved_count,
@@ -113,14 +120,40 @@ class CollectiveReplicaGroupsPass(FXPass):
         }
 
     @staticmethod
+    def _pipeline_active() -> bool:
+        """True when a pipeline stage is active, so global ranks are unsafe.
+
+        At PP=1 the global rank *is* the stage-local one, so an untranslated
+        collective is harmless there and only worth a warning.
+        """
+        try:
+            from vllm_neuron.parallel.pipeline import pipeline_stage_or_none
+
+            stage = pipeline_stage_or_none()
+        except Exception:  # pragma: no cover - PP simply not active
+            return False
+        return stage is not None and stage.enabled
+
+    @staticmethod
     def _untranslated_collectives(gm: torch.fx.GraphModule) -> list:
-        """Collective nodes that still lack ``replica_groups`` after this pass.
+        """Collective nodes that will lower to HLO with *global* ranks.
+
+        Judged by whether the op has a stage-local XLA lowering registered in
+        :mod:`vllm_neuron.overrides.xla_collectives` -- not by whether this
+        pass wrote ``replica_groups`` into its ``meta``.
+
+        That distinction is the whole point. An earlier version of this check
+        asked whether the metadata was present, so it reported "nothing
+        untranslated" for a graph whose NEFF was full of global ranks: the
+        metadata feeds a debug header and the cache key, and *nothing lowers
+        from it*. Only the registered override changes the emitted HLO.
 
         Recognised structurally -- a call into a ``_c10d_functional*``
-        namespace -- rather than by membership in ``COLLECTIVE_OPS``, so an op
-        this pass does not know about is *reported* instead of ignored. That is
-        the whole point: the previous version could only be wrong silently.
+        namespace -- so an op nobody has thought about is reported rather than
+        ignored.
         """
+        from vllm_neuron.compile.stage_local import STAGE_LOCAL_XLA_OVERRIDES
+
         missed = []
         for node in gm.graph.nodes:
             if node.op != "call_function":
@@ -132,7 +165,7 @@ class CollectiveReplicaGroupsPass(FXPass):
                 n in target for n in _NOT_COLLECTIVES
             ):
                 continue
-            if "replica_groups" not in node.meta:
+            if target.rsplit(".", 1)[-1] not in STAGE_LOCAL_XLA_OVERRIDES:
                 missed.append(node.target)
         return missed
 

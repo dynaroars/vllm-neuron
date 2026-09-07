@@ -114,13 +114,43 @@ class TestUntranslatedDetection:
         )
         assert missed == [node.target]
 
-    def test_a_translated_collective_is_not_reported(self):
-        node = _FakeNode(
-            "_c10d_functional.all_reduce", meta={"replica_groups": [[0, 1]]}
-        )
+    def test_an_op_with_a_stage_local_lowering_is_not_reported(self):
+        node = _FakeNode("_c10d_functional.all_reduce")
         assert CollectiveReplicaGroupsPass._untranslated_collectives(
             _FakeGM([node])
         ) == []
+
+    def test_metadata_alone_does_not_count_as_translated(self):
+        """The bug this check exists for.
+
+        ``node.meta["replica_groups"]`` feeds a debug header and the
+        compile-cache key. *Nothing lowers from it.* An earlier version of this
+        check asked whether that metadata was present, and so reported "nothing
+        untranslated" for a graph whose NEFF was full of global ranks.
+        """
+        node = _FakeNode(
+            "_c10d_functional.all_reduce_coalesced",
+            meta={"replica_groups": [[0, 1]]},
+        )
+        assert CollectiveReplicaGroupsPass._untranslated_collectives(
+            _FakeGM([node])
+        ) == [node.target]
+
+    def test_every_op_without_an_override_is_reported(self):
+        from vllm_neuron.compile.stage_local import (
+            STAGE_LOCAL_XLA_OVERRIDES,
+        )
+
+        missing = [
+            n
+            for n in _names()
+            if n.rsplit(".", 1)[-1] not in STAGE_LOCAL_XLA_OVERRIDES
+        ]
+        assert missing, "expected some discovered ops to lack an override"
+        nodes = [_FakeNode(n) for n in missing]
+        assert len(
+            CollectiveReplicaGroupsPass._untranslated_collectives(_FakeGM(nodes))
+        ) == len(missing)
 
     def test_point_to_point_without_groups_is_not_reported(self):
         """p2p legitimately has no replica group; flagging it would be noise

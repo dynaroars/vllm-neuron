@@ -12,6 +12,8 @@ import torch_xla.core.xla_model as xm
 from torch.distributed.distributed_c10d import _resolve_process_group
 from torch.library import impl
 
+from vllm_neuron.compile.stage_local import STAGE_LOCAL_XLA_OVERRIDES
+
 # Set up logging
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,20 @@ def _get_reduce_type(reduceOp: str) -> str:
     return reduce_type  # type: ignore[no-any-return]
 
 
+_REGISTERED: set = set()
+
+
+def _stage_local_impl(qualname, key="XLA"):
+    """``torch.library.impl``, recording the op as having a stage-local lowering.
+
+    See ``STAGE_LOCAL_XLA_OVERRIDES``: what is registered here is what reaches
+    the HLO with stage-local ranks. Anything not registered reaches it with
+    global ones, via torch_xla's own kernel.
+    """
+    _REGISTERED.add(qualname.split("::", 1)[1])
+    return impl(qualname, key)
+
+
 def _get_replica_groups_from_group_name(group_name):
     """Extract replica groups from group name, in stage-local numbering.
 
@@ -54,7 +70,7 @@ def _get_replica_groups_from_group_name(group_name):
         raise RuntimeError(f"Failed to resolve process group '{group_name}'") from e
 
 
-@impl("_c10d_functional::all_reduce", "XLA")
+@_stage_local_impl("_c10d_functional::all_reduce", "XLA")
 def custom_all_reduce_xla(tensor, reduceOp, group_name):
     """Custom XLA implementation for all_reduce."""
     logger.debug(
@@ -89,7 +105,7 @@ def custom_all_reduce_xla(tensor, reduceOp, group_name):
     return result
 
 
-@impl("_c10d_functional::all_gather_into_tensor", "XLA")
+@_stage_local_impl("_c10d_functional::all_gather_into_tensor", "XLA")
 def custom_all_gather_into_tensor_xla(input_tensor, group_size, group_name):
     """Custom XLA implementation for all_gather_into_tensor."""
     logger.debug(
@@ -125,7 +141,7 @@ def custom_all_gather_into_tensor_xla(input_tensor, group_size, group_name):
     return result
 
 
-@impl("_c10d_functional::reduce_scatter_tensor", "XLA")
+@_stage_local_impl("_c10d_functional::reduce_scatter_tensor", "XLA")
 def custom_reduce_scatter_tensor_xla(input_tensor, reduceOp, group_size, group_name):
     """Custom XLA implementation for reduce_scatter_tensor."""
     logger.debug(
@@ -168,7 +184,7 @@ def custom_reduce_scatter_tensor_xla(input_tensor, reduceOp, group_size, group_n
     return result
 
 
-@impl("_c10d_functional::all_to_all_single", "XLA")
+@_stage_local_impl("_c10d_functional::all_to_all_single", "XLA")
 def custom_all_to_all_single_xla(
     input_tensor, output_split_sizes, input_split_sizes, group_name
 ):
@@ -217,4 +233,15 @@ def custom_all_to_all_single_xla(
 
 logger.info(
     "✓ Custom XLA implementations registered via torch.library.impl (all_reduce, all_gather, reduce_scatter, all_to_all)"
+)
+
+
+# The audit in CollectiveReplicaGroupsPass reads the declared set, because it
+# must not import torch_xla. Fail at import if the two disagree: a lowering
+# added here but not declared there would be reported as a global-rank hazard
+# it is not, and one declared but never registered would silence a real one.
+assert _REGISTERED == set(STAGE_LOCAL_XLA_OVERRIDES), (
+    f"stage-local XLA lowerings registered here ({sorted(_REGISTERED)}) do not "
+    f"match STAGE_LOCAL_XLA_OVERRIDES ({sorted(STAGE_LOCAL_XLA_OVERRIDES)}) in "
+    "vllm_neuron.compile.stage_local"
 )

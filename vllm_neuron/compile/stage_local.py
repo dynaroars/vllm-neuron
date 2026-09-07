@@ -25,10 +25,43 @@ import torch.distributed as dist
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "STAGE_LOCAL_XLA_OVERRIDES",
     "stage_local_device_identity",
     "stage_local_ranks",
     "stage_artifact_namespace",
+    "assert_stage_local_replica_groups",
+    "offending_hlo_replica_groups",
 ]
+
+#: ``_c10d_functional`` ops that have a stage-local XLA lowering.
+#:
+#: Registering a lowering in :mod:`vllm_neuron.overrides.xla_collectives` is the
+#: *only* thing that makes a collective's replica group stage-local in the
+#: emitted HLO. An op absent from here still lowers -- via torch_xla's own XLA
+#: kernel, which resolves the process group to **global** ranks -- and those get
+#: baked into the NEFF. The runtime discards the out-of-range ones at load,
+#: logging one line per rank:
+#:
+#:     ENC:enc_parse_replica_groups ... replica groups have device_id 4 that
+#:     is out of range
+#:
+#: and then generates correct-looking output anyway. Writing
+#: ``node.meta["replica_groups"]`` in an FX pass does **not** achieve this:
+#: that metadata feeds a debug header and the compile-cache key, and nothing
+#: lowers from it.
+#:
+#: Declared here rather than in ``xla_collectives`` so the audit in
+#: ``CollectiveReplicaGroupsPass`` can read it without importing torch_xla.
+#: ``xla_collectives`` asserts at import that its registrations match, so the
+#: two cannot drift.
+STAGE_LOCAL_XLA_OVERRIDES = frozenset(
+    {
+        "all_reduce",
+        "all_gather_into_tensor",
+        "reduce_scatter_tensor",
+        "all_to_all_single",
+    }
+)
 
 
 def _stage():
@@ -96,3 +129,66 @@ def stage_artifact_namespace() -> str:
     if stage is None or not stage.enabled:
         return ""
     return stage.signature()
+
+
+def offending_hlo_replica_groups(hlo_module) -> list:
+    """Replica groups in an emitted HLO that name a rank this stage lacks.
+
+    The last line of defence, and the only one that inspects what is actually
+    handed to the compiler. The two earlier checks each look at a proxy:
+
+    * ``CollectiveReplicaGroupsPass`` writes ``node.meta["replica_groups"]``,
+      which feeds a debug header and the compile-cache key. Nothing lowers
+      from it, so a graph can be entirely "translated" and still compile to a
+      NEFF full of global ranks.
+    * ``STAGE_LOCAL_XLA_OVERRIDES`` covers ops reached through
+      ``_c10d_functional``. A replica group emitted by a NKI kernel, or
+      synthesized by the toolchain, never passes through there at all.
+
+    A group that escapes the stage does not fail. The runtime discards the
+    out-of-range ids at load, logging
+
+        ENC:enc_parse_replica_groups ... replica groups have device_id 4 that
+        is out of range
+
+    one line per rank, and then generates plausible output from whatever
+    in-range subset survives. It cannot occur at PP=1, where every global rank
+    id is already in range, so no single-host run says anything about it.
+
+    Returns ``(opcode, groups)`` pairs, empty outside a pipeline.
+    """
+    stage = _stage()
+    if stage is None or not stage.enabled:
+        return []
+
+    limit = stage.tensor_parallel_size
+    offenders = []
+    for computation in getattr(hlo_module, "computations", []):
+        for instruction in getattr(computation, "instructions", []):
+            groups = getattr(instruction, "replica_groups", None)
+            if not groups:
+                continue
+            ids = [tuple(g.replica_ids) for g in groups]
+            if any(r >= limit or r < 0 for g in ids for r in g):
+                offenders.append((instruction.opcode, ids))
+    return offenders
+
+
+def assert_stage_local_replica_groups(hlo_module, where: str = "") -> None:
+    """Refuse to compile an HLO whose replica groups escape this stage."""
+    offenders = offending_hlo_replica_groups(hlo_module)
+    if not offenders:
+        return
+
+    stage = _stage()
+    detail = "; ".join(f"{opcode} {groups}" for opcode, groups in offenders[:8])
+    raise RuntimeError(
+        f"pipeline: {len(offenders)} HLO instruction(s){' in ' + where if where else ''} "
+        f"carry replica groups outside stage {stage.stage_index}, which spans "
+        f"{stage.tensor_parallel_size} replicas numbered 0..{stage.tensor_parallel_size - 1}: "
+        f"{detail}. Those global ranks would be baked into the NEFF and silently "
+        "discarded by the runtime at load ('replica groups have device_id N that "
+        "is out of range'), leaving output that looks correct. Every replica group "
+        "reaching the compiler must be stage-local -- see "
+        "vllm_neuron.compile.stage_local."
+    )
