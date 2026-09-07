@@ -37,11 +37,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from vllm_neuron.model.qwen3_5.weight_loaders_fp8 import FP8_DTYPE  # noqa: E402
 from vllm_neuron.model.qwen3_5.weight_loaders_fp8_checkpoint import (  # noqa: E402
+    SCALE_INV_SUFFIX,
     _BlockDequantSlice,
     bf16_from_block_fp8_loader,
     block_fp8_scale_loader,
     block_fp8_weight_loader,
     dequantize_fp8_blocks,
+    is_block_quantized_key,
 )
 from vllm_neuron.utils.weight_loader import SafetensorsWeightLoader  # noqa: E402
 
@@ -189,8 +191,54 @@ def main():
         if not ok:
             fails.append(key)
 
+    check_suffix_set_matches_checkpoint(ck, fails)
+
     print(f"\nRESULT: {'ALL PASS' if not fails else 'FAILURES: ' + ', '.join(fails)}")
     return 1 if fails else 0
+
+
+def check_suffix_set_matches_checkpoint(ck, fails):
+    """The load-bearing check: FP8_QUANTIZED_SUFFIXES vs. reality, both ways.
+
+    A key that the checkpoint quantizes but the suffix list misses would have
+    its scale dropped and its codes cast to bf16 -- silently. A key the list
+    claims but the checkpoint does not quantize would be looked up under a
+    scale name that does not exist, which at least fails loudly. Both are
+    checked, over the whole text decoder rather than a sample.
+    """
+    print("\n== FP8_QUANTIZED_SUFFIXES vs. the real checkpoint (all keys) ==")
+    # Only ".weight" tensors can carry a block scale, and a scale key is not
+    # itself a candidate. Without both filters every non-".weight" key (A_log,
+    # dt_bias) maps to itself and looks like it has a scale.
+    text = [
+        k
+        for k in ck.map
+        if (k.startswith(LANG) or k == "lm_head.weight")
+        and k.endswith(".weight")
+        and not k.endswith(SCALE_INV_SUFFIX)
+    ]
+    has_scale = {k for k in text if ck.has(scale_key_for_safe(k))}
+    claimed = {k for k in text if is_block_quantized_key(k)}
+
+    missed = sorted(has_scale - claimed)
+    overclaimed = sorted(claimed - has_scale)
+    print(f"  text-decoder keys        : {len(text)}")
+    print(f"  quantized in checkpoint  : {len(has_scale)}")
+    print(f"  claimed by suffix list   : {len(claimed)}")
+    print(f"  quantized but not claimed: {len(missed)}  <- would lose scales")
+    print(f"  claimed but not quantized: {len(overclaimed)}")
+    for k in missed[:5]:
+        print(f"      MISSED {k}")
+    for k in overclaimed[:5]:
+        print(f"      OVERCLAIMED {k}")
+    if missed or overclaimed:
+        fails.append("suffix-set")
+
+
+def scale_key_for_safe(key):
+    return (
+        key[: -len(".weight")] + SCALE_INV_SUFFIX if key.endswith(".weight") else key
+    )
 
 
 if __name__ == "__main__":

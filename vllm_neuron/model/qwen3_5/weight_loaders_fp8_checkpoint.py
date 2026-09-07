@@ -291,6 +291,95 @@ def bf16_from_block_fp8_loader(
     return SafetensorsWeightLoader(transform=transform)
 
 
+#: Suffix the producer gives a block-scale tensor.
+SCALE_INV_SUFFIX = ".weight_scale_inv"
+
+#: Checkpoint-key suffixes ``Qwen/Qwen3.8-27B-FP8`` actually quantizes, in the
+#: text decoder. Held explicitly rather than derived from
+#: ``modules_to_not_convert``, whose entries are module paths that do not all
+#: substring-match the parameter keys we look up (``model.embed_tokens`` never
+#: matches ``model.language_model.embed_tokens.weight``, for one). The set is
+#: asserted against the real checkpoint by
+#: ``tools/qwen3_5/run_fp8_checkpoint_gate.py``, which is what keeps it honest:
+#: a key quantized in the checkpoint but missing here would have its scale
+#: discarded and its codes cast to bf16, the exact failure this module exists
+#: to prevent.
+#:
+#: Note ``linear_attn.*``: GatedDeltaNet's three big projections *are*
+#: quantized in this release, though the BF16 bring-up recorded GDN as
+#: unquantized throughout. ``in_proj_a``, ``in_proj_b``, ``in_proj_ba``,
+#: ``conv1d``, ``dt_bias``, ``A_log`` and every norm are genuinely not.
+FP8_QUANTIZED_SUFFIXES = (
+    "mlp.gate_proj.weight",
+    "mlp.up_proj.weight",
+    "mlp.down_proj.weight",
+    "self_attn.q_proj.weight",
+    "self_attn.k_proj.weight",
+    "self_attn.v_proj.weight",
+    "self_attn.o_proj.weight",
+    "linear_attn.in_proj_qkv.weight",
+    "linear_attn.in_proj_z.weight",
+    "linear_attn.out_proj.weight",
+)
+
+
+def is_block_quantized_key(checkpoint_key: str) -> bool:
+    """Whether the official FP8 release stores this key as block-scaled FP8."""
+    return checkpoint_key.endswith(FP8_QUANTIZED_SUFFIXES)
+
+
+def scale_key_for(checkpoint_key: str) -> str:
+    """``...q_proj.weight`` -> ``...q_proj.weight_scale_inv``."""
+    if not checkpoint_key.endswith(".weight"):
+        raise ValueError(
+            f"expected a key ending in '.weight', got {checkpoint_key!r}"
+        )
+    return checkpoint_key[: -len(".weight")] + SCALE_INV_SUFFIX
+
+
+def interleave_scale_keys(keys: str | list[str]) -> str | list[str]:
+    """Follow each quantized key with its ``weight_scale_inv`` key.
+
+    A single unquantized key is returned unchanged, so the BF16 mappings pass
+    through untouched. A fused mapping (QKV) becomes
+    ``[q, q_scale, k, k_scale, v, v_scale]`` -- interleaved so
+    :func:`_split_weight_and_scale_slices` pairs them locally, and a source
+    added to or removed from the fusion cannot silently re-pair the rest.
+
+    A fusion that mixes quantized and unquantized sources is rejected: the
+    positional pairing has no way to express it, and Qwen3.5 has no such
+    fusion, so encountering one means the format changed.
+    """
+    if isinstance(keys, str):
+        if not is_block_quantized_key(keys):
+            return keys
+        return [keys, scale_key_for(keys)]
+
+    quantized = [is_block_quantized_key(k) for k in keys]
+    if not any(quantized):
+        return list(keys)
+    if not all(quantized):
+        raise ValueError(
+            "a fused mapping mixes block-quantized and unquantized sources "
+            f"({[k for k, q in zip(keys, quantized) if not q]}); the "
+            "weight/scale pairing cannot express that. The checkpoint format "
+            "has changed and this needs revisiting rather than guessing."
+        )
+    out = []
+    for k in keys:
+        out += [k, scale_key_for(k)]
+    return out
+
+
+def block_fp8_mappings(mappings: dict) -> dict:
+    """Rewrite BF16 checkpoint mappings to also read every block-scale tensor.
+
+    Returns a new dict; the input is not mutated, so the BF16 path stays
+    provably untouched.
+    """
+    return {name: interleave_scale_keys(keys) for name, keys in mappings.items()}
+
+
 def _row_clamp() -> float:
     """Trn2's 240 / Trn3's 448, resolved at call time.
 
