@@ -131,6 +131,20 @@ class NeuronPlatform(Platform):
         "neuron_quant",
         "compressed-tensors",
         "modelopt",
+        # ``quant_method: "fp8"`` -- what a block-scaled FP8 release such as
+        # Qwen/Qwen3.8-27B-FP8 declares. vLLM auto-detects this from the
+        # checkpoint's own quantization_config, so without it here the
+        # checkpoint cannot be pointed at at all ("fp8 quantization is
+        # currently not supported in neuron"), whatever the model's loader is
+        # able to read.
+        #
+        # It describes the *checkpoint*, not what the device runs. The 128x128
+        # tile scales are dequantized on the loader thread and each rank's
+        # shard is requantized to the per-channel form the kernels take, so no
+        # device graph ever sees block-scaled FP8 -- the same relationship the
+        # ``_cpu_dequant_quantizations`` note below describes, arrived at from
+        # the checkpoint side rather than from operator intent.
+        "fp8",
     ]
     # Neuron quantization paths that CPU-dequant compressed-tensors weights to
     # BF16 on the loader thread. On these paths the device only ever sees BF16
