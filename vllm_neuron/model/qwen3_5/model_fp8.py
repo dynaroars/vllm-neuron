@@ -324,15 +324,37 @@ class Qwen3_5MLPFP8(Qwen3_5MLP):
 
 
 class Qwen3_5AttentionFP8(Qwen3_5Attention):
-    """Full attention with FP8 QKV and output projections. 6.0% of the 27B.
+    """Full attention with an FP8 QKV projection. ~4% of the 27B.
 
-    Only the two projections are quantized. The attention itself still runs in
-    BF16: ``flash_attention`` reads the dense KV cache, which this does not
-    touch (KV-cache quantization is a separate, orthogonal feature driven by
-    ``kv_cache_dtype``).
+    The attention itself still runs in BF16: ``flash_attention`` reads the
+    dense KV cache, which this does not touch (KV-cache quantization is a
+    separate, orthogonal feature driven by ``kv_cache_dtype``).
+
+    The output projection stays BF16
+    ------------------------------------
+    It was quantized here originally, and cannot be. The o-proj kernel's ROW
+    path requires the 4D ``[B, N, D, S]`` layout and asserts, of that layout,
+    ``D <= 128`` and ``N <= 17``. This model's ``head_dim`` is **256**, so the
+    D bound is exceeded whatever the caller does -- and passing the
+    ``[B, S, N*D]`` layout the model actually uses makes the kernel infer
+    ``N=128`` and trip the other bound instead. Measured at every prefill
+    length:
+
+        T=1/8/128   "Number of heads N must not exceed 17. Got N=128"
+        T=256       "Head dimension D=256 exceeds 128, ... not yet supported
+                     for ROW quantization"
+        T=2048      the same, with D=2048
+
+    -- so the "head dimension" in that message is the sequence length under
+    the 2D layout, and the ROW o-proj path is unreachable for this model in
+    both readings. BF16 o-proj compiles at every one of those lengths.
+
+    The cost is small: the output projection is ~1.9% of the 27B's weights, so
+    FP8 coverage goes from ~67.6% to ~65.7%. Quantizing it would need either a
+    kernel that lifts ``D <= 128`` or a model with a 128-wide head.
     """
 
-    _FP8_WEIGHTS = ("qkv_proj_weight", "o_proj_weight")
+    _FP8_WEIGHTS = ("qkv_proj_weight",)
 
     def __init__(self, config, policy, layer_idx):
         super().__init__(config, policy, layer_idx)
@@ -351,16 +373,7 @@ class Qwen3_5AttentionFP8(Qwen3_5Attention):
             quantization_type=QuantizationType.ROW,
         )
 
-    def _out_proj(self, attn_output):
-        # ``input_scales`` stays None: ROW derives the activation scale on
-        # device. Passing one here would be silently ignored at best.
-        return NF.o_proj(
-            attn_output.unsqueeze(0),
-            self.o_proj_weight,
-            None,
-            quantization_type=QuantizationType.ROW,
-            weight_scales=self.o_proj_weight_scale,
-        ).squeeze(0)
+    # _out_proj is deliberately not overridden -- see the class docstring.
 
 
 def resolve_module_classes(

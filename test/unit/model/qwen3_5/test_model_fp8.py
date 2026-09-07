@@ -106,16 +106,29 @@ def test_mlp_weights_are_fp8_with_a_scale_each():
         assert scale.shape == (_PMAX, weight.shape[1]), name
 
 
-def test_attention_weights_are_fp8_with_a_scale_each():
+def test_the_qkv_projection_is_fp8_with_a_scale():
     config = _small_config()
     with torch.device("meta"):
         attn = Qwen3_5AttentionFP8(config, _policy(config), layer_idx=3)
 
-    for name in ("qkv_proj_weight", "o_proj_weight"):
-        weight = getattr(attn, name)
-        scale = getattr(attn, name + SCALE_SUFFIX)
-        assert weight.dtype is FP8_DTYPE, name
-        assert scale.shape == (_PMAX, weight.shape[1]), name
+    weight = attn.qkv_proj_weight
+    scale = getattr(attn, "qkv_proj_weight" + SCALE_SUFFIX)
+    assert weight.dtype is FP8_DTYPE
+    assert scale.shape == (_PMAX, weight.shape[1])
+
+
+def test_the_output_projection_stays_bf16():
+    """The o-proj ROW kernel asserts D <= 128 of the 4D layout and N <= 17 of
+    the 2D one; this model's head_dim is 256, so neither reading is reachable.
+    Quantizing it anyway compiles nothing -- it fails at graph extraction."""
+    config = _small_config()
+    with torch.device("meta"):
+        attn = Qwen3_5AttentionFP8(config, _policy(config), layer_idx=3)
+
+    assert attn.o_proj_weight.dtype is torch.bfloat16
+    assert not hasattr(attn, "o_proj_weight" + SCALE_SUFFIX)
+    # ...and it therefore uses the unquantized projection unchanged.
+    assert type(attn)._out_proj is Qwen3_5Attention._out_proj
 
 
 def test_fp8_modules_keep_the_bf16_shapes():
