@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import math
 
+import nki.language as nl
 import torch
 from torch import Tensor
 
@@ -46,11 +47,35 @@ _MIN_H_FOR_I_SHARDING = 7168
 _MIN_I_FOR_I_SHARDING = 1024
 _MAX_T_FOR_I_SHARDING = 256
 
-# A ROW-packed MX activation carries a per-row fp32 dequant scale in a trailing
-# 4 bytes (one fp8 byte each), so the input is [T, H+4]. Not every MX caller packs
+# A ROW-packed activation carries a per-row fp32 dequant scale in a trailing
+# 4 bytes (one fp8 byte each), so the input is [T, H+4]. Not every caller packs
 # (e.g. a bf16-in TKG path passes [T, H]); _can_use_kernel strips this tail only
 # when present (H % 128 == 4).
-_MX_PACKED_SCALE_BYTES = 4
+#
+# This is NOT MX-specific. nkilib takes a packed activation for any *logical
+# ROW* mode -- ``mlpp_input_has_packed_scale`` is
+# ``mlpp_has_quantized_input(p) and (p.quant_params.is_logical_quant_row() or
+# is_quant_mx())`` -- and plain ``ROW`` FP8 reads the very same trailing fp32
+# scalar via ``mlp_cte_basic_tensor_io.load_packed_hidden_scales``. Feeding it
+# a pre-quantized FP8 activation is what clears the CTE transpose-dtype
+# assertion ("nc_matmul (transpose mode) dst dtype must match input dtype on
+# gen3+"), which fires whenever FP8 weights meet a bf16 activation.
+_PACKED_SCALE_BYTES = 4
+
+#: Back-compat alias: the MX weight loaders import this name.
+_MX_PACKED_SCALE_BYTES = _PACKED_SCALE_BYTES
+
+# Modes whose activation may arrive ROW-packed as [T, H+4]. ``MX`` additionally
+# bypasses the 2D PSUM-bank check because its weights are pre-tiled and its
+# ``gate_w.shape[1]`` is not I; plain ``ROW`` keeps 2D weights and so keeps that
+# check. Compared against enum members directly rather than via
+# ``is_logical_row()``: a bound-method call is not traceable by Dynamo
+# ("Unexpected type in sourceless builder: method").
+_PACKED_INPUT_QUANT_TYPES = (
+    QuantizationType.MX,
+    QuantizationType.ROW,
+    QuantizationType.ROW_MX,
+)
 
 # MX weight-packing tile geometry (shared MX kernel layout, NOT model-specific).
 # The H_X4_* / MX_CONTIGUOUS swizzles tile the contraction dim into 512-element
@@ -60,6 +85,72 @@ _MX_PACKED_SCALE_BYTES = 4
 _PMAX = 128  # partition dim (nl.tile_size.pmax)
 _Q_WIDTH = 4  # 4 float8_e4m3fn bytes per nl.float8_e4m3fn_x4 / uint32 element
 _TILE_SIZE = _PMAX * _Q_WIDTH  # 512 -- the 512-element H/I tile of the MX layout
+
+
+#: FP8 activation dtypes nkilib recognizes as a quantized input
+#: (``mlpp_has_quantized_input``).
+_FP8_INPUT_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+
+#: nkilib stores a caller-supplied ``output_dtype`` without resolving it (see
+#: ``_resolve_output_dtype``), so callers must hand it an nki dtype.
+_TORCH_TO_NKI_DTYPE = {
+    torch.bfloat16: nl.bfloat16,
+    torch.float32: nl.float32,
+    torch.float16: nl.float16,
+}
+
+
+def is_packed_row_input(
+    hidden: Tensor, quantization_type: QuantizationType
+) -> bool:
+    """True when ``hidden`` is a ROW-packed FP8 activation of shape ``[T, H+4]``.
+
+    The trailing 4 bytes hold one fp32 per-token dequant *multiplier*; nkilib
+    reads it from the last fp32 column of the tensor viewed as fp32
+    (``load_packed_hidden_scales``) and applies it once per projection, so
+    ``x_fp8 * scale ~= x_bf16``. ``hidden_size`` is taken from
+    ``down_w.shape[-1]``, never from this tensor, so the +4 does not perturb the
+    kernel's geometry.
+
+    Detected structurally (fp8 dtype *and* a +4 tail) rather than from the
+    quantization mode alone, because a logical-ROW caller may legitimately pass
+    an unpacked bf16 ``[T, H]`` activation on the decode path.
+    """
+    return (
+        quantization_type in _PACKED_INPUT_QUANT_TYPES
+        and hidden.dtype in _FP8_INPUT_DTYPES
+        and hidden.shape[-1] % 128 == _PACKED_SCALE_BYTES
+    )
+
+
+def _resolve_output_dtype(output_dtype, hidden: Tensor, quantization_type):
+    """Pick the ``output_dtype`` nkilib should allocate its HBM output with.
+
+    Two nkilib behaviours make this necessary rather than a pass-through:
+
+    * ``MLPParameters`` calls ``resolve_dtype_to_nki`` only on its ``None``
+      branch (mlp_parameters.py:583) and otherwise stores the caller's value
+      verbatim. A *torch* dtype therefore survives into ``sbm.alloc`` and is
+      silently ignored, and the Native output metadata is declared from the
+      hidden tensor instead.
+    * With a quantized input that hidden tensor is FP8, so the declared output
+      becomes ``f8e4m3fn`` while the kernel actually writes bf16
+      (``_get_compute_data_type`` returns bf16 whenever the input is
+      quantized). The mismatch does not fail in NKI -- it fails later in
+      neuronx-cc, reported only as the offending custom-call line.
+
+    So for a packed FP8 input we must name bf16 explicitly, as an *nki* dtype.
+    """
+    if output_dtype is not None:
+        return _torch_dtype_to_nki(output_dtype)
+    if is_packed_row_input(hidden, quantization_type):
+        return nl.bfloat16
+    return None
+
+
+def _torch_dtype_to_nki(dtype):
+    """Map a torch dtype to the nki dtype nkilib expects; pass nki dtypes through."""
+    return _TORCH_TO_NKI_DTYPE.get(dtype, dtype)
 
 
 def mlp(
@@ -194,7 +285,9 @@ def mlp(
             gate_up_in_scale=gate_up_in_scale,
             down_in_scale=down_in_scale,
             quant_clipping_bound=quant_clipping_bound,
-            output_dtype=output_dtype,
+            output_dtype=_resolve_output_dtype(
+                output_dtype, hidden, quantization_type
+            ),
             store_output_in_sbuf=False,
             eps=eps,
             skip_gate_proj=skip_gate,
@@ -221,6 +314,45 @@ def mlp(
             return result[0].squeeze(0)
         return result.squeeze(0)
     else:
+        # ``_torch_mlp_impl`` takes no scale arguments: it is a *bf16* reference
+        # and cannot reconstruct quantized weights. Reaching it with quantized
+        # weights used to produce one of two silent wrongnesses -- a
+        # "matmul: input datatypes mismatched" RuntimeError from torch (bf16
+        # activation against fp8 weights), or, once the dtypes happened to
+        # agree, an answer computed from raw FP8 codes with the dequant scales
+        # dropped on the floor. Neither is an acceptable fallback, so say what
+        # is wrong and what would fix it.
+        if quantization_type != QuantizationType.NONE and can_run_kernel(hidden):
+            raise NotImplementedError(
+                "NF.mlp: no NKI kernel is available for this quantized "
+                f"configuration (quantization_type={quantization_type!r}, "
+                f"hidden={tuple(hidden.shape)} {hidden.dtype}, "
+                f"gate_w={tuple(gate_w.shape)} {gate_w.dtype}), and the torch "
+                "fallback ignores weight scales, so it would return wrong "
+                "numbers rather than slow ones. For CTE/prefill with FP8 "
+                "weights, pass a ROW-packed FP8 activation of shape [T, H+4] "
+                "(NF.rmsnorm_quant(QuantizationType.ROW) produces exactly "
+                "that); a bf16 activation against FP8 weights cannot work on "
+                "gen3+, where nc_matmul requires the transpose destination "
+                "dtype to match its input."
+            )
+        if quantization_type != QuantizationType.NONE:
+            # CPU / simulator reference. ``_torch_mlp_impl`` is a bf16
+            # implementation, so reconstruct the operands it expects using the
+            # *same* scale convention the kernel uses -- a per-token multiplier
+            # from the packed tail, and one fp32 multiplier per weight output
+            # channel. Without this the reference silently computes on raw FP8
+            # codes and disagrees with the device by the scale factors.
+            hidden, gate_w, up_w, down_w = _dequantize_for_reference(
+                hidden,
+                gate_w,
+                up_w,
+                down_w,
+                quantization_type,
+                gate_w_scale,
+                up_w_scale,
+                down_w_scale,
+            )
         return _torch_mlp_impl(
             hidden=hidden,
             ln_w=ln_w,
@@ -305,12 +437,33 @@ def _can_use_kernel(
     # a genuine ROW-packed [T, H+4] activation -- it can't silently eat 4 real
     # elements of an unpacked input. The kernel does its own I-tiling/PSUM-bank
     # validation, so skip the 2D-weight-derived bank check below.
+    # Strip a ROW-packed +4 tail when present, for every mode that can carry one.
+    # A real MX weight always has H % 128 == 0 (the H_X4_INNERMOST swizzle requires
+    # it) and so does a plain [H, I] FP8 weight, so the H % 128 == 4 arm only ever
+    # fires on a genuine ROW-packed [T, H+4] activation -- it can't silently eat 4
+    # real elements of an unpacked input.
+    packed_row_input = is_packed_row_input(hidden, quantization_type)
+    if quantization_type in _PACKED_INPUT_QUANT_TYPES:
+        H = H - _PACKED_SCALE_BYTES if H % 128 == _PACKED_SCALE_BYTES else H
+
+    # Native-MX: the kernel pre-tiles the intermediate dim and validates its own
+    # layout/PSUM budget at trace time, and gate_w.shape[1] is not I, so the
+    # 2D-weight-derived bank check below cannot be applied.
     if quantization_type == QuantizationType.MX:
-        H_eff = H - _MX_PACKED_SCALE_BYTES if H % 128 == _MX_PACKED_SCALE_BYTES else H
-        return H_eff % 128 == 0
+        return H % 128 == 0
 
     if H % 128 != 0:
         return False
+
+    # A ROW-packed FP8 activation also defers to the kernel's own PSUM budgeting.
+    # The CTE tiling for a *pre-quantized* input is not the tiling the 2D check
+    # below models, and the kernel validates its layout at trace time. Measured
+    # on device at H=5120, T=256: I=4352 -- which the check below rejects, since
+    # ceil(4352/512) = 9 > 8 -- compiles and matches a scale-aware CPU reference
+    # to 2.63%, the e4m3 error floor. Falling back here would be strictly worse
+    # than deferring: the torch fallback ignores the weight scales entirely.
+    if packed_row_input:
+        return True
 
     if T <= _TKG_BS_SEQLEN_THRESHOLD:
         # TKG: hidden dim sharded across 2 cores, H1 = H//128 must be even
@@ -329,6 +482,75 @@ def _can_use_kernel(
     )
     effective_i = I // 2 if can_shard_on_i else I
     return math.ceil(effective_i / _SRC_PROJ_INT_DIM_TILE_SIZE) <= _NUM_HW_PSUM_BANKS
+
+
+def unpack_row_scale(hidden: Tensor) -> tuple[Tensor, Tensor]:
+    """Split a ROW-packed ``[T, H+4]`` FP8 activation into ``(codes, scale)``.
+
+    Inverse of the packing ``NF.rmsnorm_quant(ROW)`` performs. ``scale`` is the
+    fp32 per-token dequant multiplier read from the trailing 4 bytes, shaped
+    ``[T, 1]`` so it broadcasts against ``[T, H]``.
+    """
+    b = hidden.view(torch.uint8)
+    codes = b[..., : -_PACKED_SCALE_BYTES].view(hidden.dtype)
+    scale = b[..., -_PACKED_SCALE_BYTES:].contiguous().view(torch.float32)
+    return codes, scale
+
+
+def _row_weight_scale(scale: Tensor | None) -> Tensor | None:
+    """Reduce a ``(128, N)`` broadcast weight scale to a ``[N]`` vector.
+
+    nkilib wants the scale pre-broadcast across the 128 partitions
+    (mlp_parameters.py:222-234); every row is the same value, so the reference
+    only needs the first.
+    """
+    if scale is None:
+        return None
+    return scale[0].float() if scale.ndim == 2 else scale.float()
+
+
+def _dequantize_for_reference(
+    hidden: Tensor,
+    gate_w: Tensor,
+    up_w: Tensor,
+    down_w: Tensor,
+    quantization_type: QuantizationType,
+    gate_w_scale: Tensor | None,
+    up_w_scale: Tensor | None,
+    down_w_scale: Tensor | None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Reconstruct bf16 operands from quantized ones, kernel scale convention.
+
+    Weights are stored ``[contraction, out]`` with one fp32 multiplier per
+    output channel, so the dequant broadcasts along dim 0. A ROW-packed
+    activation additionally carries a per-token multiplier in its tail.
+
+    Only the *logical ROW* per-channel convention is reconstructed here. The MX
+    modes store weights in a pre-tiled 4-byte-packed swizzle whose layout this
+    2D dequant does not describe, so they are passed through untouched rather
+    than silently mis-unpacked.
+    """
+    if quantization_type in (
+        QuantizationType.MX,
+        QuantizationType.STATIC_MX,
+        QuantizationType.ROW_MX,
+    ):
+        return hidden, gate_w, up_w, down_w
+
+    out_dtype = torch.bfloat16
+    if is_packed_row_input(hidden, quantization_type):
+        codes, scale = unpack_row_scale(hidden)
+        hidden = (codes.float() * scale).to(out_dtype)
+
+    def deq(w: Tensor, s: Tensor | None) -> Tensor:
+        s = _row_weight_scale(s)
+        if s is None or w.dtype not in _FP8_INPUT_DTYPES:
+            return w
+        return (w.float() * s).to(out_dtype)
+
+    return hidden, deq(gate_w, gate_w_scale), deq(up_w, up_w_scale), deq(
+        down_w, down_w_scale
+    )
 
 
 def _get_activation_fn(act_fn: ActFnType):
