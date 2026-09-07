@@ -73,7 +73,7 @@ def token_ids(choice):
             "divergence -- so it is refused rather than silently weakened. "
             "Check that the server accepts the 'return_token_ids' extension."
         )
-    if not all(isinstance(i, int) for i in ids):
+    if not all(type(i) is int for i in ids):
         raise MissingTokenIds(f"expected integer token IDs, got {ids[:4]!r}")
     return list(ids)
 
@@ -121,7 +121,7 @@ def main():
     stale = [
         p
         for p, v in base.items()
-        if not all(isinstance(i, int) for i in v.get("ids", []))
+        if not all(type(i) is int for i in v.get("ids", []))
     ]
     if stale:
         print(

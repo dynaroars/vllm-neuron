@@ -196,65 +196,100 @@ builds a stage descriptor for one layer.
   acceptance configuration and not a benchmark. Measuring what PP is actually
   *for* needs concurrency, and the decode figures above should not be read as
   a comparison of the two topologies' capacity.
-- **The untranslated replica-group gap is still open**, and the first attempt
-  at closing it did nothing. Under PP=4 x TP=4 the runtime logs, at NEFF load,
-
-      ENC:enc_parse_replica_groups ... replica groups have device_id 4 that is
-      out of range (g_comm->ctx_device_id:0)
-
-  192 lines per host: one per rank 4..15, four times, on each of the four
-  devices. A replica group naming all sixteen global ranks is baked into the
-  NEFF; the runtime keeps the four in range and discards the rest. Generation
-  is unaffected, which is the problem -- the symptom is a log line, and it
-  cannot appear at PP=1, where every global rank id is already in range.
-
-  The first fix widened `COLLECTIVE_OPS` in `CollectiveReplicaGroupsPass` from
-  five ops to sixteen and reported success. Clearing the compile caches on all
-  four hosts and recompiling produced a byte-identical warning count. The pass
-  writes `node.meta["replica_groups"]`, and that metadata is read in exactly
-  two places: a debug header in `fxgraph.txt`, and the compile-cache hash key.
-  **Nothing lowers from it.** What reaches the HLO comes from
-  `vllm_neuron/overrides/xla_collectives.py`, which already renumbers into
-  stage-local space -- and would raise on a cross-stage group, which it never
-  did. So the sixteen-wide group does not come from a `_c10d_functional` node
-  at all, and neither the op-coverage theory nor the mistranslation theory
-  survives contact with the evidence.
-
-  Three checks now stand, at increasing distance from guesswork:
-
-  1. the FX pass audits against the *registered* stage-local lowerings
-     (`STAGE_LOCAL_XLA_OVERRIDES`) rather than its own metadata;
-  2. `xla_collectives` asserts at import that its registrations match that
-     declaration, so the two cannot drift;
-  3. `assert_stage_local_replica_groups` reads the emitted HLO -- the artifact
-     the compiler actually consumes -- and refuses any replica group naming a
-     rank the stage does not have.
-
-  Under a pipeline these refuse rather than warn: a warning is the channel
-  that let this go unnoticed.
-
-  **All three are now clean, and the warnings are unchanged.** A cold rebuild
-  on four hosts (caches cleared everywhere, 14m08s) came up healthy, generated
-  correctly, and logged the same 192 lines. The FX audit named no uncovered op;
-  the HLO audit named no escaping replica group. The HLO audit was then checked
-  against a real `HloModuleProto` to prove its silence is a result rather than
-  an attribute name that never matches — it does flag a sixteen-wide group when
-  one is present (`test_the_checker_reads_the_real_proto`).
-
-  So the emitted HLO carries only stage-local replica groups, and the NEFF the
-  runtime loads declares device ids up to 15. **The renumbering is lost at or
-  below `neuronx-cc`, not in anything this repository emits.** That is where
-  the remaining work is, and it is a toolchain question rather than a code
-  change here.
-
-  One caveat worth stating rather than glossing: the HLO audit reads
-  instruction-level `replica_groups`. A group carried inside a custom-call
-  backend config — how a NKI kernel would express one — would not be seen by
-  it. Ruling that out needs a dump of a real model HLO, which the compile
-  workdir does not retain.
-
-  What is *not* in question: the 192 warnings are real, they are specific to
-  multi-host PP, and generation is unaffected because the runtime keeps the
-  four in-range ids and discards the rest.
+- Native collective validation and recovery results are recorded below.
 - Vision, MTP and long-context expansion remain out of scope, as the plan
   states.
+
+## Native collective correction (2026-09-07)
+
+The conclusion at `a543d04` that the defect originated at or below
+`neuronx-cc` was incorrect. Serving selects `torch.compile(backend="neuron")`.
+The repository's `compile/capture_backend.py` and XLA overrides are a separate,
+retired serving path. Their silent audits did not check the running server's
+compiler inputs; testing an `HloModuleProto` did not establish otherwise.
+
+A retained **Native StableHLO bytecode** input, parsed with `torch_mlir.ir`,
+contains ordinary `stablehlo.reduce_scatter` and `stablehlo.all_gather` replica
+groups `[[0,1,2,3],[4,5,6,7],[8,9,10,11],[12,13,14,15]]`. The new Native audit
+rejects that real input. These are four stage groups, not evidence of a single
+sixteen-participant reduction. Neither warning counts nor plausible output
+establish the exact semantics of the runtime's handling of invalid IDs.
+
+`vllm_neuron/native_pipeline.py` now installs adapters **before** constructing
+Neuron process groups:
+
+- Native `CollectiveLegalization` resolves each actual c10d group strictly and
+  translates its members into stage-local IDs. It cannot fall back to WORLD.
+  Cross-stage groups are rejected, not clipped.
+- The Native eager C++ backend receives local rank lists and a TP-sized world.
+  The surrounding c10d and Gloo process groups retain their global identities.
+- The actual `torch_neuronx._C.compile_graph` submission boundary parses the
+  StableHLO bytecode, checks explicit replica groups, and retains exact inputs
+  and JSON audit records. An embedded custom-call configuration explicitly
+  naming replica groups is refused; opaque custom-call attributes are retained
+  for inspection rather than claimed to be covered by the instruction check.
+- HLO cache directories have a versioned per-stage namespace, excluding artifacts
+  produced before the Native translation fix.
+
+These are compatibility adapters for the installed TorchNeuron Native build,
+not changes to `neuronx-cc`. Tests exercise the installed Native legalization
+pass, the actual patched submission entry point, rejection before C++ submission,
+and the eager backend's rank arguments. The repository's older XLA checks may
+still be useful for that code path, but are not serving acceptance evidence.
+
+The streaming latency check also now requires integer IDs in every token event.
+It rejects missing IDs and batched-token events, timestamps tokens even when
+text is empty, and ignores usage/finish-only events. Equal aggregate token and
+chunk counts are no longer used as proof of one token per event.
+
+### Measured acceptance of the Native correction
+
+The corrected server is running on port **8500**, PP=4 x TP=4, with the same
+FP8 coverage and 2048-token, batch-one configuration described above. Stages
+0..3 run on 10.0.7.18, 10.0.9.198, 10.0.10.222, and 10.0.2.18. No SDK source
+changes were needed; each host uses `/home/ubuntu/.venv-torch-neuronx-dev`
+(torch 2.13.0+cpu, torch-neuronx 2.13.3.0.0+unknown.dev, neuronx-cc
+2.27.5334.0+f702b353, vLLM 0.24.0).
+
+| Check | Result |
+| --- | --- |
+| Native audit executed on real model submissions | 32 records: prefill and decode on all 16 ranks |
+| Prefill collective count per rank, by stage | 65, 64, 64, 66; all IDs in 0..3 |
+| Decode collective count per rank, by stage | 33, 32, 32, 33; all IDs in 0..3 |
+| Out-of-range replica warnings after warmup and generation | **0 on every host**, including the subsequent restart |
+| Four prompts, 16 greedy integer token IDs each | Exact before/after-fix match, repeated after restart |
+| Long prompt | 2000 input tokens + 32 generated tokens; identical IDs after restart |
+| Streaming latency | 1394 ms TTFT, 249.7 ms/token; exactly one integer ID in each of 32 events |
+| Peer failure during generation | Stage-2 worker killed; structured stream error in 0.44 s and health HTTP 503 |
+| Full-cluster warm restart | HTTP 200 after 231 s; short- and long-prompt equality and latency checks pass |
+| Unit tests | 757 passed, 6 skipped |
+| Selected Qwen/pipeline CPU integration tests | 219 passed, 32 skipped |
+
+The before/after comparison here uses the previous **four-host** deployment as
+its baseline; it does not retroactively replace the earlier PP=1 comparison.
+The failure test demonstrates prompt failure propagation followed by an
+explicit cluster restart, not automatic recovery of an in-flight request.
+
+Artifacts are retained at `/mnt/s3/fs2/data/qwen38-native-fix/`:
+
+- `audits_node*/` contains exact Native bytecode and JSON audit records;
+  `rejected_global_groups.mlirbc` retains the real negative example.
+- `cold3_cluster.json`, `cold3_equality.log`, `cold3_latency.log`, and
+  `cold3_long.json` record successful validation before failure injection.
+- `peer_failure.json`, `warm_*`, and the per-node logs record recovery and the
+  final serving process IDs.
+- `implementation.patch`, `source.sha256`, and `unit-tests.log` retain the
+  implementation and CPU validation evidence.
+
+The successful rebuild reached HTTP 200 in 861 seconds. This is a startup
+measurement, **not a fully cold SDK benchmark**: the new local cache root
+`/tmp/qwen38-native-fix-v1` retained HLO/NKI work from startup retries. The first
+retry fixed a custom-call attribute-reader error in the new audit; the second
+cleared followers still holding cores after that failed startup. Previous
+cache roots were preserved. The final warm restart used the same configuration
+and cache root.
+
+The Native adapters use private toolchain entry points. On SDK upgrades, rerun
+the installed-pass and submission-hook tests and verify fresh audit records
+from the actual serving path; a silent checker on an unused path is not
+acceptance evidence.

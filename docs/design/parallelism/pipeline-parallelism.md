@@ -452,17 +452,20 @@ configuration. See `examples/vllm_neuron/models/gpt_oss/120b/bf16/multinode_PP/`
 for the launcher and the memory-budget constraints that decide whether a given
 shape starts at all.
 
-### Known gap: replica groups under TP>1
+### Native replica-group translation
 
-The runtime logs `replica groups have device_id N that is out of range` under
-PP with TP>1. Those are untranslated *global* ranks. `compile/stage_local.py`
-renumbers replica groups into stage-local ids, but the FX pass that applies it
-(`fx_passes/collective_replica_groups_pass.py`) covers only the five
-`_c10d_functional` collectives, so something reaches the NEFF untranslated.
-Generated output is correct — the runtime discards the out-of-range entries —
-so this is latent rather than breaking. It cannot appear on a single host,
-where every global rank id is in range; the single-host gate will not catch a
-regression here.
+Native serving does not run the repository's XLA collective overrides or its
+`compile/capture_backend.py` HLO audit. Under PP, Native's own collective
+legalization originally emitted the global stage groups into StableHLO. This
+caused out-of-range replica IDs when a NEFF was loaded by a TP-sized runtime.
+
+`vllm_neuron.native_pipeline` installs stage-local adapters before Neuron group
+creation. They translate Native compiled and eager collective groups while
+leaving the global Gloo groups intact, and reject a collective spanning stages.
+The Native C++ compilation submission is audited directly; exact bytecode and
+JSON records are retained under the local NEFF cache's `pipeline_audit_*`
+directories. See the Qwen3.8 deployment note for measured acceptance and the
+limits of the custom-call inspection.
 
 ## Deferred
 

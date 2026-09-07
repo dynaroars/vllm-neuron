@@ -1134,6 +1134,11 @@ def init_neuron_distributed_environment(
         timeout=timeout,
     )
 
+    if pipeline_parallel_size > 1:
+        from vllm_neuron.native_pipeline import install_native_pipeline
+
+        install_native_pipeline(tp=tensor_parallel_size, pp=pipeline_parallel_size)
+
     # 2. vLLM model-parallel init (_TP, _PP, _DP, _EP, _DCP, _PCP)
     with _pipeline_group_without_neuron_backend(backend, pipeline_parallel_size):
         ensure_model_parallel_initialized(
