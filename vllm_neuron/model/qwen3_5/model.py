@@ -55,6 +55,8 @@ from .attention import (
 from .config import FULL_ATTENTION, LINEAR_ATTENTION, Qwen3_5TextConfig
 from .gated_deltanet import Qwen3_5GatedDeltaNet
 from .parallel import resolve_sharding, resolve_tp_context
+from .quantization import WeightFormat
+from .weight_loaders_fp8_checkpoint import adapt_for_block_fp8_checkpoint
 from .weight_loaders import (
     gated_o_proj_weight_loader,
     gated_qkv_weight_loader,
@@ -814,6 +816,19 @@ class Qwen3_5TextForCausalLM(nn.Module):
     ) -> None:
         mappings = text_weight_mappings(self.config)
         mappings.update(self._fp8_scale_mappings(mappings))
+
+        # A checkpoint that is *already* FP8 stores one scale per 128x128 tile
+        # in a separate ``weight_scale_inv`` tensor, which nothing above reads:
+        # the mappings name only ``.weight`` keys. Left alone, every scale
+        # lands in ``unexpected_keys`` and the FP8 bytes get cast to bf16 as if
+        # they were magnitudes. This adds the scale keys and wraps each
+        # affected loader so its slices arrive dequantized, leaving what the
+        # loader then does -- sharding, fusion, ROW requantization -- untouched.
+        # Applied after the scale mappings above so the derived ROW-scale
+        # parameters are rewritten too.
+        spec = getattr(self.config, "quant_spec", None)
+        if spec is not None and spec.weight_format is WeightFormat.FP8_BLOCK128:
+            mappings = adapt_for_block_fp8_checkpoint(self, mappings)
 
         checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir)
         rank_sharded = checkpoint.load_sharded_pipelined(

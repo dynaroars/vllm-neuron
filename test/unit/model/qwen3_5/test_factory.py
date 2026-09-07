@@ -137,21 +137,41 @@ def test_the_trn2_message_names_the_flag_that_actually_works(monkeypatch):
     assert _HLO_CAST in str(excinfo.value)
 
 
-def test_rejects_a_quantized_checkpoint_rather_than_misreading_it():
-    """An FP8 checkpoint must fail at startup, not load as garbage.
+def test_accepts_the_block_scaled_fp8_checkpoint_it_can_now_read(caplog):
+    """The official FP8 release is readable, and says so.
 
-    Before this gate existed the load *succeeded*: ``text_weight_mappings``
-    maps only ``.weight`` keys, so every ``.weight_scale_inv`` landed in
-    ``unexpected_keys`` and was discarded, and the loader then cast the raw
-    ``float8_e4m3fn`` bytes to bfloat16. The result is fluent, confidently
-    wrong output announced by nothing but a warning flood -- the worst
-    available failure mode, and the reason this raises.
+    This used to raise. It had to, while nothing downstream read the scale
+    tensors: ``text_weight_mappings`` names only ``.weight`` keys, so every
+    ``.weight_scale_inv`` landed in ``unexpected_keys`` and the loader cast the
+    raw ``float8_e4m3fn`` bytes to bfloat16 -- fluent, confidently wrong output
+    announced by nothing. ``weight_loaders_fp8_checkpoint`` now reads it.
     """
     config = Qwen3_5TextConfig()
     config.quant_spec = Qwen3_5QuantizationSpec(
         weight_format=WeightFormat.FP8_BLOCK128
     )
-    with pytest.raises(ValueError, match="reinterpreted as BF16"):
+    with caplog.at_level("INFO"):
+        Qwen3_5ForCausalLM._validate_config(config, _NeuronConfigStub())
+    assert "block-scaled FP8" in caplog.text
+    # The GDN surprise is worth saying out loud: this format quantizes it.
+    assert "GatedDeltaNet" in caplog.text
+
+
+def test_a_quantized_format_with_no_loader_is_still_refused():
+    """Only the block-scaled format is readable. A format the parser learns to
+    recognize later must raise until it has a loader too -- accepting it
+    silently is the original failure mode."""
+
+    class _FutureFormat:
+        value = "some_future_format"
+
+    spec = Qwen3_5QuantizationSpec(weight_format=WeightFormat.FP8_BLOCK128)
+    # Bypass the frozen dataclass to stand in for a format that has no loader.
+    object.__setattr__(spec, "weight_format", _FutureFormat())
+
+    config = Qwen3_5TextConfig()
+    config.quant_spec = spec
+    with pytest.raises(ValueError, match="no loader for"):
         Qwen3_5ForCausalLM._validate_config(config, _NeuronConfigStub())
 
 

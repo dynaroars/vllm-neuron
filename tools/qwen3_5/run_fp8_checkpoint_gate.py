@@ -192,9 +192,87 @@ def main():
             fails.append(key)
 
     check_suffix_set_matches_checkpoint(ck, fails)
+    check_model_wiring(ck, args.checkpoint, fails)
 
     print(f"\nRESULT: {'ALL PASS' if not fails else 'FAILURES: ' + ', '.join(fails)}")
     return 1 if fails else 0
+
+
+def check_model_wiring(ck, root, fails):
+    """Build the real 27B on ``meta`` and check every mapped key exists.
+
+    This is the end of the chain that unit tests cannot reach: the real config
+    (64 layers, 16 of them full-attention), the real parameter names, the real
+    mapping rewrite, checked against the real checkpoint's key list. No
+    allocation -- the meta device means the 54 GiB of weights are never
+    materialized -- so it costs a second and still catches every naming error
+    at once.
+    """
+    print("\n== model wiring: every mapped checkpoint key must exist ==")
+    import json as _json
+
+    import torch as _torch
+    from transformers import PretrainedConfig
+
+    from vllm_neuron.model.neuron_config import NeuronConfig
+    from vllm_neuron.model.qwen3_5.config import Qwen3_5TextConfig
+    from vllm_neuron.model.qwen3_5.model import Qwen3_5TextForCausalLM
+    from vllm_neuron.model.qwen3_5.quantization import read_quantization_spec
+    from vllm_neuron.model.qwen3_5.weight_loaders import text_weight_mappings
+    from vllm_neuron.model.qwen3_5.weight_loaders_fp8_checkpoint import (
+        adapt_for_block_fp8_checkpoint,
+        mapping_reads_block_scales,
+    )
+
+    raw = _json.load(open(os.path.join(root, "config.json")))
+    hf = PretrainedConfig.from_dict(raw)
+    nc = NeuronConfig(quantization="fp8", on_device_sampling_config=None)
+    config = Qwen3_5TextConfig.from_configs(hf, nc)
+    config.quant_spec = read_quantization_spec(hf)
+    print(
+        f"  config: {config.num_hidden_layers} layers, hidden "
+        f"{config.hidden_size}, spec {config.quant_spec.weight_format.value}"
+    )
+
+    with _torch.device("meta"):
+        model = Qwen3_5TextForCausalLM.from_configs(config, nc)
+
+    mappings = text_weight_mappings(config)
+    mappings.update(model._fp8_scale_mappings(mappings))
+    mappings = adapt_for_block_fp8_checkpoint(model, mappings)
+
+    params = dict(model.named_parameters())
+    mapped = {n: k for n, k in mappings.items() if n in params}
+    missing = []
+    for name, keys in mapped.items():
+        for key in [keys] if isinstance(keys, str) else keys:
+            if not ck.has(key):
+                missing.append((name, key))
+
+    with_scales = [n for n, k in mapped.items() if mapping_reads_block_scales(k)]
+    print(f"  model parameters         : {len(params)}")
+    print(f"  mapped parameters        : {len(mapped)}")
+    print(f"  reading block scales     : {len(with_scales)}")
+    print(f"  mapped keys not in ckpt  : {len(missing)}")
+    for n, k in missing[:8]:
+        print(f"      MISSING {n} -> {k}")
+    if missing:
+        fails.append("model-wiring")
+
+    # Every FP8 weight and every derived ROW scale must be among them, or a
+    # quantized projection is silently reading codes as magnitudes.
+    fp8_params = [
+        n
+        for n, p in params.items()
+        if p.dtype is FP8_DTYPE or n.endswith("_weight_scale")
+    ]
+    unwired = sorted(set(fp8_params) - set(with_scales))
+    print(f"  FP8 params + ROW scales  : {len(fp8_params)}")
+    print(f"  of those, not wired      : {len(unwired)}")
+    for n in unwired[:8]:
+        print(f"      UNWIRED {n}")
+    if unwired:
+        fails.append("fp8-params-unwired")
 
 
 def check_suffix_set_matches_checkpoint(ck, fails):

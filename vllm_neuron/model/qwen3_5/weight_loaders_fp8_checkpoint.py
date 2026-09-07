@@ -220,29 +220,47 @@ def _split_weight_and_scale_slices(slices):
     return [(slices[i], slices[i + 1]) for i in range(0, len(slices), 2)]
 
 
+def with_block_dequantized_slices(
+    loader: SafetensorsWeightLoader,
+    block: int = FP8_BLOCK,
+) -> SafetensorsWeightLoader:
+    """Wrap *any* loader so its slices arrive already block-dequantized to BF16.
+
+    This is the whole adaptation, and it composes rather than replaces. A
+    parameter's existing loader -- whatever it does: shard, fuse QKV,
+    transpose, pad, requantize to ROW FP8 -- keeps doing exactly that; it just
+    reads from a BF16 view of the FP8 tiles instead of from raw bf16 slices.
+
+    Which means the two cases the model actually has both fall out for free,
+    with no per-module knowledge here:
+
+    * a parameter whose loader already ends in a ROW requantization (the FP8
+      MLP and attention projections) becomes
+      dequantize-tiles -> shard -> requantize-shard, which is the order TP>1
+      correctness requires;
+    * a parameter with a plain sharding loader (GatedDeltaNet's projections,
+      which this checkpoint also quantizes) becomes
+      dequantize-tiles -> shard, landing in BF16 -- correct for a module with
+      no kernel quantization path, and the alternative to the original bug,
+      where the scales are dropped and the codes cast to bf16 as magnitudes.
+    """
+    inner = loader.transform or (lambda slices, rank: slices[0][:])
+
+    def transform(slices, rank):
+        pairs = _split_weight_and_scale_slices(slices)
+        return inner([_BlockDequantSlice(w, s, block) for w, s in pairs], rank)
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
 def block_fp8_weight_loader(
     base: SafetensorsWeightLoader,
     block: int = FP8_BLOCK,
 ) -> SafetensorsWeightLoader:
-    """Read block-scaled FP8, shard it with ``base``, requantize to ROW FP8.
+    """Read block-scaled FP8, shard it with ``base``, requantize to ROW FP8."""
+    from .weight_loaders_fp8 import fp8_weight_loader
 
-    ``base`` is the loader the BF16 model already attached, so sharding, QKV
-    fusion, transposition and padding are reused verbatim; this only changes
-    what ``base`` reads *from* and what happens to its result.
-    """
-    base_transform = base.transform or (lambda slices, rank: slices[0][:])
-
-    def transform(slices, rank):
-        pairs = _split_weight_and_scale_slices(slices)
-        dequantized = [_BlockDequantSlice(w, s, block) for w, s in pairs]
-        shard = base_transform(dequantized, rank)
-        scale = row_scale(shard)
-        codes = (shard.float() / scale).clamp(
-            -_row_clamp(), _row_clamp()
-        )
-        return codes.to(FP8_DTYPE)
-
-    return SafetensorsWeightLoader(transform=transform)
+    return with_block_dequantized_slices(fp8_weight_loader(base), block)
 
 
 def block_fp8_scale_loader(
@@ -254,41 +272,20 @@ def block_fp8_scale_loader(
     Recomputes from the same checkpoint slices, for the reason given in
     ``weight_loaders_fp8.fp8_scale_loader``: the two parameters are loaded by
     independent threads, and threading a cache between them would put
-    cross-parameter state in the one concurrent part of the loader. The second
-    read hits the page cache the first just warmed, and only the blocks this
-    rank's shard covers are dequantized either way.
+    cross-parameter state in the one concurrent part of the loader. Only the
+    blocks this rank's shard covers are dequantized either way.
     """
-    base_transform = base.transform or (lambda slices, rank: slices[0][:])
+    from .weight_loaders_fp8 import fp8_scale_loader
 
-    def transform(slices, rank):
-        pairs = _split_weight_and_scale_slices(slices)
-        dequantized = [_BlockDequantSlice(w, s, block) for w, s in pairs]
-        return broadcast_row_scale(row_scale(base_transform(dequantized, rank)))
-
-    return SafetensorsWeightLoader(transform=transform)
+    return with_block_dequantized_slices(fp8_scale_loader(base), block)
 
 
 def bf16_from_block_fp8_loader(
     base: SafetensorsWeightLoader,
     block: int = FP8_BLOCK,
 ) -> SafetensorsWeightLoader:
-    """Dequantize to BF16 and stop -- for modules that stay unquantized.
-
-    GatedDeltaNet's projections, the embedding and the LM head have no kernel
-    quantization path, so on an FP8 checkpoint they must be *correctly
-    dequantized* rather than either requantized or read raw. Reading them raw
-    is the failure this whole module exists to prevent: the scales land in
-    ``unexpected_keys`` and the FP8 bytes get cast to bf16 as if they were
-    magnitudes.
-    """
-    base_transform = base.transform or (lambda slices, rank: slices[0][:])
-
-    def transform(slices, rank):
-        pairs = _split_weight_and_scale_slices(slices)
-        dequantized = [_BlockDequantSlice(w, s, block) for w, s in pairs]
-        return base_transform(dequantized, rank)
-
-    return SafetensorsWeightLoader(transform=transform)
+    """Dequantize to BF16 and stop -- for modules that stay unquantized."""
+    return with_block_dequantized_slices(base, block)
 
 
 #: Suffix the producer gives a block-scale tensor.
@@ -378,6 +375,42 @@ def block_fp8_mappings(mappings: dict) -> dict:
     provably untouched.
     """
     return {name: interleave_scale_keys(keys) for name, keys in mappings.items()}
+
+
+def mapping_reads_block_scales(keys: str | list[str]) -> bool:
+    """Whether a (rewritten) mapping value now includes scale keys."""
+    if isinstance(keys, str):
+        return False
+    return any(k.endswith(SCALE_INV_SUFFIX) for k in keys)
+
+
+def adapt_for_block_fp8_checkpoint(
+    model,
+    mappings: dict,
+    block: int = FP8_BLOCK,
+) -> dict:
+    """Point ``model``'s loaders at a block-scaled FP8 checkpoint.
+
+    One pass, no per-module knowledge: every parameter whose mapping gained
+    scale keys has its *existing* loader wrapped so the slices arrive
+    dequantized. Whatever that loader already did -- shard, fuse, transpose,
+    pad, requantize to ROW -- keeps happening, in the same order, which is
+    what makes this correct for the FP8 projections and for the BF16 modules
+    the checkpoint also quantizes (GatedDeltaNet) at the same time.
+
+    Returns the rewritten mappings. The caller's dict is not mutated.
+    """
+    from vllm_neuron.utils.weight_loader import get_weight_loader, set_weight_loader
+
+    rewritten = block_fp8_mappings(mappings)
+    for name, param in model.named_parameters():
+        keys = rewritten.get(name)
+        if keys is None or not mapping_reads_block_scales(keys):
+            continue
+        set_weight_loader(
+            param, with_block_dequantized_slices(get_weight_loader(param), block)
+        )
+    return rewritten
 
 
 def _row_clamp() -> float:

@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 from .config import Qwen3_5TextConfig
 from .parallel import resolve_sharding
-from .quantization import read_quantization_spec
+from .quantization import WeightFormat, read_quantization_spec
 
 logger = logging.getLogger(__name__)
 
@@ -135,21 +135,40 @@ class Qwen3_5ForCausalLM(nn.Module):
                 "output quality against the BF16 baseline before deploying."
             )
 
-        # A quantized checkpoint must be refused, not tolerated. Nothing
-        # downstream reads scale tensors: ``text_weight_mappings`` maps only
-        # ``.weight`` keys, so ``.weight_scale_inv`` is dropped as an
-        # unexpected key, and the loader then casts the raw fp8 bytes to
-        # bfloat16. That produces fluent, confidently wrong output with no
-        # error -- the worst possible failure. Raise instead.
+        # A quantized checkpoint used to be refused here, because nothing
+        # downstream read its scale tensors: ``text_weight_mappings`` names
+        # only ``.weight`` keys, so every ``.weight_scale_inv`` landed in
+        # ``unexpected_keys`` and the loader cast the raw fp8 bytes to
+        # bfloat16 -- fluent, confidently wrong output announced by nothing.
+        #
+        # ``weight_loaders_fp8_checkpoint`` now reads that format:
+        # ``load_weights`` adds the scale keys and wraps each affected loader
+        # so its slices arrive dequantized, leaving the sharding, QKV fusion
+        # and ROW requantization that follow unchanged. Verified against the
+        # real ``Qwen/Qwen3.8-27B-FP8`` (2.5-2.6% per requantized tensor, the
+        # e4m3 floor) by ``tools/qwen3_5/run_fp8_checkpoint_gate.py``.
+        #
+        # Only the block-scaled format is readable. Anything else this parser
+        # learns to recognize in future must be refused until it, too, has a
+        # loader -- silence here is the failure mode described above.
         spec = config.quant_spec
         if spec is not None and spec.is_quantized():
-            raise ValueError(
-                f"checkpoint declares {spec.weight_format.value} weights, but "
-                "the Qwen3.5 BF16 implementation cannot read them: the "
-                "per-block scale tensors would be discarded and the FP8 bytes "
-                "reinterpreted as BF16, which produces plausible-looking "
-                "garbage rather than an error. Serve the unquantized BF16 "
-                "checkpoint instead."
+            if spec.weight_format is not WeightFormat.FP8_BLOCK128:
+                raise ValueError(
+                    f"checkpoint declares {spec.weight_format.value} weights, "
+                    "which Qwen3.5 has no loader for: the scale tensors would "
+                    "be discarded and the quantized bytes reinterpreted as "
+                    "BF16, which produces plausible-looking garbage rather "
+                    "than an error. Serve the unquantized BF16 checkpoint "
+                    "instead."
+                )
+            logger.info(
+                "Qwen3.5: reading a block-scaled FP8 checkpoint (%s). The "
+                "128x128 tile scales are dequantized on load; MLP and "
+                "full-attention shards are requantized to per-channel FP8, "
+                "and GatedDeltaNet -- which this format also quantizes -- is "
+                "dequantized to BF16 for lack of a kernel quantization path.",
+                spec.weight_format.value,
             )
 
         # Multi-token prediction is out of scope. This used to raise, on the
