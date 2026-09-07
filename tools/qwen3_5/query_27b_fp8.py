@@ -21,6 +21,20 @@ import urllib.error
 import urllib.request
 
 
+def _is_degenerate(text, min_len=8, distinct_ratio=0.2):
+    """True when the output is one character (or a couple) repeated.
+
+    Deliberately crude: this is not a quality metric, it is a check that the
+    numerics are not broken. ``' 999999999999...'`` is what a wrong
+    quantization path produces, and it passes every structural check --
+    right token count, deterministic, plausible latency.
+    """
+    stripped = "".join(text.split())
+    if len(stripped) < min_len:
+        return False
+    return len(set(stripped)) <= max(1, int(len(stripped) * distinct_ratio))
+
+
 def post(port, path, payload, timeout=600):
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}",
@@ -114,6 +128,13 @@ def main():
     elif ntok is not None and ntok < 2:
         print("  -> FAIL: only one token, decode never ran")
         fails.append("single-token")
+    elif _is_degenerate(text):
+        # A broken numeric path reaches here, not the branches above: it
+        # generates the requested number of tokens, deterministically, at a
+        # plausible latency, and they are all the same character. An earlier
+        # revision of this script called that a pass.
+        print("  -> FAIL: degenerate output (near-single-character repetition)")
+        fails.append("degenerate")
     else:
         print("  -> OK")
 

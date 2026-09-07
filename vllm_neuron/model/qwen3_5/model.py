@@ -30,6 +30,7 @@ runs were spent removing exactly that
 """
 
 import logging
+import math
 
 import torch
 from torch import nn
@@ -56,13 +57,6 @@ from .config import FULL_ATTENTION, LINEAR_ATTENTION, Qwen3_5TextConfig
 from .gated_deltanet import Qwen3_5GatedDeltaNet
 from .parallel import resolve_sharding, resolve_tp_context
 from .quantization import WeightFormat
-
-#: Widest fused QKV output ``NF.qkv_proj`` can run on Trn2, measured at this
-#: model's hidden size (5120) with T from 128 to 2048: 3072 compiles, 3584
-#: exceeds the per-partition SBUF budget by 7.7% in both BF16 and FP8. See
-#: ``Qwen3_5Attention._qkv_projection`` for what this rules out.
-_MAX_FUSED_QKV_WIDTH = 3072
-from .weight_loaders_fp8_checkpoint import adapt_for_block_fp8_checkpoint
 from .weight_loaders import (
     gated_o_proj_weight_loader,
     gated_qkv_weight_loader,
@@ -71,8 +65,57 @@ from .weight_loaders import (
     plain_loader,
     text_weight_mappings,
 )
+from .weight_loaders_fp8_checkpoint import adapt_for_block_fp8_checkpoint
 
 logger = logging.getLogger(__name__)
+
+
+#: Widest QKV output width this model hands ``NF.qkv_proj`` in one call.
+#:
+#: Deliberately well inside the verified region rather than at the edge of it.
+#: Measured on device at H=5120, T=256, FP8 ROW, against a scale-aware CPU
+#: reference -- note that these are *numerical* results, not compile results:
+#:
+#:   512 / 1024 / 1536 / 2048 / 2560 / 2688 / 2816   0.23% -- correct
+#:   2944                                            RuntimeError
+#:   3072                                            122%  -- COMPILES, WRONG
+#:   3584                                            SBUF budget exceeded
+#:
+#: So above 2816 the kernel either fails loudly or, at 3072, silently returns
+#: wrong numbers. 3072 is exactly this model's ``q_gate_size`` at TP=4, so a
+#: split on the q/gate-versus-KV seam lands the large half precisely on the
+#: broken width -- which is how it was found. 2048 keeps TP=8's fused width
+#: (2048) in a single call while splitting TP=4's 3584 into two 1792-wide
+#: calls, both verified.
+_MAX_FUSED_QKV_WIDTH = 2048
+
+#: QKV chunk boundaries are kept 128-aligned. Every width measured correct
+#: above is a multiple of 128, and the partition dimension is 128, so an
+#: unaligned chunk would be testing an untested shape class.
+_QKV_CHUNK_ALIGN = 128
+
+
+def _qkv_chunks(width: int) -> list[tuple[int, int]]:
+    """Split ``width`` into as few 128-aligned chunks as the width cap allows.
+
+    Balanced rather than greedy: 3584 becomes 1792 + 1792, not 2048 + 1536.
+    Both are inside the verified region either way, but keeping the chunks
+    even means a width that needs splitting cannot leave one chunk sitting
+    just under the cap, where the measured region is thinnest.
+    """
+    if width <= _MAX_FUSED_QKV_WIDTH:
+        return [(0, width)]
+    num_chunks = math.ceil(width / _MAX_FUSED_QKV_WIDTH)
+    per_chunk = (
+        math.ceil(width / num_chunks / _QKV_CHUNK_ALIGN) * _QKV_CHUNK_ALIGN
+    )
+    bounds = []
+    lo = 0
+    while lo < width:
+        hi = min(width, lo + per_chunk)
+        bounds.append((lo, hi))
+        lo = hi
+    return bounds
 
 
 def attention_layer_name(index: int) -> str:
@@ -242,42 +285,45 @@ class Qwen3_5Attention(nn.Module):
         return self._qkv_projection(hidden_states, self.qkv_proj_weight)
 
     def _qkv_projection(self, hidden_states, weights, scale=None, **kernel_kwargs):
-        """The fused QKV projection, split along the output dim when it must be.
+        """The QKV projection, chunked along the output dim when it must be.
 
         The 27B at TP=4 has a fused width of 3584 -- ``q_gate_size`` 3072 plus
-        two 256-wide KV blocks -- and the kernel cannot run it on Trn2::
+        two 256-wide KV blocks -- and ``NF.qkv_proj`` cannot run that on Trn2::
 
             [NCC_INKI016] SBUF budget exceeded even after reducing weight
             buffers: sbuf_tile_space_non_buffered=229380, available=212984
 
-        Measured facts about that failure, because each one rules out an
-        otherwise plausible fix:
+        Facts about *that* failure, each ruling out an otherwise plausible fix:
 
-        * It is **identical in BF16 and FP8**, so it is not a quantization
-          problem -- FP8 neither causes nor worsens it.
-        * It is **independent of the prefill bucket**: byte-for-byte the same
-          at T=128 and T=2048. A smaller bucket does not help.
-        * No SBUF knob lifts it. ``use_auto_allocation``,
-          ``sbm_use_auto_alloc`` and ``sbm_default_stack_alloc`` leave
-          ``available`` at 212984, and setting ``sbm_*_bound`` only lowers it.
-        * Pipeline parallelism does not help either: PP keeps TP=4 *per
-          stage*, so every stage's shard is still 3584.
+        * **Identical in BF16 and FP8**, byte for byte. Not a quantization
+          problem; FP8 neither causes nor worsens it.
+        * **Independent of the prefill bucket** -- the same at T=128 and
+          T=2048. A smaller bucket does not help.
+        * No SBUF knob lifts it: ``use_auto_allocation``,
+          ``sbm_use_auto_alloc`` and ``sbm_default_stack_alloc`` all leave
+          ``available`` at 212984, and ``sbm_*_bound`` only lowers it.
+        * Pipeline parallelism does not help: PP keeps TP=4 *per stage*, so
+          every stage's shard is still 3584. So this is not a topology the
+          plan's TP=4 x PP=4 could have avoided.
 
-        What does work is making the fused output narrower. Measured at
-        H=5120, T=2048: widths up to 3072 compile in both precisions, 3584
-        does not. So the call is split at ``q_gate_size`` into the q+gate
-        block (3072 at TP=4) and the KV block (512), both of which fit, and
-        the results are concatenated.
+        Narrowing the call is what works, and the *width matters more than the
+        seam*. The obvious split -- at ``q_gate_size``, separating q+gate from
+        KV -- is wrong, because ``q_gate_size`` is 3072 at TP=4 and FP8 ROW at
+        width 3072 compiles cleanly and returns numbers that are 122% off.
+        See ``_MAX_FUSED_QKV_WIDTH`` for the measured width table. So the
+        output is chunked into pieces that are all inside the verified region
+        instead: 3584 becomes two 1792-wide calls.
 
-        The split is *exactly* equivalent, not an approximation: the two
-        halves are disjoint output columns of one matmul, this model uses
-        ``NF.qkv_proj`` as a pure projection (QK-norm and RoPE are applied
-        afterwards in ``_project``, not fused into the kernel), and a ROW
-        scale is per output channel so it slices the same way. Concatenating
-        in order reproduces the layout ``_project`` then slices.
+        The chunking is exactly equivalent, and BF16 confirms that
+        independently -- a split BF16 call is bitwise identical to the fused
+        one (0.0000%). Chunks are disjoint output columns of one matmul; this
+        model uses ``NF.qkv_proj`` as a pure projection, applying QK-norm and
+        RoPE afterwards in ``_project`` rather than in the kernel; and a ROW
+        scale is per output channel, so it slices with its columns.
+        Concatenating in order reproduces the layout ``_project`` then slices,
+        which is why the seam need not be semantically meaningful.
 
-        Only taken when needed -- at TP=8 the fused width is 2048 and stays
-        one call.
+        Only taken when needed -- TP=8's 2048 stays a single call.
         """
         fused_width = weights.shape[1]
         if fused_width <= _MAX_FUSED_QKV_WIDTH:
@@ -289,9 +335,8 @@ class Qwen3_5Attention(nn.Module):
                 **kernel_kwargs,
             ).squeeze(0)
 
-        split = self.q_gate_size
         outputs = []
-        for lo, hi in ((0, split), (split, fused_width)):
+        for lo, hi in _qkv_chunks(fused_width):
             part_scale = None if scale is None else scale[:, lo:hi]
             outputs.append(
                 NF.qkv_proj(
