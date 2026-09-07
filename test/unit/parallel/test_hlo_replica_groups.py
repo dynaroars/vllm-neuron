@@ -110,3 +110,44 @@ def test_nothing_is_checked_outside_a_pipeline(no_pipeline):
 def test_a_negative_rank_is_refused(in_pipeline):
     module = _Module([_Instruction("all-reduce", [(-1, 0, 1, 2)])])
     assert stage_local.offending_hlo_replica_groups(module)
+
+
+def _real_hlo_proto():
+    """The actual proto type ``convert_fx_to_hlo`` returns, if importable."""
+    try:
+        from torch_neuronx.pyhlo import hlo_pb2
+    except ImportError:
+        try:
+            from torch_neuronx.protos import hlo_pb2
+        except ImportError:
+            return None
+    return hlo_pb2
+
+
+def test_the_checker_reads_the_real_proto(in_pipeline):
+    """A check that cannot fail is worse than no check.
+
+    On device this audit stayed silent while the loaded NEFF declared device
+    ids 4..15, so its silence had to be shown to be a result rather than an
+    attribute name that never matches. The fakes above would pass just as
+    happily against a misspelled field.
+    """
+    hlo_pb2 = _real_hlo_proto()
+    if hlo_pb2 is None:
+        pytest.skip("torch_neuronx protos not installed")
+
+    module = hlo_pb2.HloModuleProto()
+    computation = module.computations.add()
+
+    fine = computation.instructions.add()
+    fine.opcode = "all-reduce"
+    fine.replica_groups.add().replica_ids.extend([0, 1, 2, 3])
+
+    escaping = computation.instructions.add()
+    escaping.opcode = "all-gather"
+    escaping.replica_groups.add().replica_ids.extend(range(16))
+
+    computation.instructions.add().opcode = "dot"
+
+    offenders = stage_local.offending_hlo_replica_groups(module)
+    assert [opcode for opcode, _ in offenders] == ["all-gather"]

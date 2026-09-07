@@ -230,8 +230,31 @@ builds a stage descriptor for one layer.
      the compiler actually consumes -- and refuses any replica group naming a
      rank the stage does not have.
 
-  The third is what will identify the source, since it inspects the artifact
-  rather than a proxy for it. Under a pipeline these refuse rather than warn:
-  a warning is the channel that let this go unnoticed.
+  Under a pipeline these refuse rather than warn: a warning is the channel
+  that let this go unnoticed.
+
+  **All three are now clean, and the warnings are unchanged.** A cold rebuild
+  on four hosts (caches cleared everywhere, 14m08s) came up healthy, generated
+  correctly, and logged the same 192 lines. The FX audit named no uncovered op;
+  the HLO audit named no escaping replica group. The HLO audit was then checked
+  against a real `HloModuleProto` to prove its silence is a result rather than
+  an attribute name that never matches — it does flag a sixteen-wide group when
+  one is present (`test_the_checker_reads_the_real_proto`).
+
+  So the emitted HLO carries only stage-local replica groups, and the NEFF the
+  runtime loads declares device ids up to 15. **The renumbering is lost at or
+  below `neuronx-cc`, not in anything this repository emits.** That is where
+  the remaining work is, and it is a toolchain question rather than a code
+  change here.
+
+  One caveat worth stating rather than glossing: the HLO audit reads
+  instruction-level `replica_groups`. A group carried inside a custom-call
+  backend config — how a NKI kernel would express one — would not be seen by
+  it. Ruling that out needs a dump of a real model HLO, which the compile
+  workdir does not retain.
+
+  What is *not* in question: the 192 warnings are real, they are specific to
+  multi-host PP, and generation is unaffected because the runtime keeps the
+  four in-range ids and discards the rest.
 - Vision, MTP and long-context expansion remain out of scope, as the plan
   states.
