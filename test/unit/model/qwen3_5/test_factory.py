@@ -90,15 +90,51 @@ def test_accepts_fp8_and_says_what_it_costs(caplog):
     assert "BF16 baseline" in caplog.text
 
 
-def test_fp8_on_trn2_fails_at_startup_not_in_the_compiler():
-    """Trn2's prefill kernel cannot take a bf16 activation against fp8
-    weights. Without this gate the operator waits ten minutes for graph
-    extraction and gets a NKI assertion instead of a sentence."""
+_HLO_CAST = (
+    "--internal-hlo2tensorizer-options=--experimental-unsafe-fp8e4m3fn-as-fp8e4m3"
+)
+
+
+def test_fp8_on_trn2_is_accepted_once_the_hlo_cast_is_enabled(monkeypatch):
+    """Trn2 FP8 works: the MLP hands the CTE kernel a packed fp8 activation.
+
+    This used to be refused outright, on the belief that ROW could not accept
+    a pre-quantized activation. It can -- the scale is packed into the tensor.
+    """
+    monkeypatch.setenv("NEURON_CC_FLAGS", _HLO_CAST)
     with mock.patch("torch_neuronx.utils.get_platform_target", return_value="trn2"):
-        with pytest.raises(ValueError, match="cannot serve prefill on trn2"):
+        Qwen3_5ForCausalLM._validate_config(
+            Qwen3_5TextConfig(), _NeuronConfigStub("fp8")
+        )
+
+
+def test_fp8_on_trn2_without_the_hlo_cast_fails_at_startup(monkeypatch):
+    """neuronx-cc rejects F8E4M3FN at a graph entry (NCC_EVRF051).
+
+    Without this gate the operator waits out graph extraction to be told by
+    the compiler, in a message quoting only the offending custom-call line.
+    """
+    monkeypatch.delenv("NEURON_CC_FLAGS", raising=False)
+    with mock.patch("torch_neuronx.utils.get_platform_target", return_value="trn2"):
+        with pytest.raises(ValueError, match="HLO-boundary e4m3fn cast"):
             Qwen3_5ForCausalLM._validate_config(
                 Qwen3_5TextConfig(), _NeuronConfigStub("fp8")
             )
+
+
+def test_the_trn2_message_names_the_flag_that_actually_works(monkeypatch):
+    """The flag NCC_EVRF051 recommends does not exist in this compiler.
+
+    So the message has to carry the working pass-through spelling, or it sends
+    the reader to an unrecognized-argument error.
+    """
+    monkeypatch.delenv("NEURON_CC_FLAGS", raising=False)
+    with mock.patch("torch_neuronx.utils.get_platform_target", return_value="trn2"):
+        with pytest.raises(ValueError) as excinfo:
+            Qwen3_5ForCausalLM._validate_config(
+                Qwen3_5TextConfig(), _NeuronConfigStub("fp8")
+            )
+    assert _HLO_CAST in str(excinfo.value)
 
 
 def test_rejects_a_quantized_checkpoint_rather_than_misreading_it():

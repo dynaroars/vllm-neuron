@@ -99,49 +99,58 @@ def _enable_legacy_fp8_cast() -> None:
         )
 
 
+#: The neuronx-cc option that casts F8E4M3FN to E4M3 at the HLO *entry
+#: boundary*. Must be passed through to hlo2tensorizer: at driver level the
+#: spelling ``NCC_EVRF051`` recommends does not exist in neuronx-cc
+#: 2.27.5334.0, and the ``--internal-`` spelling that *is* accepted there is a
+#: silent no-op for the verifier.
+_HLO_FP8FN_CAST_FLAG = (
+    "--internal-hlo2tensorizer-options=--experimental-unsafe-fp8e4m3fn-as-fp8e4m3"
+)
+
+#: Substring that identifies the flag above in ``NEURON_CC_FLAGS`` regardless
+#: of how the operator spelled the pass-through or ordered other options.
+_HLO_FP8FN_CAST_MARKER = "experimental-unsafe-fp8e4m3fn-as-fp8e4m3"
+
+
 def unsupported_platform_reason() -> str | None:
     """Why FP8 cannot run here, or ``None`` if it can.
 
-    On Trn2 the prefill (CTE) MLP kernel requires the **activation** to
-    already be FP8 whenever the weights are. ``mlp_cte_constants.py:145-157``
-    sets the PE-transpose destination dtype to the quantized weight dtype as
-    soon as the weights are quantized::
+    Trn2 is supported. An earlier revision of this function refused it
+    outright, and that refusal was wrong -- see the module docstring of
+    ``tools/qwen3_5/run_fp8_component_gate.py`` for the measurement that
+    replaced it. The reasoning it rested on is worth keeping, because it is
+    the trap anyone re-treading this will hit:
 
-        if use_pe_xpose_flag and nisa.get_nc_version() >= nisa.nc_version.gen3:
-            if mlpp_has_quantized_weights(mlp_params):
-                return src_proj_quant_data_type
-
-    while the tensor being transposed is the bf16 hidden state. gen3's
-    transpose-mode ``nc_matmul`` requires the two to match, so tracing dies
-    with::
+    With quantized weights the CTE MLP kernel sets the PE-transpose
+    destination dtype to the weight dtype (``mlp_cte_constants.py:145-157``)
+    while the tensor being transposed is the bf16 hidden state, and gen3's
+    transpose-mode ``nc_matmul`` requires the two to match::
 
         nc_matmul (transpose mode) dst dtype must match input dtype on gen3+,
         got dst=float8_e4m3 but input=bfloat16
 
-    Measured on a trn2.48xlarge, one NF.mlp call at Qwen3.5-27B's TP=8 dims:
+    That is real, and it is not specific to ``ROW`` -- per-tensor ``STATIC``
+    fails identically with a bf16 activation. The false step was concluding
+    that ``ROW`` could not hand the kernel an fp8 activation instead, "because
+    ROW has no input-scale argument". It has one; it is *packed into the
+    activation tensor* rather than passed alongside it. nkilib's
+    ``mlpp_input_has_packed_scale`` is true for logical-ROW as well as MX, and
+    ``load_packed_hidden_scales`` reads a per-token fp32 multiplier from a
+    trailing 4 bytes. So no calibration set and no ``STATIC`` migration are
+    needed: :class:`Qwen3_5MLPFP8` owns the post-attention RMSNorm and calls
+    ``NF.rmsnorm_quant(ROW)``, exactly as llama3's Trn2 static-FP8 MLP does.
 
-        mode              activation   decode (TKG)   prefill (CTE)
-        bf16              bf16         OK             OK
-        ROW fp8           bf16         OK             FAIL
-        STATIC fp8        bf16         OK             FAIL
-        ROW fp8           fp8          --             OK
-        STATIC fp8        fp8          --             OK
-
-    So this is not specific to ``ROW``: per-tensor ``STATIC`` fails the same
-    way with a bf16 activation. What makes llama3's Trn2 static-FP8 path work
-    is that its MLP owns the post-attention RMSNorm and calls
-    ``NF.rmsnorm_quant`` to hand the kernel an **fp8** activation.
-
-    Qwen3.5 cannot do that under ``ROW``: pre-quantizing the activation needs
-    the scale used to be passed alongside it, and ROW has no input-scale
-    argument -- it is defined to compute activation scales itself. Reaching
-    FP8 prefill on Trn2 therefore means moving to ``STATIC`` with calibrated
-    ``input_scale`` tensors, which no Qwen3.5 checkpoint ships (the official
-    FP8 release declares ``activation_scheme="dynamic"``), plus a fused
-    RMSNorm-quant on the prefill path. That is a separate piece of work.
-
-    Raising here rather than letting it compile costs the operator ten
-    minutes of graph extraction and a NKI assertion instead of a sentence.
+    What remains genuinely required on Trn2 is an environment setting, and it
+    is the one thing this function still checks. ``UNSAFE_FP8FNCAST`` (set by
+    :func:`_enable_legacy_fp8_cast`) covers only the NKI-internal cast; the
+    HLO entry boundary still carries F8E4M3FN and the compiler's verifier
+    rejects it with ``NCC_EVRF051``. That cast is safe for the same reason as
+    the NKI one -- the quantizer clamps to 240 and the encodings are
+    bit-identical below it -- but it is a *compiler* flag, so it is reported
+    rather than set behind the operator's back: ``NEURON_CC_FLAGS`` also
+    carries unrelated options, and silently rewriting it would be a surprise
+    the next failure could not be traced back to.
     """
     from torch_neuronx.utils import get_platform_target
 
@@ -152,20 +161,29 @@ def unsupported_platform_reason() -> str | None:
         # anyway. Not this function's business to fail.
         return None
 
-    if target.startswith("trn2"):
-        return (
-            "FP8 weights cannot serve prefill on trn2. With quantized weights "
-            "the CTE MLP kernel transposes into an fp8 destination "
-            "(mlp_cte_constants.py:145-157) while the hidden state is still "
-            "bf16, and gen3 requires transpose src/dst dtypes to match: "
-            "'nc_matmul (transpose mode) dst dtype must match input dtype on "
-            "gen3+'. Decode compiles; prefill does not, in per-channel (ROW) "
-            "and per-tensor (STATIC) modes alike. Serving FP8 here needs "
-            "static activation scales from a calibrated checkpoint plus a "
-            "fused rmsnorm-quant on the prefill path -- neither exists for "
-            "Qwen3.5 today. Use quantization='bf16', or run on trn3."
-        )
-    return None
+    if not target.startswith("trn2"):
+        return None
+
+    if _HLO_FP8FN_CAST_MARKER in os.environ.get("NEURON_CC_FLAGS", ""):
+        return None
+
+    return (
+        "FP8 on trn2 needs the HLO-boundary e4m3fn cast, which is not "
+        "enabled. Torch can only store an FP8 weight as float8_e4m3fn, and "
+        "neuronx-cc rejects that dtype at a graph entry on TRN1/TRN2:\n"
+        "  [NCC_EVRF051] Data type F8E4M3FN is not supported on TRN1/TRN2.\n"
+        "Set, before starting the server:\n"
+        f'  NEURON_CC_FLAGS="{_HLO_FP8FN_CAST_FLAG}"\n'
+        "(append it if NEURON_CC_FLAGS is already set). The cast is exact "
+        "here: weights and activations are clamped to 240 and the legacy "
+        "e4m3 and OCP e4m3fn encodings are bit-identical below it.\n"
+        "Note that NCC_EVRF051 itself recommends "
+        "'--experimental-unsafe-fp8e4m3fn-as-fp8e4m3' at driver level, which "
+        "neuronx-cc 2.27.5334.0 does not recognize, and that the driver-level "
+        "'--internal-' spelling is accepted but does nothing. The "
+        "hlo2tensorizer pass-through above is the form that works. "
+        "Alternatively use quantization='bf16'."
+    )
 
 
 def _quantize_parameter(module: nn.Module, name: str) -> None:
@@ -195,16 +213,72 @@ def _quantize_parameter(module: nn.Module, name: str) -> None:
 
 
 class Qwen3_5MLPFP8(Qwen3_5MLP):
-    """SwiGLU MLP with FP8 gate/up/down weights. 61.6% of the 27B."""
+    """SwiGLU MLP with FP8 gate/up/down weights. 61.6% of the 27B.
+
+    Owns the post-attention RMSNorm
+    ----------------------------------
+    Unlike the BF16 sibling, this module applies the norm itself, so the
+    decoder layer must **not** (see ``owns_post_attention_norm``). That is not
+    a tidiness choice: on prefill the norm and the activation quantization are
+    one fused kernel call, because the CTE MLP kernel cannot take a bf16
+    activation against FP8 weights at all. gen3's ``nc_matmul`` requires the
+    transpose destination dtype to match its input, and with quantized weights
+    the destination is fp8 while a bf16 hidden state is not -- the assertion
+    that made FP8 prefill look impossible here. Feeding the kernel an already
+    quantized activation removes the transpose entirely.
+
+    ``NF.rmsnorm_quant(ROW)`` emits exactly the layout ``NF.mlp`` wants: FP8
+    codes of width ``H+4`` carrying one fp32 per-token dequant multiplier in
+    the trailing four bytes. Decode keeps the plain bf16-input path, which
+    always worked -- TKG quantizes on device and needs no pack.
+    """
 
     _FP8_WEIGHTS = ("gate_proj_weight", "up_proj_weight", "down_proj_weight")
+
+    #: Tells :class:`Qwen3_5DecoderLayer` to hand over the un-normalized hidden
+    #: state and skip its own ``post_attention_layernorm``, so the
+    #: normalization is applied exactly once.
+    owns_post_attention_norm = True
 
     def __init__(self, config, policy):
         super().__init__(config, policy)
         for name in self._FP8_WEIGHTS:
             _quantize_parameter(self, name)
+        self.rms_norm_eps = config.rms_norm_eps
+        #: Bound by the decoder layer, which constructs the norm module. Held
+        #: inside a tuple so ``nn.Module.__setattr__`` does not register it as
+        #: a *submodule of the MLP as well*: the norm already belongs to the
+        #: decoder layer, and a second registration would give its weight two
+        #: paths in ``named_parameters`` (deduplicated to whichever is walked
+        #: first), silently moving the name the checkpoint loader must match.
+        self._norm_ref: tuple[nn.Module, ...] = ()
+
+    def bind_post_attention_norm(self, norm: nn.Module) -> None:
+        self._norm_ref = (norm,)
+
+    @property
+    def post_attention_layernorm(self) -> nn.Module:
+        return self._norm_ref[0]
+
+    def _norm_weight(self) -> torch.Tensor:
+        """The folded gamma, as ``NF.rmsnorm_quant`` wants it (``[H]``).
+
+        ``Qwen3_5RMSNorm`` stores HF's ``1.0 + weight`` already folded in by
+        the loader and applies the ordinary ``weight * x_norm``, which is the
+        form the fused kernel computes. So this passes the parameter straight
+        through -- re-deriving or re-folding it here would double the fold.
+        """
+        if not self._norm_ref:
+            raise RuntimeError(
+                "Qwen3_5MLPFP8 owns the post-attention RMSNorm but no norm "
+                "module was bound. Qwen3_5DecoderLayer must call "
+                "bind_post_attention_norm(); without it the MLP would consume "
+                "an un-normalized hidden state and quantize the wrong range."
+            )
+        return self.post_attention_layernorm.weight
 
     def _mlp(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """FP8 projections. ``hidden_states`` is packed on prefill, bf16 on decode."""
         return NF.mlp(
             hidden_states,
             self.gate_proj_weight,
@@ -215,6 +289,38 @@ class Qwen3_5MLPFP8(Qwen3_5MLP):
             up_w_scale=self.up_proj_weight_scale,
             down_w_scale=self.down_proj_weight_scale,
         )
+
+    def forward(self, hidden_states: torch.Tensor, is_prefill: bool) -> torch.Tensor:
+        # Normalize *before* the sequence-parallel gather on the decode path
+        # and after it on prefill -- both are correct, because RMSNorm is
+        # per-token and sequence parallelism splits tokens (dim 0), never the
+        # hidden dim. Prefill defers it so the norm can fuse with the quant.
+        if not is_prefill:
+            return super().forward(
+                self.post_attention_layernorm(hidden_states), is_prefill
+            )
+
+        if self.world_size > 1:
+            # Gather in BF16, then pack. Packing first would send the four
+            # scale bytes through an FP8 collective, where they are indexed as
+            # data: the gather concatenates along dim 0 so each rank's tail
+            # would survive, but every downstream op treats [T, H+4] as one
+            # dtype, and a reduce-style collective would arithmetically mix
+            # scale bytes with codes. Gathering bf16 keeps the pack local and
+            # makes the per-token scales exact for the tokens this rank sees.
+            hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
+
+        packed = NF.rmsnorm_quant(
+            hidden_states,
+            self._norm_weight(),
+            eps=self.rms_norm_eps,
+            quantization_type=QuantizationType.ROW,
+        )
+        output = self._mlp(packed)
+
+        if self.world_size > 1:
+            output = self.tp_group.reduce_scatter(output, dim=0)
+        return output
 
 
 class Qwen3_5AttentionFP8(Qwen3_5Attention):

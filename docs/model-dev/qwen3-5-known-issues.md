@@ -7,28 +7,67 @@ record how each of these was found; this page exists so a reader does not
 have to reconstruct that from the investigation logs. Each entry says what is
 true today, why, and what -- if anything -- would change it.
 
+## Resolved
+
+### FP8 weights on Trainium2 -- previously listed as hardware-gated
+
+**This entry used to say FP8 could not run on Trn2. That was wrong, and the
+distinction matters: it was a kernel-integration gap plus a compiler flag, not
+a hardware limit.** FP8 prefill runs on Trn2 today, measured at the real 27B
+dims against a scale-aware CPU reference (~2.63% relative error, which is
+e4m3's 3-bit mantissa, at both the TP=4 and TP=8 shard widths, with zero rows,
+clamped extremes and 2K padding). Reproduce with
+`tools/qwen3_5/run_fp8_component_gate.py`.
+
+The observation the old entry rested on is real and still worth knowing: with
+FP8 weights the CTE MLP kernel sets its PE-transpose destination dtype to the
+weight dtype while the hidden state being transposed is BF16, and gen3
+requires the two to match --
+`nc_matmul (transpose mode) dst dtype must match input dtype on gen3+`. That
+fires for `ROW` and `STATIC` alike. The error was the conclusion drawn from
+it: that `ROW` could not instead hand the kernel an already-FP8 activation,
+"because ROW has no input-scale argument". **ROW does take an input scale --
+packed into the activation tensor rather than passed alongside it.**
+`mlpp_input_has_packed_scale` is true for logical-ROW as well as MX, and
+`load_packed_hidden_scales` reads a per-token fp32 multiplier from a trailing
+four bytes, so the activation is `[T, H+4]`.
+
+So no calibration data and no `STATIC` migration were needed. `Qwen3_5MLPFP8`
+owns the post-attention RMSNorm and calls `NF.rmsnorm_quant(ROW)`, which emits
+exactly that layout -- the same structure llama3's Trn2 static-FP8 MLP uses,
+and the one `qwen3_vl/model_mxfp8.py` already used for MX.
+
+Two things are still required on Trn2, and both are environment settings:
+
+- `UNSAFE_FP8FNCAST=1`, set by `model_fp8._enable_legacy_fp8_cast()`, for the
+  NKI-internal `e4m3fn -> e4m3` cast.
+- `NEURON_CC_FLAGS="--internal-hlo2tensorizer-options=--experimental-unsafe-fp8e4m3fn-as-fp8e4m3"`
+  for the **HLO entry boundary**, which the first does not cover. Without it
+  neuronx-cc rejects the graph with
+  `[NCC_EVRF051] Data type F8E4M3FN is not supported on TRN1/TRN2`.
+  `factory.py` checks for this at startup and prints the flag rather than
+  setting it, since `NEURON_CC_FLAGS` carries unrelated options.
+
+Both casts are exact here: everything is clamped to 240 and the legacy e4m3
+and OCP e4m3fn encodings are bit-identical below it.
+
+**Trap if you touch this.** `NCC_EVRF051` recommends
+`--experimental-unsafe-fp8e4m3fn-as-fp8e4m3` at *driver* level, which
+neuronx-cc 2.27.5334.0 does not recognize; the driver-level `--internal-`
+spelling **is** accepted but is a silent no-op for the verifier, and adding
+`=1` to it is an argparse error. Only the `hlo2tensorizer` pass-through above
+works. When testing compiler flags, check `rc=0` *and* that a NEFF was
+produced -- an argparse rejection prints `compile: error:`, not `[ERROR]`, so
+grepping for `[ERROR]` reports a false pass.
+
+Separately, `NF.mlp`'s `ceil(I/512) <= 8` PSUM heuristic rejects the TP=4
+shard (I=4352 needs 9 banks), which is what used to send TP=4 into a
+scale-unaware torch fallback. It does not describe the tiling CTE uses for a
+pre-quantized input: I=4352 compiles and matches. Packed-ROW inputs now defer
+to the kernel, so the shard does **not** need splitting into two 2176-wide
+partitions.
+
 ## Hardware-gated
-
-### FP8 weights do not run on Trainium2
-
-Implementation is complete, unit-tested, and verified correct on CPU against
-the real 0.8B checkpoint (84 quantized parameters, 2.65% worst reconstruction
-error). It cannot run on Trn2: the prefill (CTE) MLP kernel sets its
-PE-transpose destination dtype to match the quantized weight as soon as
-weights are FP8, while the hidden state being transposed is still BF16 --
-`nc_matmul (transpose mode) dst dtype must match input dtype on gen3+`. This
-is true for both `QuantizationType.ROW` (no calibration needed) and `STATIC`
-(needs a calibrated `input_scale`) -- measured, not assumed. `factory.py`
-refuses `quantization="fp8"` at startup on trn2, in seconds, with this
-explanation, rather than after a multi-minute compile and a NKI assertion.
-
-**Path forward, not started:** `STATIC` FP8 + calibrated `input_scale`
-tensors (e.g. via LLM-Compressor) + a fused RMSNorm-quant on the prefill path,
-mirroring llama3's `model_static_fp8.py`. Needs calibration data no released
-Qwen3.5/3.8 checkpoint ships. Unaffected on Trn3.
-
-See "FP8 weights" in `qwen3-5-real-checkpoint-bringup.md` for the full
-platform matrix and the bit-level Trn2-vs-OCP e4m3 comparison.
 
 ### TP=16 is unreachable for this family
 

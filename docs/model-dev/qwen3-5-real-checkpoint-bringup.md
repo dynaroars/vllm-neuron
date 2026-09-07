@@ -794,13 +794,21 @@ The 27B serves in BF16 at 6.79 GiB/rank. FP8 is worth having here because the
 freed HBM goes straight to context or concurrency — the whole 16K x 8 KV pool
 is only 2.18 GiB/rank.
 
-**Outcome first: the implementation is complete and correct, and it cannot run
-on this box.** Trainium2's prefill MLP kernel rejects FP8 weights against a
-BF16 activation, in both per-channel and per-tensor modes. The path is
-implemented, unit-tested, and verified end to end on CPU against a real
-checkpoint; `quantization='fp8'` now refuses at startup on Trn2 with the
-reason. What follows is what was measured, so the next attempt starts from
-evidence rather than from this one's assumptions.
+> **Superseded conclusion.** This section originally ended "the
+> implementation is complete and correct, and it cannot run on this box."
+> **FP8 prefill does run on Trn2**; see "Correction: ROW *does* take an input
+> scale" at the end of this section. Everything measured below is accurate and
+> worth keeping -- the BF16-activation transpose failure is real -- but the
+> inference drawn from it, that per-channel ROW had no way to supply a
+> pre-quantized activation, was wrong. The section is left in place because
+> the next reader's first instinct will be the same one, and the measurements
+> are what disprove it.
+
+**Outcome as originally recorded:** Trainium2's prefill MLP kernel rejects FP8
+weights against a BF16 activation, in both per-channel and per-tensor modes.
+The path is implemented, unit-tested, and verified end to end on CPU against a
+real checkpoint. What follows is what was measured, so the next attempt starts
+from evidence rather than from this one's assumptions.
 
 ### Trainium2's FP8 is not the FP8 in your checkpoint
 
@@ -935,6 +943,109 @@ question does not arise.
 
 The factory raises at startup with this reason rather than letting an operator
 wait ten minutes for a NKI assertion.
+
+### Correction: ROW *does* take an input scale, packed into the activation
+
+The blocker above is real but was not the end of the road. The reasoning that
+closed it off ran: prefill needs an FP8 activation; supplying one means
+telling the kernel which scale you used; `ROW` has no input-scale argument, so
+only `STATIC` could work, and `STATIC` needs calibration data no Qwen3.5
+checkpoint ships.
+
+The third step is false. `ROW` takes an input scale — it travels *inside* the
+activation tensor rather than beside it. nkilib says so directly:
+
+```python
+def mlpp_input_has_packed_scale(params):          # mlp_parameters.py
+    return mlpp_has_quantized_input(params) and (
+        params.quant_params.is_logical_quant_row() or params.quant_params.is_quant_mx()
+    )
+```
+
+— logical **ROW**, not only MX. The layout, from `load_packed_hidden_scales`
+in `mlp_cte_basic_tensor_io.py`: the hidden tensor is FP8 of width `H+4`; the
+kernel views it as fp32 with `H/4 + 1` columns and DMAs a per-token fp32
+dequant scale out of the last one. It is applied as a **multiplier**
+(`nisa.activation(scale=...)`), once per projection, so
+`x_fp8 * scale ≈ x_bf16`. Crucially `hidden_size` comes from
+`down_proj_weights_tensor.shape[-1]`, never from the hidden tensor, so the
+extra 4 bytes do not perturb the kernel's geometry.
+
+`NF.rmsnorm_quant(QuantizationType.ROW)` already emitted precisely this
+layout, and `qwen3_vl/model_mxfp8.py` was already consuming it for MX. So the
+fix was integration, not new numerics: `Qwen3_5MLPFP8` takes over the
+post-attention RMSNorm and fuses it with the activation quantization on
+prefill, while decode keeps its BF16-input path (TKG quantizes on device and
+never needed a pack).
+
+Measured through the public `NF.mlp`, against a CPU reference computed from
+the same quantized bytes and the same scale convention (`H=5120`):
+
+| case | I | T | relative error |
+|---|---|---|---|
+| TP=8 shard | 2176 | 256 | 2.6277% |
+| TP=4 shard | 4352 | 256 | 2.6267% |
+| zero rows | 4352 | 256 | 2.6307% |
+| extremes, clamped to 240 | 4352 | 256 | 2.6941% |
+| 2K padding | 4352 | 2048 | 2.6237% |
+| 2K padding | 2176 | 2048 | 2.6217% |
+
+~2.6% is e4m3's 3-bit mantissa — the same figure this document already
+measured for the weights alone — not error introduced by the packing.
+Compilation was deliberately not accepted as the pass criterion: a
+scale-unaware path compiles perfectly and returns wrong numbers, which is
+exactly what the old TP=4 torch fallback did.
+
+Two things had to be fixed alongside, each of which fails without naming
+itself:
+
+**`output_dtype` must be an nki dtype, not a torch one.**
+`MLPParameters.__init__` calls `resolve_dtype_to_nki` only on its `None`
+branch and stores a caller-supplied value verbatim
+(`mlp_parameters.py:583-586`). A `torch.bfloat16` is therefore silently
+ignored, the Native output metadata is taken from the hidden tensor — `fp8`,
+for a quantized input — and the graph then fails in neuronx-cc, reported only
+as the offending custom-call line. NKI itself traces it happily. Passing
+`nl.bfloat16` yields the correct `[1, T, H] bfloat16` metadata, which is what
+the kernel actually writes (`_get_compute_data_type` returns bf16 whenever the
+input is quantized).
+
+**neuronx-cc needs the HLO-boundary cast too.** `UNSAFE_FP8FNCAST` covers only
+the NKI-internal cast; the graph *entry* still carries `F8E4M3FN` and the
+verifier rejects it:
+
+```
+[NCC_EVRF051] Data type F8E4M3FN is not supported on TRN1/TRN2.
+Target TRN3 or later hardware, or use the
+--experimental-unsafe-fp8e4m3fn-as-fp8e4m3 flag ...
+```
+
+That recommendation is itself a trap. In neuronx-cc 2.27.5334.0 the
+driver-level flag it names **does not exist**; the driver-level `--internal-`
+spelling *is* accepted but is a silent no-op for the verifier; and `=1` on it
+is an argparse error. The form that works is the hlo2tensorizer pass-through:
+
+```
+NEURON_CC_FLAGS="--internal-hlo2tensorizer-options=--experimental-unsafe-fp8e4m3fn-as-fp8e4m3"
+```
+
+When testing compiler flags, judge them on `rc=0` **and** a produced NEFF: an
+argparse rejection prints `compile: error:`, not `[ERROR]`, so a grep for
+`[ERROR]` reports a false pass. (It did, once, during this work.)
+
+Both casts are exact here for the reason established earlier in this document:
+everything is clamped to `FP8_CLAMP_MAX` = 240 on Trn2, and the two encodings
+are bit-identical below it.
+
+One incidental finding. `NF.mlp`'s `ceil(I/512) <= 8` PSUM-bank heuristic
+rejects the TP=4 shard, since I=4352 wants 9 — and that rejection is what sent
+TP=4 into the scale-unaware torch fallback in the first place. The heuristic
+does not describe the tiling CTE uses for a pre-quantized input, and the
+kernel validates its own layout at trace time; I=4352 compiles and matches.
+Packed-ROW inputs therefore defer to the kernel, and the TP=4 shard does not
+need splitting into two 2176-wide intermediate partitions.
+
+Reproduce all of the above with `tools/qwen3_5/run_fp8_component_gate.py`.
 
 ### The failure mode this closes
 

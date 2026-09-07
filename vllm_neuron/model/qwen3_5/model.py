@@ -86,6 +86,12 @@ class Qwen3_5MLP(nn.Module):
     >>> PARALLELISM: intermediate dim sharded across TP; SP collectives. <<<
     """
 
+    #: Whether this module applies the post-attention RMSNorm itself. False
+    #: here: the decoder layer normalizes and hands over the result. The FP8
+    #: subclass sets it True, because on prefill its norm is fused with the
+    #: activation quantization that the CTE kernel requires.
+    owns_post_attention_norm = False
+
     def __init__(self, config: Qwen3_5TextConfig, policy):
         super().__init__()
         tp = resolve_tp_context()
@@ -426,6 +432,10 @@ class Qwen3_5DecoderLayer(nn.Module):
             self.linear_attn = Qwen3_5GatedDeltaNet(config, layer_idx, policy)
 
         self.mlp = mlp_cls(config, policy)
+        if self.mlp.owns_post_attention_norm:
+            # Hand over the module, not a copy of its tensor: the checkpoint
+            # mapping and the HF ``+1`` fold stay in one place.
+            self.mlp.bind_post_attention_norm(self.post_attention_layernorm)
 
     @property
     def is_linear(self) -> bool:
@@ -457,7 +467,8 @@ class Qwen3_5DecoderLayer(nn.Module):
         hidden_states = residual + hidden_states
 
         residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
+        if not self.mlp.owns_post_attention_norm:
+            hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states, is_prefill=not is_decode)
         return residual + hidden_states
 

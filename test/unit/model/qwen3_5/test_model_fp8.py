@@ -221,20 +221,50 @@ def test_embeddings_and_lm_head_stay_bf16_under_fp8():
 # ---------------------------------------------------------------------------
 
 
-def test_trn2_is_refused_with_the_prefill_reason():
-    """Trn2's CTE kernel cannot take a bf16 activation against fp8 weights, so
-    prefill never compiles. Measured for ROW and STATIC alike -- this is a
-    platform limit, not a mode choice. It must be a startup error, not a NKI
-    assertion ten minutes into graph extraction."""
+def test_trn2_is_allowed_once_the_hlo_cast_is_enabled(monkeypatch):
+    """The blanket trn2 refusal was wrong and is gone.
+
+    The CTE kernel's transpose-dtype assertion is real, but it is avoided by
+    handing the kernel a packed fp8 activation -- ROW's input scale travels
+    inside the tensor. What is left to check is the compiler flag, not the
+    platform.
+    """
     from unittest import mock
 
     from vllm_neuron.model.qwen3_5 import model_fp8
 
+    monkeypatch.setenv("NEURON_CC_FLAGS", model_fp8._HLO_FP8FN_CAST_FLAG)
+    with mock.patch("torch_neuronx.utils.get_platform_target", return_value="trn2"):
+        assert model_fp8.unsupported_platform_reason() is None
+
+
+def test_trn2_without_the_hlo_cast_names_the_compiler_error(monkeypatch):
+    """UNSAFE_FP8FNCAST covers NKI only; the HLO entry boundary needs its own
+    cast, and neuronx-cc's refusal (NCC_EVRF051) quotes just a custom-call
+    line, so the startup message has to carry the identifier and the fix."""
+    from unittest import mock
+
+    from vllm_neuron.model.qwen3_5 import model_fp8
+
+    monkeypatch.delenv("NEURON_CC_FLAGS", raising=False)
     with mock.patch("torch_neuronx.utils.get_platform_target", return_value="trn2"):
         reason = model_fp8.unsupported_platform_reason()
     assert reason is not None
-    assert "prefill" in reason
-    assert "trn3" in reason
+    assert "NCC_EVRF051" in reason
+    assert model_fp8._HLO_FP8FN_CAST_FLAG in reason
+
+
+def test_an_existing_neuron_cc_flags_value_is_recognised(monkeypatch):
+    """Operators append; the check must not demand an exact match."""
+    from unittest import mock
+
+    from vllm_neuron.model.qwen3_5 import model_fp8
+
+    monkeypatch.setenv(
+        "NEURON_CC_FLAGS", f"-O1 {model_fp8._HLO_FP8FN_CAST_FLAG} --verbose=INFO"
+    )
+    with mock.patch("torch_neuronx.utils.get_platform_target", return_value="trn2"):
+        assert model_fp8.unsupported_platform_reason() is None
 
 
 def test_trn3_is_allowed():
@@ -257,3 +287,142 @@ def test_a_cpu_run_with_no_runtime_is_not_this_functions_business():
         "torch_neuronx.utils.get_platform_target", side_effect=RuntimeError("no NRT")
     ):
         assert model_fp8.unsupported_platform_reason() is None
+
+
+# ---------------------------------------------------------------------------
+# The MLP owns the post-attention RMSNorm
+# ---------------------------------------------------------------------------
+
+
+def _bound_fp8_mlp(config):
+    """A real (non-meta) FP8 MLP with its norm bound and weights filled."""
+    from vllm_neuron.model.qwen3_5.attention import Qwen3_5RMSNorm
+    from vllm_neuron.model.qwen3_5.weight_loaders_fp8 import row_scale
+    from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+
+    torch.manual_seed(0)
+    mlp = Qwen3_5MLPFP8(config, _policy(config))
+    norm = Qwen3_5RMSNorm(config.hidden_size, config.rms_norm_eps, torch.bfloat16)
+    with torch.no_grad():
+        norm.weight.copy_(torch.rand(config.hidden_size) * 0.5 + 0.75)
+    mlp.bind_post_attention_norm(norm)
+
+    dense = {}
+    for name in ("gate_proj_weight", "up_proj_weight", "down_proj_weight"):
+        shape = getattr(mlp, name).shape
+        w = (torch.randn(*shape, dtype=torch.float32) * 0.02).to(torch.bfloat16)
+        dense[name] = w
+        s = row_scale(w)
+        q = (w.float() / s).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX).to(FP8_DTYPE)
+        with torch.no_grad():
+            getattr(mlp, name).copy_(q)
+            getattr(mlp, name + SCALE_SUFFIX).copy_(
+                s.unsqueeze(0).expand(_PMAX, -1)
+            )
+    return mlp, norm, dense
+
+
+def test_the_fp8_mlp_declares_that_it_owns_the_norm():
+    """The decoder layer reads this to decide whether to normalize."""
+    assert Qwen3_5MLPFP8.owns_post_attention_norm is True
+    assert Qwen3_5MLP.owns_post_attention_norm is False
+
+
+def test_an_unbound_norm_is_an_error_not_an_unnormalized_forward():
+    config = _small_config()
+    with torch.device("meta"):
+        mlp = Qwen3_5MLPFP8(config, _policy(config))
+    with pytest.raises(RuntimeError, match="no norm module was bound"):
+        mlp._norm_weight()
+
+
+def test_binding_the_norm_does_not_re_register_its_weight():
+    """A second registration would give the norm weight two paths in
+    named_parameters, and the dedup would silently move the name the
+    checkpoint loader has to match."""
+    config = _small_config()
+    with torch.device("meta"):
+        mlp = Qwen3_5MLPFP8(config, _policy(config))
+        from vllm_neuron.model.qwen3_5.attention import Qwen3_5RMSNorm
+
+        norm = Qwen3_5RMSNorm(config.hidden_size, config.rms_norm_eps, torch.bfloat16)
+        mlp.bind_post_attention_norm(norm)
+    names = dict(mlp.named_parameters()).keys()
+    assert not any("layernorm" in n for n in names), sorted(names)
+    # ...but it is still reachable, and is the *same object*.
+    assert mlp.post_attention_layernorm is norm
+
+
+def test_the_decoder_layer_does_not_also_normalize():
+    """Normalization must be applied exactly once. The FP8 MLP fuses it with
+    the activation quant, so the layer has to hand over the raw hidden state.
+    """
+    import inspect
+
+    from vllm_neuron.model.qwen3_5.model import Qwen3_5DecoderLayer
+
+    src = inspect.getsource(Qwen3_5DecoderLayer.forward)
+    assert "owns_post_attention_norm" in src, (
+        "the decoder layer must consult the MLP before applying "
+        "post_attention_layernorm, or FP8 normalizes twice"
+    )
+
+
+def test_prefill_normalizes_exactly_once_and_matches_a_bf16_reference():
+    """End to end on CPU: norm + FP8 SwiGLU against a dequantized reference.
+
+    Catches a double-applied norm, a dropped norm, and a dropped weight
+    scale -- each of which changes the answer by far more than e4m3's ~2.6%.
+    """
+    config = _small_config()
+    mlp, norm, dense = _bound_fp8_mlp(config)
+
+    x = torch.randn(16, config.hidden_size, dtype=torch.bfloat16)
+    got = mlp.forward(x, is_prefill=True).float()
+
+    normed = norm(x).float()
+    g = normed @ dense["gate_proj_weight"].float()
+    u = normed @ dense["up_proj_weight"].float()
+    want = (torch.nn.functional.silu(g) * u) @ dense["down_proj_weight"].float()
+
+    rel = ((got - want).norm() / want.norm()).item()
+    assert rel < 0.08, f"relative error {rel:.2%} is too large for e4m3"
+
+
+def test_a_doubly_normalized_forward_would_have_been_caught():
+    """Guards the guard: normalizing twice must fail the comparison above, or
+    that test proves nothing about where the norm is applied."""
+    config = _small_config()
+    mlp, norm, dense = _bound_fp8_mlp(config)
+
+    x = torch.randn(16, config.hidden_size, dtype=torch.bfloat16)
+    doubled = mlp.forward(norm(x), is_prefill=True).float()
+
+    normed = norm(x).float()
+    g = normed @ dense["gate_proj_weight"].float()
+    u = normed @ dense["up_proj_weight"].float()
+    want = (torch.nn.functional.silu(g) * u) @ dense["down_proj_weight"].float()
+
+    rel = ((doubled - want).norm() / want.norm()).item()
+    assert rel > 0.08, (
+        "a second normalization did not change the result, so the "
+        "exactly-once test cannot detect one"
+    )
+
+
+def test_decode_keeps_the_bf16_input_path():
+    """Decode never packed and does not need to: TKG quantizes on device.
+    It must still normalize, since the layer no longer does."""
+    config = _small_config()
+    mlp, norm, dense = _bound_fp8_mlp(config)
+
+    x = torch.randn(4, config.hidden_size, dtype=torch.bfloat16)
+    got = mlp.forward(x, is_prefill=False).float()
+
+    normed = norm(x).float()
+    g = normed @ dense["gate_proj_weight"].float()
+    u = normed @ dense["up_proj_weight"].float()
+    want = (torch.nn.functional.silu(g) * u) @ dense["down_proj_weight"].float()
+
+    rel = ((got - want).norm() / want.norm()).item()
+    assert rel < 0.08, f"decode relative error {rel:.2%}"
