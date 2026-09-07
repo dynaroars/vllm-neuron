@@ -216,7 +216,9 @@ def test_gated_deltanet_layers_stay_bf16_under_fp8():
     so 20.7% of the 27B is deliberately left alone. If this ever changes, the
     coverage numbers in the docs change with it."""
     model = _build_model("fp8")
-    linear_layer = model.model.layers[0]
+    # ``layers`` is a ModuleDict keyed by the *global* layer ID (pipeline
+    # stages hold a contiguous run of global indices), so the key is "0".
+    linear_layer = model.model.layers["0"]
     assert linear_layer.is_linear
     assert linear_layer.linear_attn.in_proj_qkv.weight.dtype is torch.bfloat16
     # ...while the MLP on that same layer is quantized.

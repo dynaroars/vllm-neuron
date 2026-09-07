@@ -328,7 +328,9 @@ def _run_stack(model, hidden, positions, metadata, is_prefill):
     embeddings = model.model.rotary_emb(
         positions, device=hidden.device, dtype=hidden.dtype
     )
-    for layer in model.model.layers:
+    # ``layers`` is a ModuleDict keyed by global layer ID, so iterate through
+    # owned_layers() rather than over the dict (which would yield its keys).
+    for _, layer in model.model.owned_layers():
         hidden = layer(hidden, positions, embeddings, metadata)
     hidden = model.model.norm(hidden)
     if is_prefill and model.world_size > 1:
@@ -590,11 +592,11 @@ def test_every_rank_holds_a_different_shard(source):
 
     def body(rank):
         model = _build(config, source, rank, group.world_size)
-        layers = model.model.layers
+        layers = model.model.layers  # ModuleDict keyed by global layer ID
         return (
-            layers[gdn_index].linear_attn.in_proj_qkv.weight.detach().clone(),
-            layers[attn_index].self_attn.qkv_proj_weight.detach().clone(),
-            layers[0].mlp.gate_proj_weight.detach().clone(),
+            layers[str(gdn_index)].linear_attn.in_proj_qkv.weight.detach().clone(),
+            layers[str(attn_index)].self_attn.qkv_proj_weight.detach().clone(),
+            layers["0"].mlp.gate_proj_weight.detach().clone(),
         )
 
     shards = _run_ranks(group, body)

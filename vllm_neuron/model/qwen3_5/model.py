@@ -40,6 +40,7 @@ import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
 from vllm_neuron.model.kv_cache import CacheKind, KVSpec, LayerSpec
 from vllm_neuron.model.neuron_config import NeuronConfig
+from vllm_neuron.parallel.pipeline import PipelineStage, pipeline_stage_or_none
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
@@ -599,33 +600,160 @@ class Qwen3_5TextModel(nn.Module):
         self.world_size = tp.world_size
         self.rank = tp.rank
 
-        self.embed_tokens = VocabDimShardedEmbedding(
-            vocab_size=config.vocab_size,
-            embed_dim=config.hidden_size,
-            dtype=config.torch_dtype,
-            tp_group=tp.device_group,
+        # >>> PARALLELISM: PP -- which decoder layers does this process own? <<<
+        # Resolved once and never recomputed: module names, the KV spec, the
+        # checkpoint mapping and the compiled graph are all built against this
+        # one answer. Absent a descriptor (CPU construction, tooling, unit
+        # tests) the model is whole, which is exactly PP=1.
+        stage = pipeline_stage_or_none()
+        if stage is None or not stage.enabled:
+            stage = PipelineStage.single(
+                config.num_hidden_layers,
+                tensor_parallel_size=(
+                    stage.tensor_parallel_size if stage is not None else 1
+                ),
+            )
+        elif stage.num_layers != config.num_hidden_layers:
+            # A partition that does not match the model about to be built is
+            # unrecoverable: the layer IDs this stage would instantiate, and
+            # the caches vLLM already sized, came from the other number.
+            raise ValueError(
+                f"pipeline stage was partitioned over {stage.num_layers} "
+                f"decoder layers but this model has {config.num_hidden_layers}"
+            )
+        self.stage = stage
+
+        # >>> PARALLELISM: PP -- token embedding on the first stage only <<<
+        # Tokens enter the pipeline once; later stages receive hidden states,
+        # so building the table there would only reserve HBM for something
+        # nothing reads. For this model that is 248320 x 5120.
+        self.embed_tokens = (
+            VocabDimShardedEmbedding(
+                vocab_size=config.vocab_size,
+                embed_dim=config.hidden_size,
+                dtype=config.torch_dtype,
+                tp_group=tp.device_group,
+            )
+            if self.stage.is_first
+            else None
         )
-        set_weight_loader(
-            self.embed_tokens.weight,
-            sharding_weight_loader(
-                shard_dim=0,
-                shard_size=self.embed_tokens.vocab_size_per_rank,
-                num_shards=self.world_size,
-                is_storage_transposed=False,
-                pad_shard=True,
-            ),
+        if self.embed_tokens is not None:
+            set_weight_loader(
+                self.embed_tokens.weight,
+                sharding_weight_loader(
+                    shard_dim=0,
+                    shard_size=self.embed_tokens.vocab_size_per_rank,
+                    num_shards=self.world_size,
+                    is_storage_transposed=False,
+                    pad_shard=True,
+                ),
+            )
+
+        # >>> PARALLELISM: PP -- only this stage's contiguous layer run <<<
+        # A ModuleDict keyed by the *global* layer ID, not a ModuleList. The
+        # names it produces ("layers.12.self_attn") stay global, so checkpoint
+        # mappings, KV-cache layer names and the compiled graph's parameter
+        # names mean the same thing on every stage. That matters more here
+        # than for a uniform model: ``config.layer_types[i]`` decides whether
+        # layer i is full-attention or GatedDeltaNet, so a stage that
+        # renumbered its layers would build the wrong *kind* of layer.
+        # At PP=1 the keys are "0".."N-1" and the parameter names are
+        # identical to the ModuleList this replaces.
+        self.layers = nn.ModuleDict(
+            {
+                str(i): Qwen3_5DecoderLayer(config, policy, i)
+                for i in self.stage.layer_ids
+            }
         )
 
-        self.layers = nn.ModuleList(
-            [
-                Qwen3_5DecoderLayer(config, policy, i)
-                for i in range(config.num_hidden_layers)
-            ]
-        )
-        self.norm = Qwen3_5RMSNorm(
-            config.hidden_size, config.rms_norm_eps, config.torch_dtype
+        # >>> PARALLELISM: PP -- final norm on the last stage only <<<
+        self.norm = (
+            Qwen3_5RMSNorm(
+                config.hidden_size, config.rms_norm_eps, config.torch_dtype
+            )
+            if self.stage.is_last
+            else None
         )
         self.rotary_emb = Qwen3_5RotaryEmbedding(config)
+        self._require_schedulable_stage()
+
+    # -- stage-local layer access ------------------------------------------
+    # Everything that used to enumerate ``layers`` goes through these, so no
+    # caller has to know whether it holds the whole model or one stage of it.
+
+    def owned_layers(self):
+        """Yield ``(global_layer_id, layer_module)`` for this stage, in order."""
+        for global_id in self.stage.layer_ids:
+            yield global_id, self.layers[str(global_id)]
+
+    @property
+    def first_layer_name(self) -> str:
+        """Attention-metadata key for this stage's first owned layer.
+
+        The runner keys attention metadata by the KV-cache layer names it got
+        from ``get_kv_spec``, which are global. This model has two kinds of
+        layer, so the key depends on which kind the stage's first layer is --
+        a stage starting on a GatedDeltaNet layer has no ``self_attn`` entry
+        for it at all.
+        """
+        first = self.stage.first_layer
+        if self.config.layer_types[first] == FULL_ATTENTION:
+            return attention_layer_name(first)
+        return linear_layer_name(first)
+
+    def _schedule_metadata(self, attn_metadata):
+        """The metadata entry this stage reads the prefill/decode split from.
+
+        Only a **full-attention** entry carries ``max_query_len`` and
+        ``decode_token_threshold``; the GatedDeltaNet groups declare a
+        per-request state cache and carry just a block table and cached
+        length. So a stage must own at least one full-attention layer to know
+        whether it is prefilling -- which ``_require_schedulable_stage``
+        checks at construction, rather than letting it fail here with a
+        ``KeyError`` on the first forward.
+        """
+        for global_id, _ in self.owned_layers():
+            if self.config.layer_types[global_id] == FULL_ATTENTION:
+                key = attention_layer_name(global_id)
+                if key in attn_metadata:
+                    return attn_metadata[key]
+        raise KeyError(
+            "no full-attention metadata for any layer owned by "
+            f"{self.stage.describe()} (layers {list(self.stage.layer_ids)}); "
+            "the prefill/decode split cannot be read from a GatedDeltaNet "
+            "entry, which carries no max_query_len"
+        )
+
+    def _require_schedulable_stage(self) -> None:
+        """Every stage must own at least one full-attention layer.
+
+        Not an arbitrary restriction: the prefill/decode split is only present
+        in a full-attention metadata entry, and under pipeline parallelism a
+        stage receives metadata for the layers it declared and no others. A
+        stage of only GatedDeltaNet layers therefore has no way to learn
+        whether it is prefilling.
+
+        In practice this constrains nothing real. ``full_attention_interval``
+        is 4, so any stage of 4 or more consecutive layers contains one; the
+        27B's [16,16,16,16] gives each stage four. It bites only on tiny
+        fixtures, and it is much better to say so here than to fail on the
+        first forward with a missing metadata key.
+        """
+        if not self.stage.enabled:
+            return
+        owned_kinds = [self.config.layer_types[i] for i in self.stage.layer_ids]
+        if FULL_ATTENTION not in owned_kinds:
+            raise ValueError(
+                f"{self.stage.describe()} owns layers "
+                f"{list(self.stage.layer_ids)}, none of which is a "
+                "full-attention layer. The prefill/decode split is carried "
+                "only in full-attention metadata, so such a stage cannot "
+                "schedule. Partition into stages of at least "
+                f"full_attention_interval "
+                f"({getattr(self.config, 'full_attention_interval', 4)}) "
+                "layers, or set neuron_config.pipeline_layer_counts so that "
+                "every stage spans one."
+            )
 
     def forward(
         self,
@@ -636,29 +764,47 @@ class Qwen3_5TextModel(nn.Module):
         inputs_embeds=None,
         is_token_ids=None,
         rotary_position_ids=None,
+        hidden_states_in=None,
     ):
-        first = next(k for k in attn_metadata if k.endswith("self_attn"))
-        meta = attn_metadata[first]
+        meta = self._schedule_metadata(attn_metadata)
         is_prefill = meta["max_query_len"] > meta["decode_token_threshold"]
 
-        hidden_states = self.embed_tokens(
-            input_ids, scatter_tokens=is_prefill, rank=rank
-        )
+        if self.stage.is_first:
+            hidden_states = self.embed_tokens(
+                input_ids, scatter_tokens=is_prefill, rank=rank
+            )
 
-        if (
-            is_prefill
-            and self.world_size > 1
-            and inputs_embeds is not None
-            and is_token_ids is not None
-        ):
-            local_len = hidden_states.shape[0]
-            start = self.rank * local_len
-            inputs_embeds = inputs_embeds[start : start + local_len]
-            is_token_ids = is_token_ids[start : start + local_len]
+            if (
+                is_prefill
+                and self.world_size > 1
+                and inputs_embeds is not None
+                and is_token_ids is not None
+            ):
+                local_len = hidden_states.shape[0]
+                start = self.rank * local_len
+                inputs_embeds = inputs_embeds[start : start + local_len]
+                is_token_ids = is_token_ids[start : start + local_len]
 
-        hidden_states = NF.merge_prompt_embeds(
-            hidden_states, inputs_embeds, is_token_ids
-        )
+            hidden_states = NF.merge_prompt_embeds(
+                hidden_states, inputs_embeds, is_token_ids
+            )
+        else:
+            # >>> PARALLELISM: PP -- the pipeline supplies this stage's input <<<
+            # The transport preserved the sending stage's layout exactly, so
+            # this tensor is already what the first owned decoder layer expects
+            # and needs no re-scatter. Note the sending stage has *not*
+            # all-gathered: the gather below is the last stage's business, so
+            # under SP what crosses the boundary is this rank's shard.
+            if hidden_states_in is None:
+                raise ValueError(
+                    f"{self.stage.describe()} requires incoming hidden states "
+                    "from the previous stage, but none were provided."
+                )
+            hidden_states = hidden_states_in
+            # Prompt embeddings were merged into the token embedding on stage
+            # 0; by here they are already part of the activations.
+            inputs_embeds = None
+            is_token_ids = None
 
         # <-- MODEL-SPECIFIC: mRoPE. Text-only inputs carry the same value on
         # all three axes, so 1-D positions are a valid degenerate case.
@@ -669,10 +815,17 @@ class Qwen3_5TextModel(nn.Module):
             rope_positions, device=hidden_states.device, dtype=hidden_states.dtype
         )
 
-        for layer in self.layers:
+        for _, layer in self.owned_layers():
             hidden_states = layer(
                 hidden_states, positions, position_embeddings, attn_metadata
             )
+
+        # >>> PARALLELISM: PP -- an intermediate stage stops after its layers <<<
+        # No final norm and no all-gather: whatever this stage computed is the
+        # next stage's input, in the same layout, and normalizing early would
+        # apply the final norm once per stage instead of once per token.
+        if not self.stage.is_last:
+            return hidden_states, []
 
         hidden_states = self.norm(hidden_states)
 
@@ -723,25 +876,34 @@ class Qwen3_5TextForCausalLM(nn.Module):
             config.neuron_config is not None and config.neuron_config.max_logprobs != 0
         )
 
-        self.lm_head = neuron_nn.ColumnParallelLinear(
-            config.hidden_size,
-            config.vocab_size,
-            bias=False,
-            dtype=config.torch_dtype,
-            gather_output=not self.on_device_sampling_config,
-            tp_group=tp.device_group,
+        # >>> PARALLELISM: PP -- LM head and sampler on the last stage only <<<
+        # 248320 x 5120 of output projection that only the stage producing
+        # logits can use. Building it everywhere would reserve that HBM on
+        # three stages that never read it.
+        self.lm_head = (
+            neuron_nn.ColumnParallelLinear(
+                config.hidden_size,
+                config.vocab_size,
+                bias=False,
+                dtype=config.torch_dtype,
+                gather_output=not self.on_device_sampling_config,
+                tp_group=tp.device_group,
+            )
+            if self.model.stage.is_last
+            else None
         )
-        set_weight_loader(
-            self.lm_head.weight,
-            sharding_weight_loader(
-                shard_dim=0,
-                shard_size=config.vocab_size // self.world_size,
-                num_shards=self.world_size,
-                is_storage_transposed=False,
-            ),
-        )
+        if self.lm_head is not None:
+            set_weight_loader(
+                self.lm_head.weight,
+                sharding_weight_loader(
+                    shard_dim=0,
+                    shard_size=config.vocab_size // self.world_size,
+                    num_shards=self.world_size,
+                    is_storage_transposed=False,
+                ),
+            )
 
-        if self.on_device_sampling_config is not None:
+        if self.on_device_sampling_config is not None and self.model.stage.is_last:
             self.sampler = Sampler(
                 self.on_device_sampling_config,
                 process_group=self.tp_group.device_group,
@@ -791,6 +953,7 @@ class Qwen3_5TextForCausalLM(nn.Module):
         logit_mask=None,
         rank=None,
         rotary_position_ids=None,
+        hidden_states_in=None,
         **kwargs,
     ):
         positions = positions.to(torch.int32)
@@ -803,7 +966,17 @@ class Qwen3_5TextForCausalLM(nn.Module):
             inputs_embeds=inputs_embeds,
             is_token_ids=is_token_ids,
             rotary_position_ids=rotary_position_ids,
+            hidden_states_in=hidden_states_in,
         )
+
+        # >>> PARALLELISM: PP -- an intermediate stage returns activations <<<
+        # No logits, no sampling: whatever this stage computed is the next
+        # stage's input and nothing else. The runner ships it over the
+        # pipeline transport, which is deliberately *outside* the compiled
+        # forward, so each stage's graph stays a plain tensor-in/tensor-out
+        # function with no collective at its edge.
+        if not self.model.stage.is_last:
+            return hidden_states
 
         hidden_states = torch.index_select(
             hidden_states, dim=0, index=sampling_positions
@@ -838,12 +1011,26 @@ class Qwen3_5TextForCausalLM(nn.Module):
     # -- cache -------------------------------------------------------------
 
     def get_kv_spec(self) -> KVSpec:
-        """Two groups: paged KV for full attention, per-request state for GDN."""
+        """Two groups: paged KV for full attention, per-request state for GDN.
+
+        >>> PARALLELISM: PP -- only this stage's layers appear here. <<<
+        vLLM merges the per-worker specs in the engine core, groups them over
+        the whole model and sizes every worker's pool to the most constrained
+        stage, so declaring only what this stage owns is both correct and what
+        caps the block count at the tightest stage. The names stay global,
+        which is what lets that merge line the stages up.
+
+        Both cache groups are filtered, not just the paged one: a stage owns
+        whichever kinds its layer run happens to contain, and with only every
+        fourth layer full-attention a 16-layer stage typically owns 4 paged
+        caches and 12 GatedDeltaNet states.
+        """
         config = self.config
         policy = self.policy
         layers = []
 
-        for i, layer_type in enumerate(config.layer_types):
+        for i, _ in self.model.owned_layers():
+            layer_type = config.layer_types[i]
             if layer_type == FULL_ATTENTION:
                 layers.append(
                     LayerSpec(
@@ -909,7 +1096,12 @@ class Qwen3_5TextForCausalLM(nn.Module):
         if missing:
             raise KeyError(f"KV cache not initialized for: {sorted(missing)}")
 
-        for i, layer in enumerate(self.model.layers):
+        # Keyed by *global* layer ID, so a stage looks up exactly the caches
+        # vLLM allocated for the layers it declared in ``get_kv_spec``. Using
+        # a local index here would silently bind stage 1's layer 16 to the
+        # caches belonging to layer 0 -- and since layer kind follows the
+        # global index, it would often be the wrong *kind* of cache too.
+        for i, layer in self.model.owned_layers():
             if layer.is_linear:
                 conv_state, recurrent_state = kv_caches[linear_layer_name(i)]
                 layer.linear_attn.conv_state_cache = conv_state
@@ -921,10 +1113,33 @@ class Qwen3_5TextForCausalLM(nn.Module):
 
     # -- weights -----------------------------------------------------------
 
+    def _stage_owns_parameter(self, name: str) -> bool:
+        """Whether this stage holds the parameter ``name`` refers to.
+
+        Decided by matching the name against what was actually built, rather
+        than by re-deriving ownership rules: ``named_parameters()`` is the
+        authority on which tensors exist here, and a second set of rules could
+        disagree with it.
+        """
+        if not hasattr(self, "_owned_parameter_names"):
+            self._owned_parameter_names = {n for n, _ in self.named_parameters()}
+        return name in self._owned_parameter_names
+
     def load_weights(
         self, checkpoint_path: str, device: torch.device, cache_dir: str | None
     ) -> None:
         mappings = text_weight_mappings(self.config)
+
+        # >>> PARALLELISM: PP -- map only what this stage actually holds. <<<
+        # ``load_sharded_pipelined`` walks ``model.named_parameters()``, so an
+        # unowned entry would never be *loaded*; restricting anyway keeps the
+        # unexpected/missing-key bookkeeping meaningful, which is the only
+        # signal that a stage failed to fill something it does own.
+        mappings = {
+            name: keys
+            for name, keys in mappings.items()
+            if self._stage_owns_parameter(name)
+        }
         mappings.update(self._fp8_scale_mappings(mappings))
 
         # A checkpoint that is *already* FP8 stores one scale per 128x128 tile

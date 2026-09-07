@@ -102,20 +102,56 @@ def test_a_supported_pipeline_configuration_passes():
 
 
 def test_another_model_family_is_refused_by_name():
+    """A family is admitted only once it has a stage-partitioned form.
+
+    Relaxing the list without one does not produce a pipeline -- it produces
+    every stage building the whole model and the last one answering.
+    """
     config = make_config(architecture="LlamaForCausalLM")
-    with pytest.raises(ValueError, match="GPT-OSS only"):
+    with pytest.raises(ValueError, match="not yet partitioned across stages"):
         validate(config)
 
 
 @pytest.mark.parametrize("quantization", [None, "mxfp4", "mxfp8"])
-def test_bf16_must_be_asked_for_explicitly(quantization):
+def test_gpt_oss_bf16_must_be_asked_for_explicitly(quantization):
     """The GPT-OSS factory picks MXFP4 by default on trn3.
 
     Accepting an unset quantization would let a trn3 launch silently select the
     MXFP4 implementation, which has no stage-partitioned form.
     """
     config = make_config(neuron_config={"quantization": quantization})
-    with pytest.raises(ValueError, match='"quantization": "bf16"'):
+    with pytest.raises(ValueError, match="quantization="):
+        validate(config)
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen3_5ForCausalLM", "Qwen3_5ForConditionalGeneration"],
+)
+@pytest.mark.parametrize("quantization", ["bf16", "fp8", None])
+def test_qwen3_5_is_accepted_in_both_precisions(architecture, quantization):
+    """Qwen3.5's FP8 path is its BF16 modules with quantized projections
+    swapped in, so both are partitioned by construction -- unlike GPT-OSS,
+    where MXFP4 is a separate implementation.
+
+    Both architecture names matter: every released checkpoint declares the
+    ``ForConditionalGeneration`` wrapper, so omitting it would leave real
+    checkpoints unservable under PP while tests using the bare name passed.
+    """
+    validate(
+        make_config(
+            architecture=architecture,
+            neuron_config={"quantization": quantization},
+        )
+    )
+
+
+def test_a_precision_qwen_has_no_partitioned_form_is_refused():
+    config = make_config(
+        architecture="Qwen3_5ForCausalLM",
+        neuron_config={"quantization": "mxfp4"},
+    )
+    with pytest.raises(ValueError, match="quantization="):
         validate(config)
 
 

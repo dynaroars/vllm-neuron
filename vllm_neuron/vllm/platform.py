@@ -117,6 +117,21 @@ def _apply_dcp_patch(ModelConfig):
     ModelConfig.verify_with_parallel_config = _patched_verify
 
 
+#: Architectures with a stage-partitioned implementation, and the precisions
+#: each one has partitioned. Keyed by ``model_config.architecture``.
+#:
+#: The Qwen3.5 family declares ``Qwen3_5ForConditionalGeneration`` in every
+#: released checkpoint (they are multimodal wrappers whose text decoder is what
+#: this backend serves), so both names appear -- omitting the wrapper name
+#: would make every real checkpoint unservable under PP while the tests, which
+#: use the bare name, passed.
+_PIPELINE_SUPPORTED_ARCHITECTURES: dict[str, frozenset] = {
+    "GptOssForCausalLM": frozenset({"bf16"}),
+    "Qwen3_5ForCausalLM": frozenset({"bf16", "fp8", None}),
+    "Qwen3_5ForConditionalGeneration": frozenset({"bf16", "fp8", None}),
+}
+
+
 class NeuronPlatform(Platform):
     # OOT (Out-Of-Tree) refers to hardware platforms that are integrated with vLLM
     # through plugin projects.
@@ -843,24 +858,35 @@ class NeuronPlatform(Platform):
             )
 
         # ── Model family and precision ───────────────────────────────────
+        # Each family is admitted only once it has a stage-partitioned
+        # implementation -- a ``layers`` ModuleDict keyed by global layer ID,
+        # embedding/final-norm/LM-head ownership, a ``hidden_states_in``
+        # forward, and a stage-filtered KV spec. Relaxing this list without
+        # that machinery does not produce a pipeline; it produces every stage
+        # building the whole model and the last one answering.
         architecture = getattr(model_config, "architecture", None)
-        if architecture != "GptOssForCausalLM":
+        supported = _PIPELINE_SUPPORTED_ARCHITECTURES
+        if architecture not in supported:
             _reject(
                 f"model architecture {architecture!r}",
-                "Pipeline parallelism currently supports GPT-OSS only "
-                "(GptOssForCausalLM). Other model families are not yet "
-                "partitioned across stages.",
+                "Pipeline parallelism supports "
+                f"{', '.join(sorted(supported))}. Other model families are "
+                "not yet partitioned across stages.",
             )
-        # The GPT-OSS factory picks MXFP4 by default on trn3, and MXFP4 has no
-        # stage-partitioned implementation. Require the choice to be explicit so
-        # a trn3 launch cannot silently select the unsupported path.
+        # Precision is per family, because what is partitioned differs. GPT-OSS
+        # has a stage-partitioned BF16 path only -- its factory picks MXFP4 by
+        # default on trn3, and MXFP4 has no such path, so the choice must be
+        # explicit rather than silently selected. The Qwen3.5 family's FP8 path
+        # is the same modules as its BF16 one with quantized projections
+        # swapped in, so both are partitioned by construction.
         quantization = neuron_config.get("quantization")
-        if quantization != "bf16":
+        allowed = supported[architecture]
+        if quantization not in allowed:
             _reject(
-                f"quantization={quantization!r}",
-                'Pass \'"quantization": "bf16"\' in --additional-config '
-                "neuron_config. MXFP4 execution is not yet partitioned across "
-                "pipeline stages.",
+                f"quantization={quantization!r} for {architecture}",
+                "Pass one of "
+                f"{', '.join(repr(q) for q in sorted(allowed, key=str))} as "
+                '"quantization" in --additional-config neuron_config.',
             )
 
         # ── Parallelism dimensions that must stay collapsed ──────────────

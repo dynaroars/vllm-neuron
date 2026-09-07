@@ -293,7 +293,7 @@ def test_every_layer_kind_actually_contributes():
             input_ids, positions, attn_metadata=_metadata(config, tokens)
         )
         gdn_index = config.linear_layer_indices[0]
-        ours.model.layers[gdn_index].linear_attn.out_proj.weight.add_(0.05)
+        ours.model.layers[str(gdn_index)].linear_attn.out_proj.weight.add_(0.05)
         ours.bind_kv_cache(_caches(ours, config))  # reset state
         after, _ = ours.model(
             input_ids, positions, attn_metadata=_metadata(config, tokens)
