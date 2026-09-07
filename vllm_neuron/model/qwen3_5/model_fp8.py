@@ -340,13 +340,16 @@ class Qwen3_5AttentionFP8(Qwen3_5Attention):
             _quantize_parameter(self, name)
 
     def _qkv_proj(self, hidden_states):
-        return NF.qkv_proj(
-            hidden=hidden_states.unsqueeze(0),
-            qkv_weights=self.qkv_proj_weight,
-            bias=None,
+        # Shares the BF16 path's output-dim split, which the 27B needs at TP=4
+        # (fused width 3584 exceeds the kernel's SBUF budget, in *both*
+        # precisions -- see Qwen3_5Attention._qkv_projection). Splitting a ROW
+        # scale alongside its weight is exact: the scale is per output channel.
+        return self._qkv_projection(
+            hidden_states,
+            self.qkv_proj_weight,
+            scale=self.qkv_proj_weight_scale,
             quantization_type=QuantizationType.ROW,
-            qkv_w_scale=self.qkv_proj_weight_scale,
-        ).squeeze(0)
+        )
 
     def _out_proj(self, attn_output):
         # ``input_scales`` stays None: ROW derives the activation scale on

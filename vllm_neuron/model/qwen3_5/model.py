@@ -56,6 +56,12 @@ from .config import FULL_ATTENTION, LINEAR_ATTENTION, Qwen3_5TextConfig
 from .gated_deltanet import Qwen3_5GatedDeltaNet
 from .parallel import resolve_sharding, resolve_tp_context
 from .quantization import WeightFormat
+
+#: Widest fused QKV output ``NF.qkv_proj`` can run on Trn2, measured at this
+#: model's hidden size (5120) with T from 128 to 2048: 3072 compiles, 3584
+#: exceeds the per-partition SBUF budget by 7.7% in both BF16 and FP8. See
+#: ``Qwen3_5Attention._qkv_projection`` for what this rules out.
+_MAX_FUSED_QKV_WIDTH = 3072
 from .weight_loaders_fp8_checkpoint import adapt_for_block_fp8_checkpoint
 from .weight_loaders import (
     gated_o_proj_weight_loader,
@@ -233,11 +239,70 @@ class Qwen3_5Attention(nn.Module):
     # output gate -- is precision independent and stays in one place.
 
     def _qkv_proj(self, hidden_states):
-        return NF.qkv_proj(
-            hidden=hidden_states.unsqueeze(0),
-            qkv_weights=self.qkv_proj_weight,
-            bias=None,
-        ).squeeze(0)
+        return self._qkv_projection(hidden_states, self.qkv_proj_weight)
+
+    def _qkv_projection(self, hidden_states, weights, scale=None, **kernel_kwargs):
+        """The fused QKV projection, split along the output dim when it must be.
+
+        The 27B at TP=4 has a fused width of 3584 -- ``q_gate_size`` 3072 plus
+        two 256-wide KV blocks -- and the kernel cannot run it on Trn2::
+
+            [NCC_INKI016] SBUF budget exceeded even after reducing weight
+            buffers: sbuf_tile_space_non_buffered=229380, available=212984
+
+        Measured facts about that failure, because each one rules out an
+        otherwise plausible fix:
+
+        * It is **identical in BF16 and FP8**, so it is not a quantization
+          problem -- FP8 neither causes nor worsens it.
+        * It is **independent of the prefill bucket**: byte-for-byte the same
+          at T=128 and T=2048. A smaller bucket does not help.
+        * No SBUF knob lifts it. ``use_auto_allocation``,
+          ``sbm_use_auto_alloc`` and ``sbm_default_stack_alloc`` leave
+          ``available`` at 212984, and setting ``sbm_*_bound`` only lowers it.
+        * Pipeline parallelism does not help either: PP keeps TP=4 *per
+          stage*, so every stage's shard is still 3584.
+
+        What does work is making the fused output narrower. Measured at
+        H=5120, T=2048: widths up to 3072 compile in both precisions, 3584
+        does not. So the call is split at ``q_gate_size`` into the q+gate
+        block (3072 at TP=4) and the KV block (512), both of which fit, and
+        the results are concatenated.
+
+        The split is *exactly* equivalent, not an approximation: the two
+        halves are disjoint output columns of one matmul, this model uses
+        ``NF.qkv_proj`` as a pure projection (QK-norm and RoPE are applied
+        afterwards in ``_project``, not fused into the kernel), and a ROW
+        scale is per output channel so it slices the same way. Concatenating
+        in order reproduces the layout ``_project`` then slices.
+
+        Only taken when needed -- at TP=8 the fused width is 2048 and stays
+        one call.
+        """
+        fused_width = weights.shape[1]
+        if fused_width <= _MAX_FUSED_QKV_WIDTH:
+            return NF.qkv_proj(
+                hidden=hidden_states.unsqueeze(0),
+                qkv_weights=weights,
+                bias=None,
+                **({"qkv_w_scale": scale} if scale is not None else {}),
+                **kernel_kwargs,
+            ).squeeze(0)
+
+        split = self.q_gate_size
+        outputs = []
+        for lo, hi in ((0, split), (split, fused_width)):
+            part_scale = None if scale is None else scale[:, lo:hi]
+            outputs.append(
+                NF.qkv_proj(
+                    hidden=hidden_states.unsqueeze(0),
+                    qkv_weights=weights[:, lo:hi],
+                    bias=None,
+                    **({"qkv_w_scale": part_scale} if part_scale is not None else {}),
+                    **kernel_kwargs,
+                ).squeeze(0)
+            )
+        return torch.cat(outputs, dim=-1)
 
     def _out_proj(self, attn_output):
         return NF.o_proj(
