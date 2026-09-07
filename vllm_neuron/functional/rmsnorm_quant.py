@@ -25,6 +25,7 @@ from nkilib.core.rmsnorm.rmsnorm_quant_constants import RMSNormQuantConstants
 from nkilib.core.utils.common_types import DtypeMode, NormType, QuantizationType
 
 from torch_neuronx.nki_hop import wrap_nki
+from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 
@@ -116,8 +117,17 @@ def _torch_rmsnorm_quant_static_impl(
     return q.to(torch.float8_e4m3fn)
 
 
-# FP8 E4M3FN (OCP) max -- used by the ROW fallback for TRN3 workloads.
-_FP8_E4M3FN_MAX = 448.0
+#: Range the ROW fallback quantizes into. Platform-resolved rather than the
+#: OCP 448 this used to hardcode: Trn2's tensor engine speaks legacy e4m3,
+#: whose max finite is 240, and the ROW *kernel* on Trn2 was measured to scale
+#: by exactly ``amax / 240`` and to clamp its codes at 240. A fallback using
+#: 448 therefore disagrees with the device on both the scale it stores and the
+#: codes it emits -- and the 14 codes above 240 are the ones Trn2 reads as inf
+#: or NaN, so the disagreement is not a rounding difference.
+#:
+#: ``FP8_CLAMP_MAX`` is 240 on Trn2, 448 on Trn3, and 448 on a bare CPU run
+#: with no runtime, so pure-CPU behaviour is unchanged.
+_FP8_ROW_MAX = FP8_CLAMP_MAX
 
 
 def _torch_rmsnorm_quant_row_impl(
@@ -131,8 +141,8 @@ def _torch_rmsnorm_quant_row_impl(
 
         x_norm = rsqrt(mean(x^2) + eps) * x
         x_norm *= gamma
-        row_scale = absmax(x_norm) / FP8_MAX
-        q = clamp(x_norm / row_scale, +/-FP8_MAX).to(fp8e4m3fn)
+        row_scale = absmax(x_norm) / FP8_CLAMP_MAX
+        q = clamp(x_norm / row_scale, +/-FP8_CLAMP_MAX).to(fp8e4m3fn)
         output = [q || scale_as_4_fp8_bytes]  (packed along last dim)
 
     Returns:
@@ -147,11 +157,11 @@ def _torch_rmsnorm_quant_row_impl(
 
     # Per-row absmax scaling
     row_absmax = x_norm.abs().amax(dim=-1, keepdim=True)
-    dequant_scale = row_absmax / _FP8_E4M3FN_MAX
+    dequant_scale = row_absmax / _FP8_ROW_MAX
     dequant_scale = torch.clamp(dequant_scale, min=1e-12)
     quant_scale = 1.0 / dequant_scale
 
-    quantized = (x_norm * quant_scale).clamp(-_FP8_E4M3FN_MAX, _FP8_E4M3FN_MAX)
+    quantized = (x_norm * quant_scale).clamp(-_FP8_ROW_MAX, _FP8_ROW_MAX)
     quantized = quantized.to(torch.float8_e4m3fn)
 
     # Pack: [data_H_bytes | scale_4_bytes] along last dim
