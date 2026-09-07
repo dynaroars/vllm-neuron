@@ -36,8 +36,8 @@ def completion(port, model, prompt, tokens):
                 "prompt": prompt,
                 "max_tokens": tokens,
                 "temperature": 0.0,
-                # The IDs are the comparison; text is only for the log.
-                "logprobs": 0,
+                # vLLM extension: the *integer* token IDs, not decoded strings.
+                "return_token_ids": True,
             }
         ).encode(),
         headers={"Content-Type": "application/json"},
@@ -46,12 +46,36 @@ def completion(port, model, prompt, tokens):
         return json.load(r)["choices"][0]
 
 
+class MissingTokenIds(RuntimeError):
+    pass
+
+
 def token_ids(choice):
-    """Prefer real token IDs; fall back to the token strings logprobs gives."""
-    lp = choice.get("logprobs") or {}
-    if lp.get("tokens"):
-        return list(lp["tokens"])
-    return [choice.get("text", "")]
+    """The integer token IDs, or refuse to compare.
+
+    An earlier revision preferred ``logprobs.tokens`` and fell back to the
+    whole completion text. Both are *decoded strings*, which is precisely what
+    this comparison is supposed to avoid: two different IDs can decode to the
+    same string, and the text fallback collapses a 16-token sequence into one
+    element, so a single-token divergence inside an otherwise identical
+    completion would compare equal. It reported "token equality" while
+    comparing neither tokens nor IDs.
+
+    So there is no fallback now. If the server does not return
+    ``token_ids``, the comparison is not being made and saying so is the only
+    honest option.
+    """
+    ids = choice.get("token_ids")
+    if not ids:
+        raise MissingTokenIds(
+            "the server returned no 'token_ids'. This comparison is only "
+            "meaningful on integer IDs -- decoded strings can hide a "
+            "divergence -- so it is refused rather than silently weakened. "
+            "Check that the server accepts the 'return_token_ids' extension."
+        )
+    if not all(isinstance(i, int) for i in ids):
+        raise MissingTokenIds(f"expected integer token IDs, got {ids[:4]!r}")
+    return list(ids)
 
 
 def collect(port, tokens):
@@ -60,8 +84,9 @@ def collect(port, tokens):
     out = {}
     for prompt in PROMPTS:
         choice = completion(port, model, prompt, tokens)
-        out[prompt] = {"ids": token_ids(choice), "text": choice.get("text", "")}
-        print(f"  {prompt!r:34} -> {choice.get('text', '')!r}")
+        ids = token_ids(choice)
+        out[prompt] = {"ids": ids, "text": choice.get("text", "")}
+        print(f"  {prompt!r:34} -> {len(ids)} ids {ids[:6]}...")
     return out
 
 
@@ -89,14 +114,33 @@ def main():
     with open(args.compare) as f:
         base = json.load(f)
 
+    # A baseline written by the earlier revision holds decoded strings, and
+    # comparing those against integer IDs would report every prompt as
+    # differing -- or, worse, a strings-vs-strings comparison would silently
+    # pass while proving less than it claims. Refuse it by name.
+    stale = [
+        p
+        for p, v in base.items()
+        if not all(isinstance(i, int) for i in v.get("ids", []))
+    ]
+    if stale:
+        print(
+            f"\nthe baseline in {args.compare} holds decoded strings, not "
+            "integer token IDs -- it was written before this script required "
+            "them. Re-record it against the PP=1 server."
+        )
+        return 2
+
     fails = []
     print()
     for prompt in PROMPTS:
         a, b = base.get(prompt, {}), got.get(prompt, {})
-        if a.get("ids") == b.get("ids"):
-            print(f"  MATCH    {prompt!r}")
+        if a.get("ids") and a.get("ids") == b.get("ids"):
+            print(f"  MATCH    {prompt!r}  ({len(b['ids'])} ids)")
         else:
             print(f"  DIFFER   {prompt!r}")
+            print(f"     baseline ids: {a.get('ids')}")
+            print(f"     this run ids: {b.get('ids')}")
             print(f"     baseline: {a.get('text')!r}")
             print(f"     this run: {b.get('text')!r}")
             fails.append(prompt)

@@ -75,6 +75,7 @@ def measure_stream(port, model, prompt, tokens):
                 "max_tokens": tokens,
                 "temperature": 0.0,
                 "stream": True,
+                "return_token_ids": True,
             }
         ).encode(),
         headers={"Content-Type": "application/json"},
@@ -83,13 +84,20 @@ def measure_stream(port, model, prompt, tokens):
     ttft = None
     stamps = []
     text = []
+    # Count the token IDs the server reports, not the streaming chunks. A
+    # chunk is not guaranteed to be one token -- an empty or multi-token chunk
+    # would silently scale the per-token figure -- so the two counts are
+    # compared and a mismatch is reported rather than divided through.
+    streamed_ids = 0
     with urllib.request.urlopen(req, timeout=900) as r:
         for raw in r:
             line = raw.decode().strip()
             if not line.startswith("data: ") or line == "data: [DONE]":
                 continue
             chunk = json.loads(line[6:])
-            piece = chunk["choices"][0].get("text", "")
+            choice = chunk["choices"][0]
+            piece = choice.get("text", "")
+            streamed_ids += len(choice.get("token_ids") or [])
             if piece:
                 now = time.perf_counter()
                 if ttft is None:
@@ -99,7 +107,7 @@ def measure_stream(port, model, prompt, tokens):
     decode = None
     if len(stamps) > 1:
         decode = (stamps[-1] - stamps[0]) / (len(stamps) - 1)
-    return "".join(text), ttft, decode, len(stamps)
+    return "".join(text), ttft, decode, len(stamps), streamed_ids
 
 
 def main():
@@ -148,13 +156,23 @@ def main():
         fails.append("nondeterministic")
 
     print("\n== latency ==")
-    streamed, ttft, decode, n = measure_stream(
+    streamed, ttft, decode, n_chunks, n_ids = measure_stream(
         args.port, model, args.prompt, args.tokens
     )
-    print(f"  streamed tokens : {n}")
+    print(f"  streaming chunks: {n_chunks}")
+    print(f"  token ids seen  : {n_ids}")
     print(f"  TTFT            : {ttft * 1000:.0f} ms" if ttft else "  TTFT: n/a")
-    if decode:
+    if n_ids and n_ids != n_chunks:
+        # One chunk was assumed to be one token by an earlier revision. Say so
+        # instead of dividing by the wrong denominator.
+        print(
+            f"  decode/token    : NOT REPORTED -- {n_chunks} chunks carried "
+            f"{n_ids} tokens, so per-chunk timing is not per-token timing"
+        )
+        fails.append("chunk-token-mismatch")
+    elif decode:
         print(f"  decode/token    : {decode * 1000:.1f} ms  ({1 / decode:.1f} tok/s)")
+        print(f"                    (verified: 1 token per chunk over {n_chunks})")
     else:
         print("  decode/token    : n/a (too few tokens)")
 
