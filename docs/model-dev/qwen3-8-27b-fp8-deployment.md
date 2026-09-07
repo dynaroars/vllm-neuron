@@ -5,11 +5,12 @@ hardware, and of the plan it was built against
 (`distributed_qwen3.8_plan.md`, which asked for TP=4 x PP=4 across four
 hosts).
 
-**The headline is that the plan's premise changed twice under measurement.**
-FP8 prefill was recorded as impossible on Trn2 and is not. And the TP=4
-topology the plan chose could not serve this model's attention at all --
-for a reason that has nothing to do with FP8, and that pipeline parallelism
-cannot fix.
+**The plan is implemented and running at its target topology** -- PP=4 x TP=4
+across four hosts, from the official FP8 checkpoint -- but two of its premises
+changed under measurement on the way there. FP8 prefill was recorded as
+impossible on Trn2 and is not. And the TP=4 shard width could not compile its
+attention at all, in either precision, until that was fixed -- so the 27B had
+never been servable at TP=4, which is the width every PP stage also holds.
 
 ## What now works
 
@@ -21,7 +22,8 @@ cannot fix.
 | Official block-scaled FP8 checkpoint | Loads. 400/400 quantized keys |
 | GatedDeltaNet under an FP8 checkpoint | Dequantized to BF16, exactly |
 | TP=4 on one host | Works, after the QKV chunking |
-| TP=4 x PP=4 across four hosts | Not implemented; see "What is left" |
+| Qwen3.5 pipeline stages | Implemented; PP=4 == PP=1 token-for-token |
+| TP=4 x PP=4 across four hosts | Works. Matches single-host output byte for byte |
 
 FP8 coverage is ~65.7% of the served weights: the MLP (61.6%) plus the QKV
 half of attention (~4%). GatedDeltaNet, the output projection, embeddings and
@@ -115,44 +117,87 @@ stays BF16, at a cost of ~1.9% of weights.
 
 ## Deviations from the plan, and why
 
-- **Single host, TP=4, not TP=4 x PP=4.** PP was chosen because TP=8 crosses
-  hosts and cross-host Neuron collectives are unavailable here. With FP8
-  working the model fits one host, so PP now buys throughput and capacity
-  rather than the ability to serve. It is also, per (2) above, not a way to
-  reach TP=4 -- every stage would still hold a 3584-wide QKV shard.
 - **No 2176-wide MLP partition split.** The plan asked for the TP=4 MLP shard
   to be split in two. Measured unnecessary: I=4352 compiles and matches. The
   `ceil(I/512) <= 8` heuristic that predicted otherwise does not describe the
   tiling CTE uses for a pre-quantized input.
 - **Output projection in BF16**, per (3). The plan asked for MLP *and*
-  full-attention weights.
+  full-attention weights; the QKV half is FP8, the o-proj cannot be.
+- **Every PP stage must own a full-attention layer.** Only full-attention
+  metadata carries the prefill/decode split, and a stage sees metadata for its
+  own layers alone. `full_attention_interval` is 4, so [16,16,16,16] gives
+  every stage four -- it constrains nothing real, and is checked at
+  construction rather than left to fail on the first forward.
+- **PP is no longer what makes this servable.** It was chosen because TP=8
+  crosses hosts; with the QKV width fixed, TP=4 works on one host too. Both
+  topologies are verified, and they produce identical output. PP buys capacity
+  and headroom rather than feasibility.
+
+Both topologies, measured, one concurrent request:
+
+| | one host, TP=4 | four hosts, PP=4 x TP=4 |
+|---|---|---|
+| TTFT | 1517 ms | 1394 ms |
+| decode | 181.9 ms/tok (5.5/s) | 248.8 ms/tok (4.0/s) |
+| cold start | 24 min 15 s | 15 min 14 s |
+| KV per stage | 16 tensors, 0.78 GiB | 4 tensors, 0.39 GiB |
+
+Decode is slower per token under PP because a single in-flight request walks
+four stages over TCP with nothing to fill the bubble; cold start is faster
+because each host compiles 16 layers instead of 64. Neither is a throughput
+measurement.
+
+## Pipeline parallelism, and how it was verified
+
+Qwen3.5 is partitioned the way GPT-OSS is: `layers` is a `ModuleDict` keyed by
+the **global** layer ID, the embedding lives on the first stage, the final norm
+and LM head on the last, the forward takes `hidden_states_in`, and an
+intermediate stage returns activations with no norm, no gather and no logits.
+
+Global IDs matter more here than for a uniform model. `layer_types[i]` decides
+whether layer i is full-attention or GatedDeltaNet, so a stage that renumbered
+from zero would build the wrong *kind* of layer and load attention weights
+into a recurrent one. Both cache groups are stage-filtered, and
+`bind_kv_cache` looks caches up by global ID for the same reason. The
+four-host run reports `4 tensor(s)` of paged KV per stage -- exactly the four
+full-attention layers in each 16-layer run, which is the cheapest available
+confirmation that the filtering put the caches where the layers are.
+
+Three levels of verification, because each catches what the others cannot:
+
+1. **In-process** (`test_qwen3_5_pipeline_stages.py`): stages built in one
+   process, weights copied across *by name* -- which only works because the
+   names are global -- and hidden states handed along as the transport would.
+   PP=4 and PP=2 both reproduce PP=1 to 1e-5.
+2. **Single host, on device**: the real 0.8B at PP=1 versus PP=4 over 24
+   layers, greedy, four prompts. Same token IDs.
+3. **Four hosts**: the same comparison across 10.0.7.18, 10.0.9.198,
+   10.0.10.222 and 10.0.2.18. Same token IDs; then the 27B FP8 at
+   PP=4 x TP=4, whose output matches the single-host TP=4 run byte for byte.
+
+Transport: zero device-barrier failures, world and pp process groups on gloo
+with no `neuron` backend near them, cross-stage traffic over TCP. That is what
+makes multi-host work at all -- naming `neuron` on the world group makes
+torch-neuronx run `_neuron_runtime_setup` over it immediately, and its barrier
+would span hosts and need the EFA/RDMA path this design bypasses. None of it is
+visible on one host, where every rank shares a loopback address and one core
+window, so a passing single-host run says nothing about a multi-host one.
+
+One integration gap had to be closed before any of this ran on a real
+checkpoint: pipeline parallelism read `hf_config.num_hidden_layers`, and every
+released Qwen3.5-family checkpoint is a multimodal wrapper that keeps the count
+under `text_config`. In `platform.py` that rejected every real checkpoint
+outright; in `neuron_worker` it was quieter and worse, since `None` there
+builds a stage descriptor for one layer.
 
 ## What is left
 
-**Pipeline parallelism for this family is not implemented.** The guard in
-`platform.py` rejects any architecture that is not `GptOssForCausalLM` and
-requires `quantization == "bf16"`, but relaxing it is not the work: `qwen3_5/`
-has no stage concept, and the partitioned form exists only in
-`gpt_oss/model_bf16.py`.
-
-The infrastructure is model-agnostic and reusable -- `PipelineStage` in
-`vllm_neuron/parallel/pipeline.py` already supports an explicit
-`[16, 16, 16, 16]` partition -- so the remaining work is a bounded
-restructuring of the Qwen model:
-
-- `layers` as a `ModuleDict` keyed by **global** layer id, with
-  `owned_layers()` in place of enumeration;
-- `embed_tokens`, `norm` and `lm_head` present only on the owning stage;
-- `hidden_states_in` on the forward, returning before the final norm and
-  logits on intermediate stages;
-- `get_kv_spec` and `bind_kv_cache` over owned layers only -- including
-  GatedDeltaNet's conv and recurrent state, which 48 of the 64 layers have
-  and which GPT-OSS has no equivalent of;
-- the branch's documented untranslated replica-group gap.
-
-It can be rehearsed on a single host at PP=4/TP=1 against
-`tools/qwen3_5/build_tiny_checkpoint.py`, which is how the plan's PP=1-vs-PP=4
-token-equality gate would be met without four instances.
-
-Before doing it, note that its motivation has changed: it is now a
-throughput and capacity feature, not the route to serving this model.
+- **Throughput.** Every number here is one concurrent request, which is the
+  acceptance configuration and not a benchmark. Measuring what PP is actually
+  *for* needs concurrency, and the decode figures above should not be read as
+  a comparison of the two topologies' capacity.
+- **The branch's documented untranslated replica-group gap.** It did not
+  surface as an error in these runs, but it is worth closing before relying
+  on this in anger.
+- Vision, MTP and long-context expansion remain out of scope, as the plan
+  states.
