@@ -67,6 +67,54 @@ pre-quantized input: I=4352 compiles and matches. Packed-ROW inputs now defer
 to the kernel, so the shard does **not** need splitting into two 2176-wide
 partitions.
 
+### The 27B's fused QKV did not fit SBUF at TP=4 -- in either precision
+
+Worth reading even though it is fixed, because three different things get
+blamed for it first.
+
+`NF.qkv_proj` at the 27B's TP=4 fused width of **3584** could not compile on
+Trn2:
+
+```
+[NCC_INKI016] Kernel validation exception: SBUF budget exceeded even after
+reducing weight buffers: sbuf_tile_space_non_buffered=229380, available=212984
+```
+
+3584 is `q_gate_size` 3072 plus two 256-wide KV blocks. The q half is doubled
+because `attn_output_gate: true` -- each head carries its gate alongside its
+query, so `q_gate_size = q_heads_per_rank * 2 * head_dim`.
+
+**What it is not**, each measured rather than assumed:
+
+- **Not FP8.** Byte-for-byte identical in BF16. FP8 neither causes nor worsens
+  it. This is also why "the 27B is servable at TP=4 in BF16" was wrong wherever
+  it was written down -- that was inferred from head-count divisibility (TP
+  must divide 24) and never run.
+- **Not the prefill bucket.** Identical at T=128, 256, 512, 1024 and 2048. A
+  run that compiles five buckets and dies on bucket *128* is this, not memory
+  pressure -- which is exactly how it first presented.
+- **Not an SBUF setting.** `use_auto_allocation`, `sbm_use_auto_alloc` and
+  `sbm_default_stack_alloc` all leave `available` at 212984; setting
+  `sbm_lower_bound`/`sbm_upper_bound` only lowers it.
+- **Not something pipeline parallelism fixes.** PP keeps TP=4 *per stage*, so
+  every stage's shard is still 3584. A TP=4 x PP=4 topology cannot serve the
+  full-attention layers however much else is fixed.
+
+Width sweep at H=5120, T=2048: 256, 512, 1536, 2048, 2560 and 3072 all compile
+in both precisions; 3584 does not. So TP=8 (2048) and TP=16 (1536) were always
+fine and TP=4 never was.
+
+**Fixed** by splitting the call at `q_gate_size` into the q+gate block and the
+KV block, both of which fit, and concatenating. That is exactly equivalent
+rather than an approximation: the halves are disjoint output columns of one
+matmul, this model uses `NF.qkv_proj` as a *pure* projection (QK-norm and RoPE
+are applied afterwards in `_project`, not fused into the kernel), and a ROW
+scale is per output channel so it slices with its columns. Only taken above
+`_MAX_FUSED_QKV_WIDTH`, so TP=8 still makes a single call.
+
+Reproduce the limit with `tools/qwen3_5/run_fp8_qkv_sbuf_probe.py`, which is
+trace-only and needs no device.
+
 ## Hardware-gated
 
 ### TP=16 is unreachable for this family
