@@ -680,7 +680,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         Matches upstream's ``mamba_get_block_table_tensor``.
         """
         meta = attn_metadata[f"layers.{self.layer_idx}.linear_attn"]
-        return meta["block_table_tensor"][:, 0].to(torch.long)
+        index = meta["block_table_tensor"][:, 0].to(torch.long)
+        # The runner remaps null block 0 to -1 for NKI DMA-skip readers.
+        # GDN uses torch index_copy_, which cannot scatter to that sentinel.
+        # Restore the allocator's reserved null page for dummy batch rows;
+        # live requests never own page 0. Other invalid indices still fail.
+        return torch.where(index == -1, 0, index)
 
     def valid_len(self, meta, rows_per_request: int) -> torch.Tensor:
         """``[B]`` real-token count per request row, defaulting to all real.

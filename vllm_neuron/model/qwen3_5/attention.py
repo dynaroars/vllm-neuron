@@ -284,3 +284,26 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     if n_rep == 1:
         return hidden_states
     return hidden_states.repeat_interleave(n_rep, dim=0)
+
+
+def cached_prefill_attention(query, key, value, positions, scale, query_tile=256):
+    """Causal attention to a fixed-size cache, with bounded query tiles.
+
+    Inputs are [heads, queries, dim], [heads, context, dim] and absolute
+    query positions. Cache slots after each query are masked, including unused
+    pages. Unlike the single-shot fallback this never forms a Q-by-Q matrix
+    for the entire prompt. Chunk boundaries do not change attention semantics.
+    """
+    key_positions = torch.arange(key.shape[1], device=query.device).view(1, 1, -1)
+    outputs = []
+    for start in range(0, query.shape[1], query_tile):
+        stop = min(start + query_tile, query.shape[1])
+        q = query[:, start:stop]
+        scores = torch.matmul(q, key.transpose(-1, -2)) * scale
+        masked = scores.masked_fill(
+            key_positions > positions[start:stop].view(1, -1, 1),
+            torch.finfo(scores.dtype).min,
+        )
+        probs = torch.softmax(masked.float(), dim=-1).to(value.dtype)
+        outputs.append(torch.matmul(probs, value))
+    return torch.cat(outputs, dim=1)

@@ -370,8 +370,8 @@ class Qwen3_5TextConfig:
         return getattr(torch, self.mamba_state_dtype)
 
     @property
-    def needs_single_shot_prefill(self) -> bool:
-        """True when head_dim rules out the segmented-attention kernel."""
+    def needs_tiled_cached_prefill(self) -> bool:
+        """True when cached prefill needs the bounded torch attention path."""
         return self.head_dim > MAX_KERNEL_HEAD_DIM
 
     # ------------------------------------------------------------------

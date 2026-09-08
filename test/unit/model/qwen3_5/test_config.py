@@ -87,10 +87,10 @@ def test_uses_mrope_mirrors_vllm_and_keys_off_the_raw_config():
     assert Qwen3_5TextConfig().uses_mrope is False
 
 
-def test_head_dim_256_forces_single_shot_prefill():
+def test_head_dim_256_needs_tiled_cached_prefill():
     """head_dim 256 exceeds the segmented-attention kernel's SBUF partition bound."""
-    assert Qwen3_5TextConfig().needs_single_shot_prefill is True
-    assert Qwen3_5TextConfig(head_dim=128).needs_single_shot_prefill is False
+    assert Qwen3_5TextConfig().needs_tiled_cached_prefill is True
+    assert Qwen3_5TextConfig(head_dim=128).needs_tiled_cached_prefill is False
 
 
 # ---------------------------------------------------------------------------

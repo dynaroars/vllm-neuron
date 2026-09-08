@@ -425,27 +425,38 @@ class Qwen3_5Attention(nn.Module):
 
         if self.world_size > 1:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
-        return self.forward_prefill(hidden_states, cos, sin, meta)
+        return self.forward_prefill(hidden_states, cos, sin, meta, positions)
 
-    def forward_prefill(self, hidden_states, cos, sin, meta):
+    def forward_prefill(self, hidden_states, cos, sin, meta, positions=None):
         hidden_states = hidden_states.to(self.dtype)
         query, key, value, gate = self._project(hidden_states, cos, sin)
 
         self._write_cache(key, value, meta["slot_mapping"], meta["block_size"])
 
-        # <-- MODEL-SPECIFIC: head_dim 256 makes segmented attention illegal;
-        # flash falls back to torch at this width rather than raising.
-        key_rep = key.repeat_interleave(self.num_kv_groups, dim=0)
-        value_rep = value.repeat_interleave(self.num_kv_groups, dim=0)
+        if meta.get("kv_segment_size", 0) > 0:
+            from .attention import cached_prefill_attention
 
-        attn_output = NF.flash_attention(
-            query.transpose(1, 2),
-            key_rep.transpose(1, 2),
-            value_rep,
-            scale=self.scaling,
-            tp_q=False,
-            tp_out=True,
-        )
+            if positions is None:
+                raise ValueError("cached prefill requires absolute positions")
+            if meta["block_table_tensor"].shape[0] != 1:
+                raise ValueError("cached prefill requires one request per batch")
+            cached_k, cached_v = self._gather_cache(meta["block_table_tensor"])
+            key_rep = cached_k[0].repeat_interleave(self.num_kv_groups, dim=0)
+            value_rep = cached_v[0].repeat_interleave(self.num_kv_groups, dim=0)
+            attn_output = cached_prefill_attention(
+                query, key_rep, value_rep, positions, self.scaling
+            ).transpose(1, 2)
+        else:
+            key_rep = key.repeat_interleave(self.num_kv_groups, dim=0)
+            value_rep = value.repeat_interleave(self.num_kv_groups, dim=0)
+            attn_output = NF.flash_attention(
+                query.transpose(1, 2),
+                key_rep.transpose(1, 2),
+                value_rep,
+                scale=self.scaling,
+                tp_q=False,
+                tp_out=True,
+            )
 
         # <-- MODEL-SPECIFIC: with tp_out=True the kernel returns head-major
         # [Nh, D, T]. qwen3 hands that straight to NF.o_proj, which accepts it

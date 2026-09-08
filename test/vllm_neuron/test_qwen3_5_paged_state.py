@@ -491,3 +491,26 @@ def test_a_fresh_sequence_is_masked_at_the_state_dtype():
 
     assert layer.conv_state_cache.dtype == torch.bfloat16
     assert layer.recurrent_state_cache.dtype == torch.bfloat16
+
+
+def test_decode_padding_sentinel_writes_only_reserved_null_state():
+    config = _config()
+    layer = _layer(config)
+    single = _layer(config)
+    torch.manual_seed(11)
+    prompt = torch.randn(7,config.hidden_size)
+    token = torch.randn(1,config.hidden_size)
+    with torch.no_grad():
+        for m in (layer,single):
+            m.forward_paged(prompt,_metadata([2]),is_decode=False)
+        expected=single.forward_paged(token,_metadata([2],7),is_decode=True)
+        meta=_metadata([2]+[-1]*7)
+        meta['layers.0.linear_attn']['cached_seq_len']=torch.tensor([[7]]+[[0]]*7,dtype=torch.int32)
+        meta['layers.0.linear_attn']['num_valid_tokens']=torch.tensor([1]+[0]*7,dtype=torch.int32)
+        actual=layer.forward_paged(torch.cat([token,torch.zeros(7,config.hidden_size)]),meta,is_decode=True)
+    torch.testing.assert_close(actual[:1],expected,**ALGEBRAIC)
+    torch.testing.assert_close(layer.recurrent_state_cache[2],single.recurrent_state_cache[2],**ALGEBRAIC)
+    # Dummy requests must not mutate another live or unused request page.
+    for slot in (1,3):
+        assert torch.count_nonzero(layer.conv_state_cache[slot])==0
+        assert torch.count_nonzero(layer.recurrent_state_cache[slot])==0

@@ -449,3 +449,44 @@ class TestStageOwnershipOfParameters:
         assert model._stage_owns_parameter("model.layers.2.mlp.gate_proj_weight")
         assert not model._stage_owns_parameter("model.layers.0.mlp.gate_proj_weight")
         assert not model._stage_owns_parameter("lm_head.weight")
+
+
+def test_cached_prefill_preserves_whole_hybrid_model_and_decode():
+    """Exercise real cache writes, GDN carry and RoPE across padded chunks."""
+    config = _config()
+    config.head_dim = 256
+    torch.manual_seed(19)
+    ids = torch.randint(0, config.vocab_size, (81,))
+    whole = _init_weights(Qwen3_5TextForCausalLM(config).eval().float())
+    chunked = _init_weights(Qwen3_5TextForCausalLM(config).eval().float())
+    whole.bind_kv_cache(_caches(config))
+    chunked.bind_kv_cache(_caches(config))
+    with torch.no_grad():
+        expected, _ = whole.model(ids[:80], torch.arange(80), attn_metadata=_metadata(config,80))
+        pieces=[]
+        for start in range(0,80,32):
+            count=min(32,80-start)
+            input_ids=torch.cat([ids[start:start+count],torch.zeros(32-count,dtype=torch.long)])
+            positions=torch.cat([torch.arange(start,start+count),torch.zeros(32-count,dtype=torch.long)])
+            metadata=_metadata(config,32)
+            for name,meta in metadata.items():
+                meta['cached_seq_len']=torch.tensor([[start]],dtype=torch.int32)
+                meta['num_valid_tokens']=torch.tensor([count],dtype=torch.int32)
+                if name.endswith('self_attn'):
+                    meta['kv_segment_size']=32
+                    meta['block_table_tensor']=torch.arange(6,dtype=torch.int32).view(1,-1)
+                    meta['slot_mapping']=torch.cat([torch.arange(start,start+count),torch.full((32-count,),-1,dtype=torch.long)])
+            output,_=chunked.model(input_ids,positions,attn_metadata=metadata)
+            pieces.append(output[:count])
+        torch.testing.assert_close(torch.cat(pieces),expected,rtol=1e-5,atol=1e-5)
+        outputs=[]
+        for model in (whole,chunked):
+            metadata=_metadata(config,1)
+            for name,meta in metadata.items():
+                meta['cached_seq_len']=torch.tensor([[80]],dtype=torch.int32)
+                if name.endswith('self_attn'):
+                    meta['block_table_tensor']=torch.arange(6,dtype=torch.int32).view(1,-1)
+                    meta['slot_mapping']=torch.tensor([80])
+            output,_=model.model(ids[80:],torch.tensor([80]),attn_metadata=metadata)
+            outputs.append(output)
+        torch.testing.assert_close(*outputs,rtol=1e-5,atol=1e-5)
