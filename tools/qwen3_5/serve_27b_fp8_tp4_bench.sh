@@ -1,0 +1,78 @@
+#!/bin/bash
+# Serve Qwen3.8-27B FP8 on one trn2.3xlarge at TP=4, PP=1, sized for a
+# throughput benchmark rather than for the single-request acceptance run.
+#
+#   ./serve_27b_fp8_tp4_bench.sh [port]
+#
+# This differs from serve_27b_fp8_tp4.sh only in capacity: that script pins
+# max_num_seqs=1 and a 2048-token context because it exists to prove the
+# topology works. A throughput number measured at one concurrent request is
+# not a throughput number, so this one admits a batch of 8 and a 4096-token
+# context, which is what the concurrency sweep in benchmark_throughput.py
+# needs in order to keep the decode graph busy.
+#
+# The load-bearing environment is identical and is explained at length in
+# serve_27b_fp8_tp4.sh: PATH carries neuronx-cc, NEURON_CC_FLAGS carries the
+# hlo2tensorizer e4m3fn entry cast, PYTHONPATH pins this checkout over the
+# editable install, and VLLM_NEURON_ENABLE_QWEN3_5 opens the registry gate.
+set -euo pipefail
+
+PORT=${1:-8300}
+MODEL=${MODEL:-/mnt/s3/fs2/weights/Qwen3.8-27B-FP8}
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+VENV=/home/ubuntu/.venv-torch-neuronx-dev
+LOG=${LOG:-/mnt/s3/fs2/data/qwen38-tp4-pp1-bench/serve.log}
+
+export PATH="$VENV/bin:$PATH"
+export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
+export NEURON_SKIP_EFA_AFFINITY=1
+export VLLM_NEURON_ENABLE_QWEN3_5=1
+export NEURON_CC_FLAGS="--internal-hlo2tensorizer-options=--experimental-unsafe-fp8e4m3fn-as-fp8e4m3${NEURON_CC_FLAGS:+ $NEURON_CC_FLAGS}"
+# A 4096-token prefill graph for a 27B can take well over 20 minutes. Native's
+# default cache-lock timeout would expire mid-compile, be treated as a stale
+# lock, and start duplicate compilations on the other three TP ranks.
+export TORCH_NEURONX_NEFF_CACHE_LOCK_TIMEOUT=${TORCH_NEURONX_NEFF_CACHE_LOCK_TIMEOUT:-7200}
+
+mkdir -p "$(dirname "$LOG")"
+echo "model=$MODEL repo=$REPO tp=4 pp=1 port=$PORT -> $LOG"
+
+# One prefill bucket and one batch bucket. Left to itself the runner compiles
+# a ladder of five, and every extra NEFF competes for the same HBM the weights
+# and the KV pool already hold -- which is how a 27B at TP=4 fails to *load*
+# its smallest graph with NRT_RESOURCE rather than failing to compile.
+NEURON_CONFIG='{"neuron_config":{
+  "quantization":"fp8",
+  "on_device_sampling_config":null,
+  "num_batched_tokens_buckets":[4096],
+  "num_seqs_buckets":[8]
+}}'
+
+# 72 blocks. Do NOT compute this as max_num_seqs x max_model_len / block_size:
+# that arithmetic assumes a flat KV pool and this model does not have one. It
+# is hybrid -- 16 full-attention layers plus 48 GDN layers -- so vLLM unifies
+# the pages into four groups with per-group block sizes [4096, 4096, 4096, 800]
+# and a single request addresses [1, 1, 1, 6] = 9 blocks, not 128. Eight
+# sequences therefore address 72, and the runner says so in a warning.
+#
+# The excess is not merely wasted, it is fatal: every block is allocated on all
+# 16 pools, so an override of 1024 reserved a 12.50 GiB KV pool out of the
+# 14.71 GiB left after weights and the first graph load then died with
+# "Failed to allocate DEVICE memory (838860800 bytes) ... ret=-12".
+#
+# --gpu-memory-utilization *reserves* on Neuron rather than capping: FP8
+# weights are ~9 GiB of each core's 24, and 16 full-attention layers x 32768
+# tokens x 1 KiB/token is another ~0.5 GiB, so 0.5 covers both with ~12 GiB
+# left for the graphs.
+exec vllm serve "$MODEL" \
+  -tp 4 \
+  --port "$PORT" \
+  --max-model-len 4096 \
+  --max-num-seqs 8 \
+  --max-num-batched-tokens 4096 \
+  --block-size 32 \
+  --num-gpu-blocks-override 72 \
+  --gpu-memory-utilization 0.5 \
+  --no-async-scheduling \
+  --no-enable-prefix-caching \
+  --additional-config "$NEURON_CONFIG" \
+  2>&1 | tee "$LOG"
