@@ -1456,7 +1456,25 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             capture = getattr(
                 self.model, "enable_speculative_state_capture", None
             )
-            if capture is not None:
+            # An escape hatch for bisecting a device failure, and nothing
+            # more. With the capture off, speculation on a hybrid model is
+            # *incorrect*: the recurrent layers keep the state for every
+            # candidate token including the rejected ones, and the output
+            # stays fluent while diverging from what ordinary decoding would
+            # produce. So it warns loudly rather than being a tuning knob.
+            capture_disabled = os.environ.get(
+                "VLLM_NEURON_UNSAFE_DISABLE_SPEC_STATE_CAPTURE"
+            ) == "1"
+            if capture is not None and capture_disabled:
+                logger.warning(
+                    "VLLM_NEURON_UNSAFE_DISABLE_SPEC_STATE_CAPTURE=1: "
+                    "per-prefix recurrent state will NOT be retained, so "
+                    "rejected speculative tokens stay folded into this "
+                    "model's recurrent state. Output will diverge from "
+                    "non-speculative decoding with no error. For isolating a "
+                    "device failure only -- never for serving."
+                )
+            elif capture is not None:
                 capture(True)
                 logger.info(
                     "Target will retain per-prefix recurrent state so "
