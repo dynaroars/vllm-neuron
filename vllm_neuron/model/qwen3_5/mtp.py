@@ -423,19 +423,36 @@ class Qwen3_5MTPForCausalLM(nn.Module):
         self.model = Qwen3_5MultiTokenPredictor(config, self.policy)
         self.layer_idx = self.model.layer_idx
 
-        on_device_sampling_config = (
-            config.neuron_config.on_device_sampling_config
-            if config.neuron_config is not None
-            else None
-        )
-        self.on_device_sampling = on_device_sampling_config is not None
-
+        # The head **gathers**, and the greedy pick is a plain local argmax.
+        #
+        # The alternative -- shard the vocabulary and let `Sampler` do a
+        # distributed argmax -- is what a draft normally does, and it does not
+        # trace here. `sample(all_greedy=True)` calls `distributed_argmax`,
+        # whose gather is `all_gather_tensor(local_value, gather_dim=-1)`, and
+        # with one request the tensor being gathered is `[1, 1]`; Dynamo then
+        # fails fake-tensor propagation inside torch's own
+        # `_maybe_view_chunk_cat`:
+        #
+        #   RuntimeError: shape '[1, 4, 4, 1]' is invalid for input of size 4
+        #
+        # `nn/cpl.py` already carries an `allow_in_graph` workaround for that
+        # helper being dynamo-skipped, so this is a known-fragile spot rather
+        # than a surprise; the batch-of-one shape is simply past what the
+        # workaround covers.
+        #
+        # Gathering the logits instead removes the collective from the draft
+        # altogether and costs almost nothing at these shapes: one all-gather
+        # of `[bs, vocab]` (about 1 MB at bs=1) against the two collectives
+        # the distributed argmax would run. `torch.argmax` on the result is
+        # fine -- `distributed_argmax` finishes with `torch.argmax` itself, so
+        # the op lowers; an earlier revision of this comment blamed
+        # `@AwsNeuronArgMax` for an `NCC_EMOD023`, which was wrong.
         self.lm_head = neuron_nn.ColumnParallelLinear(
             config.hidden_size,
             config.vocab_size,
             bias=False,
             dtype=config.torch_dtype,
-            gather_output=not self.on_device_sampling,
+            gather_output=True,
             tp_group=tp.device_group,
         )
         set_weight_loader(
@@ -447,35 +464,6 @@ class Qwen3_5MTPForCausalLM(nn.Module):
                 is_storage_transposed=False,
             ),
         )
-
-        if self.on_device_sampling:
-            from vllm_neuron.nn.sampler import Sampler
-
-            # Refuse now if the greedy pick would fall back to `torch.argmax`.
-            #
-            # `sample(all_greedy=True)` uses `distributed_argmax` -- a kernel
-            # that lowers -- only when a process group is available
-            # (`_can_use_distributed_argmax`), and plain `torch.argmax`
-            # otherwise. The fallback emits `@AwsNeuronArgMax`, which the HLO
-            # converter rejects, so the run dies mid-compile with
-            # `[NCC_EMOD023] Not all StableHLO ops are supported in HLO` and
-            # nothing pointing at sampling. Better to say it here.
-            #
-            # This is why the draft is a TP>1 story on device: at TP=1 there
-            # is no group to distribute the argmax over.
-            if tp.device_group is None:
-                raise ValueError(
-                    "Qwen3.5 MTP needs a tensor-parallel process group to "
-                    "sample the draft on device: the greedy pick falls back "
-                    "to torch.argmax without one, and that lowers to "
-                    "@AwsNeuronArgMax, which neuronx-cc cannot convert to "
-                    "HLO ([NCC_EMOD023]) -- a failure that surfaces minutes "
-                    "into compilation with no mention of sampling. Serve the "
-                    "draft at tensor_parallel_size > 1."
-                )
-            self.sampler = Sampler(
-                on_device_sampling_config, process_group=tp.device_group
-            )
 
         self._install_norm_loaders()
 
@@ -553,21 +541,15 @@ class Qwen3_5MTPForCausalLM(nn.Module):
     # -- sampling ----------------------------------------------------------
 
     def _sample_draft_token(self, logits: torch.Tensor) -> torch.Tensor:
-        """The draft's greedy pick.
+        """The draft's greedy pick, from whole-vocabulary logits.
 
-        Two implementations, and the choice is not a preference. ``Sampler``
-        reaches the answer through topk and **lowers**; ``torch.argmax``
-        becomes an ``@AwsNeuronArgMax`` custom call that the HLO converter
-        rejects, taking the whole module with it
-        (``[NCC_EMOD023] Not all StableHLO ops are supported in HLO``).
+        Greedy is the method rather than a simplification: the target is the
+        arbiter of every token that gets emitted and the draft only proposes,
+        which is why upstream forces greedy drafting too.
 
-        So the argmax branch is for CPU only -- unit tests and the checkpoint
-        gate, which have no TP process group to build a ``Sampler`` with.
-        ``MTPProposer`` always requests on-device sampling for the device
-        path, precisely so this branch is never traced.
+        One implementation, deliberately. See ``__init__`` for why the head
+        gathers instead of letting a distributed argmax run.
         """
-        if self.on_device_sampling:
-            return self.sampler(logits).to(torch.int32)
         return torch.argmax(logits, dim=-1).to(torch.int32)
 
     # -- the propose loop --------------------------------------------------
