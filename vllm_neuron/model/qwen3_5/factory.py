@@ -200,6 +200,53 @@ class Qwen3_5ForCausalLM(nn.Module):
         tp_degree = cls._tp_degree()
         resolve_sharding(config, tp_degree)
 
+        # Automatic prefix caching is refused, and the reason is correctness
+        # rather than performance.
+        #
+        # A prefix hit hands the model a request whose first N tokens are
+        # already computed: `num_computed_tokens > 0`, those tokens not
+        # re-presented as input. For the full-attention layers that works --
+        # the shared KV is in the block table and `cached_prefill_attention`
+        # reads it. For the GatedDeltaNet layers it does not. Their state is
+        # per *request*, one page spanning `max_model_len`
+        # (`Qwen3_5GatedDeltaNet.state_index`), and `cached_seq_len > 0` is
+        # what tells `forward_paged` to *keep* the page it was given rather
+        # than zero it. A request that inherits someone else's prefix owns a
+        # different page, which was never advanced over that prefix -- so it
+        # resumes the recurrence from stale or zero state while attention
+        # correctly sees the shared context.
+        #
+        # Nothing raises when that happens. The layer kinds simply disagree
+        # about how much history exists, and the model emits fluent output
+        # conditioned on a prefix half of it never saw.
+        #
+        # Fixing it means vLLM's `mamba_cache_mode="align"` state pages, so a
+        # recurrent snapshot can be shared and copied at a page boundary the
+        # way KV blocks are. That is real work, and on this hardware it is
+        # unlikely to pay for itself: a single Trainium2 device with 4 cores
+        # and 96 GB leaves a small block pool, so there is little room to
+        # retain prefixes long enough to hit them. Refusing is therefore the
+        # honest state, not a placeholder -- and it is a startup error rather
+        # than a warning because the failure it prevents is silent.
+        #
+        # Chunked prefill is unaffected and still supported: a chunk's prior
+        # context is *its own* request's, so the state page it resumes from is
+        # the one that wrote it.
+        if config.prefix_caching:
+            raise ValueError(
+                "Qwen3.5 does not support automatic prefix caching. A prefix "
+                "hit shares full-attention KV between requests but not the "
+                "GatedDeltaNet recurrent state, which is per request and "
+                "cannot yet be shared at a page boundary "
+                "(mamba_cache_mode='align' is not implemented). The layer "
+                "kinds would then disagree about how much history exists and "
+                "the model would emit fluent output conditioned on a prefix "
+                "most of it never saw, with no error. Serve with "
+                "'--no-enable-prefix-caching'. Chunked prefill "
+                "(max_num_batched_tokens < max_model_len) is supported and "
+                "unaffected."
+            )
+
         # Read the segment buckets off the argument rather than off
         # ``config.neuron_config``. They are the same object in the real path
         # -- ``from_configs`` attaches it -- but ``_validate_config`` is also
@@ -209,15 +256,12 @@ class Qwen3_5ForCausalLM(nn.Module):
         segmented = bool(
             neuron_config is not None and neuron_config.kv_segment_size_buckets
         )
-        if segmented or config.prefix_caching:
+        if segmented:
             logger.info(
-                "Qwen3.5 prefill reads the KV cache (segmented prefill=%s, "
-                "prefix caching=%s): attention gathers the whole addressable "
-                "context and masks by absolute position, in bounded query "
-                "tiles at head_dim=%d. The recurrence consumes one prefill "
-                "bucket at a time.",
-                segmented,
-                bool(config.prefix_caching),
+                "Qwen3.5 chunked prefill is on: attention gathers the whole "
+                "addressable context and masks by absolute position, in "
+                "bounded query tiles at head_dim=%d. The recurrence consumes "
+                "one prefill bucket at a time.",
                 config.head_dim,
             )
 

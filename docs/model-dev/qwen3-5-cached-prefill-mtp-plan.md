@@ -51,14 +51,20 @@ throughput optimization and any output difference is a bug.
   `_trailing_window` ends the conv window at the last real token and
   `mask_padding` zeroes both `beta` and `g`. The chunk-invariance tests cover
   the combination.
-- [ ] 1.3 Implement prefix caching with vLLM's `mamba_cache_mode="align"`
-  semantics. Replace the fixed "one state page spanning `max_model_len`"
-  assumption with aligned state pages plus explicit source/destination state
-  indices.
-- [ ] 1.4 Reuse a prefix only at a boundary where full-attention KV *and*
-  every recurrent-layer snapshot are available. Copy shared snapshots into
-  writable request state before continuation; handle eviction, preemption,
-  cancellation and request-slot reuse.
+- [!] 1.3 Aligned (`mamba_cache_mode="align"`) state pages -- **dropped on
+  request**, and prefix caching is now refused at startup instead.
+  The investigation that led there is worth keeping: prefix caching is not
+  merely unhelpful for this model today, it is *wrong*. `cached_seq_len > 0`
+  is what tells `forward_paged` to keep the state page it was handed, so a
+  request inheriting another's prefix resumes the recurrence from a page never
+  advanced over that prefix, while attention correctly reads the shared KV.
+  16 of the 27B's 64 layers then see the whole prefix and the other 48 behave
+  as though the sequence just started, with nothing raised.
+  On this hardware (one Trainium2 device, 4 cores, 96 GB) the block pool is
+  small enough that retaining prefixes would rarely pay for the work anyway.
+- [!] 1.4 Prefix reuse at a snapshot boundary -- **dropped with 1.3**.
+  Nothing can share a snapshot while 1.3 is unimplemented, so eviction,
+  preemption, cancellation and slot reuse of shared state have no subject.
 - [x] 1.5 Keep the existing scheduler contract: one prefill request per
   batch, decode batches scheduled separately. Mixed prefill/decode batches
   are out of scope.
@@ -139,9 +145,9 @@ throughput optimization and any output difference is a bug.
   `emits_on_device_rejection=False` routes the verdict through the runner's
   host-side `RejectionSampler` and fixes the target's output arity
   accordingly.
-- [ ] 2.9 Support MTP together with aligned prefix caching: resume or
-  reconstruct draft context from the valid shared prefix, recomputing the
-  boundary token needed to obtain its target hidden state.
+- [!] 2.9 MTP together with aligned prefix caching -- **unreachable**, since
+  prefix caching is refused at startup (1.3). Not a configuration a user can
+  construct.
 
 ## 3. Validation and acceptance
 
@@ -208,8 +214,11 @@ Reviewable commits, in order:
 
 Defaults and interpretations:
 
-- Cross-request prefix reuse is included -- it is the default reading of
-  "cached prefill".
+- Cross-request prefix reuse was included as the default reading of "cached
+  prefill", then **dropped on request** and replaced by an explicit startup
+  refusal -- see 1.3 for why it is a correctness matter and not only a
+  performance one. "Cached prefill" now means chunked prefill: a request
+  resuming from its *own* prior chunks, which is supported and tested.
 - Support aligned caching only; reject `mamba_cache_mode="all"` with MTP,
   matching the installed upstream restriction.
 - MTP stays opt-in; ordinary decoding remains available without allocating
@@ -264,6 +273,12 @@ Entries appended as work lands; newest last.
   code seams; findings above.
 - 2026-09-09: scope narrowed on request -- EAGLE3 dropped entirely,
   validation restated as MTP vs no-MTP comparison.
+- 2026-09-09: prefix caching **refused at startup** on request. Looking for
+  the reason to write down turned up a correctness bug rather than a missing
+  optimization: the two layer kinds disagree about how much history a prefix
+  hit carries, silently. Chunked prefill is unaffected and the refusal message
+  says so, because "prefix caching unsupported" otherwise reads as "long
+  prompts do not work".
 - 2026-09-09: **commit 3 (MTP model and loading) landed.** The predictor
   reuses `Qwen3_5DecoderLayer` unchanged -- `mtp.layers.0` is shape-identical
   to a target full-attention layer -- so what is new is the fusion, the

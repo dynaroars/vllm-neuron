@@ -194,6 +194,55 @@ scale is per output channel so it slices with its columns. Only taken above
 Reproduce the limit with `tools/qwen3_5/run_fp8_qkv_sbuf_probe.py`, which is
 trace-only and needs no device.
 
+## Refused at startup
+
+Configurations this backend rejects rather than half-supports, because each
+one's failure mode is wrong output rather than an error.
+
+### Automatic prefix caching is refused
+
+Not a gap to fill opportunistically -- a **startup error**, because the failure
+it prevents is silent.
+
+A prefix hit hands the model a request whose first N tokens are already
+computed: `num_computed_tokens > 0`, and those tokens are *not* re-presented as
+input. The full-attention layers handle that correctly -- the shared KV is in
+the block table and `cached_prefill_attention` reads it (see "Chunked prefill"
+under Resolved). The GatedDeltaNet layers do not, and cannot yet. Their state
+is per **request**: one page spanning `max_model_len`
+(`Qwen3_5GatedDeltaNet.state_index`), and `cached_seq_len > 0` is precisely
+what tells `forward_paged` to *keep* the page it was handed rather than zero
+it. A request inheriting someone else's prefix owns a different page, never
+advanced over that prefix, so it resumes the recurrence from stale or zero
+state while attention correctly sees the full shared context.
+
+**The two layer kinds then disagree about how much history exists, and nothing
+raises.** 16 of the 27B's 64 layers attend to the whole prefix; the other 48
+behave as though the sequence just started. The result is fluent output
+conditioned on a prefix most of the model never saw -- the same class of
+failure as the selection bug above, and equally undetectable from the output.
+
+What would fix it is vLLM's `mamba_cache_mode="align"` state pages, so a
+recurrent snapshot can be shared and copied at a page boundary the way KV
+blocks are, plus the eviction/preemption/cancellation lifecycle around them.
+That is real work, and **on this hardware it is unlikely to repay it**: a
+single Trainium2 device with 4 cores and 96 GB leaves a small block pool, so
+there is little room to retain a prefix long enough to hit it. The measured KV
+sizing on this host is a reminder of the scale involved -- a hybrid request
+addresses 9 blocks, not 128, and asking for 1024 blocks instead of 72 reserved
+12.50 GiB of 14.71 GiB free and killed the graph load
+(`qwen3-8-27b-fp8-tp4-pp1-benchmark.md`).
+
+Serve with `--no-enable-prefix-caching`. Note this is *unrelated to chunked
+prefill*, which is supported: a chunk's prior context belongs to its own
+request, so the state page it resumes from is the one that wrote it. The
+refusal message says so, because "prefix caching is unsupported" otherwise
+reads as "long prompts do not work".
+
+For reference, upstream's `Qwen3_5MTP` refuses `mamba_cache_mode="all"`
+outright even where align *is* implemented, so a future implementation here
+should support align only.
+
 ## Hardware-gated
 
 ### TP=16 is unreachable for this family
@@ -225,21 +274,12 @@ verdict is known, and the accepted-prefix state selection above has to run
 before the next forward reads the state. That ordering is implemented and
 tested for synchronous scheduling only. Serve with `--no-async-scheduling`.
 
+Prefix caching is refused outright (see below), so MTP-with-prefix-caching is
+not a configuration that can be reached at all.
+
 Also not done: masking rejected KV positions and realigning the *draft's* own
 KV history. The target's paged cache does not need it (the causal mask hides a
 rejected slot until it is overwritten); whether the draft's does is untested.
-
-### Cross-request prefix state pages are not aligned
-
-Prefix *caching* works for the full-attention KV, and a prefill that resumes
-from `num_computed_tokens > 0` is correct (above). What is not implemented is
-vLLM's `mamba_cache_mode="align"` page layout for the **recurrent** state:
-`Qwen3_5GatedDeltaNet.state_index` still assumes one state page per request
-spanning `max_model_len`, so a recurrent snapshot cannot be shared between two
-requests that share a prefix. Divergent continuations therefore replay the
-prefix rather than copying a snapshot, and eviction, preemption and
-cancellation of shared state are untested. Upstream's `Qwen3_5MTP` refuses
-`mamba_cache_mode="all"` outright, and so should any implementation here.
 
 ### GatedDeltaNet layers are never quantized
 

@@ -7,6 +7,10 @@ and masks by absolute position. Handed prior context, the first is not slower
 or approximate -- it is wrong, and wrong without any symptom, because attending
 to a suffix of a prompt still produces fluent text.
 
+Only chunked prefill reaches this today: prefix caching is refused at startup
+for an unrelated reason (the recurrent state cannot be shared between
+requests). The predicate still accounts for both, and the test below says why.
+
 So the choice is tested as a *decision*, separately from
 ``test_qwen3_5_cached_prefill.py``, which tests that the cached kernel computes
 the right numbers once chosen.
@@ -42,17 +46,25 @@ def test_chunked_prefill_selects_the_cached_path():
     assert _config(segment_buckets=[2048]).has_cached_prefill_context is True
 
 
-def test_prefix_caching_selects_the_cached_path_on_its_own():
-    """The case the indirect condition missed.
+def test_prefix_caching_would_select_the_cached_path_if_it_were_allowed():
+    """An invariant kept deliberately past the point of being reachable.
 
-    A prefix hit starts the request at ``num_computed_tokens > 0``. Those
-    tokens are in the cache and are *not* re-presented as input, so a prefill
-    that does not read the cache never sees them -- and nothing raises.
+    The factory now **refuses** prefix caching outright -- a prefix hit shares
+    full-attention KV between requests but not the per-request GatedDeltaNet
+    state, so the layer kinds would disagree about how much history exists
+    (see ``test_factory.py::test_prefix_caching_is_refused_at_startup``).
+
+    This property is kept answering "yes" anyway, because the refusal is a
+    policy about a feature that is not yet safe while the property is a
+    correctness statement about what attention must read. If the policy is
+    lifted once aligned state pages exist, attention is already right rather
+    than silently attending to a fraction of the prompt.
     """
     assert _config(prefix_caching=True).has_cached_prefill_context is True
 
 
 def test_either_feature_is_sufficient_and_neither_is_necessary():
+    """Holds for the property regardless of which features are *permitted*."""
     for prefix_caching in (False, True):
         for buckets in (None, [], [1024]):
             expected = prefix_caching or bool(buckets)

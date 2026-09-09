@@ -390,22 +390,28 @@ class Qwen3_5TextConfig:
         attention has to read the cache for **either** of them:
 
         * **segmented (chunked) prefill** -- chunk *n* attends to chunks
-          ``0..n-1``, which live only in the cache;
+          ``0..n-1``, which live only in the cache. This is the reachable
+          case, and the one that matters;
         * **automatic prefix caching** -- a prefix hit starts the request at
           ``num_computed_tokens > 0`` with those tokens already cached and
           *not* re-presented as input.
 
-        Selecting the cached path on ``kv_segment_size`` alone happens to cover
-        both today, but only by a chain of coincidence: this runner refuses APC
-        unless segmented prefill is also on
-        (``neuron_model_runner.py`` -- "Automatic Prefix Caching (APC) requires
-        segmented prefill"), so APC currently implies a non-zero segment size.
-        That is someone else's validation rule, one release away from being
-        relaxed, and the failure mode if it is relaxed is not an exception: it
-        is ``forward_prefill`` running flash attention over the new tokens
-        only, attending to a fraction of the prompt and returning fluent,
-        confident, wrong output. So the condition is stated directly instead of
-        inferred.
+        The second term is deliberately retained even though the factory now
+        **refuses** prefix caching outright (see ``_validate_config``: the
+        GatedDeltaNet state is per request and cannot be shared at a page
+        boundary, so the layer kinds would disagree about how much history
+        exists). The refusal is a *policy* decision about a feature that is
+        not yet safe; this property is a *correctness* invariant about what
+        attention must read. Keeping them separate means that if the policy is
+        ever lifted -- once aligned state pages exist -- attention is already
+        right, rather than silently attending to a fraction of the prompt
+        while someone hunts for the reason the output drifted.
+
+        Selecting the cached path on ``kv_segment_size`` alone would be
+        inference rather than statement: it happens to cover chunking, and
+        covered prefix caching only because this runner refuses APC unless
+        segmented prefill is also on. That is someone else's validation rule,
+        and the failure mode if it changes is not an exception.
 
         A **static** property, resolved once at construction, never a tensor
         predicate. The cached path is a superset of the single-shot one -- it

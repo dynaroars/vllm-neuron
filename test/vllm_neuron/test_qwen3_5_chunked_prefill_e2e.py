@@ -40,12 +40,21 @@ from test_qwen3_5_model_parity import (  # noqa: E402
 def _cached_config(**overrides):
     """A config whose attention reads the KV cache on prefill.
 
-    ``prefix_caching`` is the engine-level half of
-    ``has_cached_prefill_context``; setting it here is what the factory does
-    after reading ``cache_config.enable_prefix_caching``.
+    Selected the way production selects it: a non-empty
+    ``kv_segment_size_buckets``, which the engine fills in whenever
+    ``max_num_batched_tokens < max_model_len``. That is the *only* supported
+    route now -- prefix caching also satisfies
+    ``has_cached_prefill_context`` but is refused at startup, because a prefix
+    hit cannot share the per-request GatedDeltaNet state.
     """
+    from vllm_neuron.model.neuron_config import NeuronConfig
+
     config = _config()
-    config.prefix_caching = True
+    # on_device_sampling_config must be None: building a Sampler needs a
+    # live TP process group, which a CPU unit test does not have.
+    config.neuron_config = NeuronConfig(
+        kv_segment_size_buckets=[2048], on_device_sampling_config=None
+    )
     for name, value in overrides.items():
         setattr(config, name, value)
     return config

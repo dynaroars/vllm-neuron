@@ -241,7 +241,7 @@ def test_accepts_bounded_cached_prefill_at_head_dim_256(caplog):
             Qwen3_5TextConfig(), _NeuronConfigStub(kv_segment_size_buckets=[2048])
         )
     assert "bounded query tiles" in caplog.text
-    assert "segmented prefill=True" in caplog.text
+    assert "chunked prefill is on" in caplog.text
 
 
 def test_single_shot_prefill_is_accepted_when_no_segment_buckets_are_set():
@@ -252,20 +252,58 @@ def test_single_shot_prefill_is_accepted_when_no_segment_buckets_are_set():
         )
 
 
-def test_prefix_caching_alone_announces_that_prefill_reads_the_cache(caplog):
-    """APC without chunking still puts a cache in front of prefill.
+def test_prefix_caching_is_refused_at_startup():
+    """Refused because the layer kinds would disagree about history.
 
-    This is the configuration the old ``kv_segment_size``-only selection would
-    have got wrong, so the factory has to see it as cached prefill.
+    A prefix hit shares full-attention KV between requests. It cannot share
+    the GatedDeltaNet state, which is one page per request: the inheriting
+    request owns a different page, never advanced over the shared prefix, and
+    ``cached_seq_len > 0`` tells the layer to *keep* that page rather than
+    zero it. Attention then sees the whole prefix and the recurrence sees
+    none of it, with no error -- so this has to raise rather than warn.
     """
     config = Qwen3_5TextConfig()
     config.prefix_caching = True
-    with caplog.at_level("INFO", logger=_FACTORY_LOGGER):
+    with pytest.raises(ValueError, match="does not support automatic prefix"):
         Qwen3_5ForCausalLM._validate_config(
             config, _NeuronConfigStub(kv_segment_size_buckets=None)
         )
-    assert "prefix caching=True" in caplog.text
-    assert "segmented prefill=False" in caplog.text
+
+
+def test_prefix_caching_is_refused_even_with_chunking_on():
+    """Chunking does not make it safe; the two are independent.
+
+    The runner requires segmented prefill *before* it will allow APC, so this
+    is the combination a user would actually reach.
+    """
+    config = Qwen3_5TextConfig()
+    config.prefix_caching = True
+    with pytest.raises(ValueError, match="does not support automatic prefix"):
+        Qwen3_5ForCausalLM._validate_config(
+            config, _NeuronConfigStub(kv_segment_size_buckets=[2048])
+        )
+
+
+def test_the_refusal_names_the_flag_that_turns_it_off():
+    """An operator has to be able to act on the message."""
+    config = Qwen3_5TextConfig()
+    config.prefix_caching = True
+    with pytest.raises(ValueError) as excinfo:
+        Qwen3_5ForCausalLM._validate_config(config, _NeuronConfigStub())
+    message = str(excinfo.value)
+    assert "--no-enable-prefix-caching" in message
+    # And it must say chunked prefill is still fine, or the reader will
+    # reasonably conclude that long prompts are broken too.
+    assert "Chunked prefill" in message
+
+
+def test_chunked_prefill_without_prefix_caching_is_still_announced(caplog):
+    """The supported case: chunking on, prefix caching off."""
+    with caplog.at_level("INFO", logger=_FACTORY_LOGGER):
+        Qwen3_5ForCausalLM._validate_config(
+            Qwen3_5TextConfig(), _NeuronConfigStub(kv_segment_size_buckets=[2048])
+        )
+    assert "chunked prefill is on" in caplog.text
 
 
 def test_prefix_caching_defaults_off_outside_an_engine():
