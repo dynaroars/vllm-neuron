@@ -17,3 +17,52 @@ dirty worktree, use isolated local caches for cold measurements, and do not
 repeat the known broken full Q512 TP2/EP2 cold compile on the 124 GiB host until
 the MLA structural checks show that static query expansion and query-by-history
 materializations have been removed.
+
+## This host's dev environment (trn2.48xlarge, 2026-08-28)
+
+Working TorchNeuron Native venv: `/home/ubuntu/vllm-neuron/.venv` (Python 3.12).
+Put `.venv/bin` on `PATH`; never mix with the `/opt` XLA venv. Snapshot in
+`.venv/setup-snapshot/`; full build recipe in
+`/home/ubuntu/.claude/plans/reactive-snacking-nest.md`.
+
+Stack: torch 2.12.1+cpu, torch-neuronx 2.12.3.0.0 (built editable from
+`/home/ubuntu/torch-neuronx-main`), vllm 0.24.0, transformers 5.15.1,
+neuronx-cc 2.27.5334.0, nki 0.6.0.
+
+Two fixes were required and must persist:
+- `torch-neuronx-main/torch_neuronx/csrc/core/streams/StreamImpl.cpp` does not
+  compile as shipped; 2 lines patched to match its headers
+  (`recorded_stream_id() != stream_id`, `IsSameStreamWaitBypass(op.get(), stream_id)`).
+  Reapply if that tree is re-extracted.
+- Pin `islpy==2026.1`; `2026.2.1` crashes `neuronx-cc` (`NCC_ISMP902 is_subset`).
+
+Install torch-neuronx with `pip install -e` (a plain wheel drops `_C.so`).
+Expected-benign import noise: `neg_kernel` UserWarning, `aten::div_.Tensor`
+override warning. `pip check` still flags vllm's torch==2.11.0 pin — benign.
+
+## This host's dev environment (trn2.3xlarge, 2026-09-04)
+
+Host `ip-10-0-7-18`, Ubuntu 24.04, Python 3.12.3, gcc 13.3.0, bazel 9.2.0
+(bazelisk-managed), 12 vCPU / 124 GiB RAM. Neuron runtime/tools at
+`/opt/aws/neuron`. Reference packaged venv at
+`/opt/aws_neuronx_venv_pytorch_inference_vllm_0_24_0_1_1_0`.
+
+Working TorchNeuron Native venv: `/home/ubuntu/.venv-torch-neuronx-dev`
+(Python 3.12). TorchNeuron source extracted/built at
+`/home/ubuntu/torch-neuronx-main` (from `torch-neuronx-main.zip` in
+`/mnt/s3/fs2/repo`).
+
+Stack: torch 2.12.1+cpu, torch-neuronx 2.12.3.0.0 (built from source via
+Bazel — see below), vllm 0.24.0, vllm-neuron 0.24.0.1.1.0, transformers
+5.15.1, neuronx-cc 2.27.5334.0, nki 0.6.0, islpy 2026.1.
+
+torch-neuronx's plain `setup.py build_ext` (CppExtension) path is not
+viable for this source tree: a core, always-compiled file transitively
+needs real MLIR/StableHLO headers that only the project's Bazel build
+(`USE_BAZEL=1 python setup.py build_ext --inplace`) vendors and compiles.
+Bazel build requires `bazelisk` and `patchelf` on `PATH`.
+
+Reproduction script: `/mnt/s3/fs2/repo/setup_venv.sh` — builds this exact
+venv from scratch on a fresh instance (torch install, TorchNeuron
+extraction/patch/Bazel build, compiler stack, vllm-neuron requirements,
+verification). Tested twice end-to-end.
