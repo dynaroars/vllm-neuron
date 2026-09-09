@@ -45,6 +45,11 @@ from vllm_neuron.model.qwen3_5.mtp import (  # noqa: E402
     mtp_layer_index,
     mtp_weight_mappings,
 )
+from vllm_neuron.model.qwen3_5.weight_loaders_fp8_checkpoint import (  # noqa: E402
+    dequantize_fp8_blocks,
+    is_block_quantized_key,
+    scale_key_for,
+)
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -62,6 +67,26 @@ def _tensor(checkpoint: SafetensorsCheckpoint, name: str) -> torch.Tensor:
     tensors, so it materializes them.
     """
     return checkpoint._get_slice(name)[:]
+
+
+def _reference_weight(
+    checkpoint: SafetensorsCheckpoint, name: str, names: set[str]
+) -> torch.Tensor:
+    """The weight as the *loader* should have produced it.
+
+    For a BF16 checkpoint that is the stored tensor. For the official FP8
+    release it is the stored fp8 codes multiplied by their 128x128 tile
+    scales, because the loader dequantizes on the way in. Comparing against
+    the raw codes instead would fail for a correct load and pass for one that
+    dropped the scales -- the exact confusion this gate exists to prevent.
+    """
+    weight = _tensor(checkpoint, name)
+    if not is_block_quantized_key(name):
+        return weight
+    scale_name = scale_key_for(name)
+    if scale_name not in names:
+        return weight
+    return dequantize_fp8_blocks(weight, _tensor(checkpoint, scale_name))
 
 
 def _init_single_rank() -> None:
@@ -115,9 +140,16 @@ def check_fused_qkv(model, config, checkpoint) -> None:
     layer = mtp_layer_index(config)
     fused = model.state_dict()[f"model.layers.{layer}.self_attn.qkv_proj_weight"]
 
-    q = _tensor(checkpoint, f"{MTP_PREFIX}.layers.0.self_attn.q_proj.weight")
-    k = _tensor(checkpoint, f"{MTP_PREFIX}.layers.0.self_attn.k_proj.weight")
-    v = _tensor(checkpoint, f"{MTP_PREFIX}.layers.0.self_attn.v_proj.weight")
+    names = checkpoint.get_tensor_names()
+    q = _reference_weight(
+        checkpoint, f"{MTP_PREFIX}.layers.0.self_attn.q_proj.weight", names
+    )
+    k = _reference_weight(
+        checkpoint, f"{MTP_PREFIX}.layers.0.self_attn.k_proj.weight", names
+    )
+    v = _reference_weight(
+        checkpoint, f"{MTP_PREFIX}.layers.0.self_attn.v_proj.weight", names
+    )
 
     q_gate = q.shape[0]
     expected_width = q_gate + k.shape[0] + v.shape[0]
@@ -128,14 +160,23 @@ def check_fused_qkv(model, config, checkpoint) -> None:
         )
     # The projection is stored transposed in our layout, and the three blocks
     # are laid out [q+gate | k | v].
+    #
+    # Exact for a BF16 checkpoint. For the FP8 release the reference is
+    # dequantized in fp32 here and stored bf16 in the parameter, so allow one
+    # bf16 rounding -- but no more: a dropped scale is off by orders of
+    # magnitude, not by an ulp, so this still catches it.
+    quantized = is_block_quantized_key(
+        f"{MTP_PREFIX}.layers.0.self_attn.q_proj.weight"
+    ) and scale_key_for(
+        f"{MTP_PREFIX}.layers.0.self_attn.q_proj.weight"
+    ) in checkpoint.get_tensor_names()
+    tol = dict(rtol=8e-3, atol=0) if quantized else dict(rtol=0, atol=0)
+    torch.testing.assert_close(fused[:, :q_gate].float(), q.t().float(), **tol)
     torch.testing.assert_close(
-        fused[:, :q_gate].float(), q.t().float(), rtol=0, atol=0
+        fused[:, q_gate : q_gate + k.shape[0]].float(), k.t().float(), **tol
     )
     torch.testing.assert_close(
-        fused[:, q_gate : q_gate + k.shape[0]].float(), k.t().float(), rtol=0, atol=0
-    )
-    torch.testing.assert_close(
-        fused[:, q_gate + k.shape[0] :].float(), v.t().float(), rtol=0, atol=0
+        fused[:, q_gate + k.shape[0] :].float(), v.t().float(), **tol
     )
     logger.info(
         "PASS: fused QKV is [q+gate %d | k %d | v %d] and matches the checkpoint",

@@ -68,6 +68,11 @@ from .weight_loaders import (
     norm_plus_one_loader,
     plain_loader,
 )
+from .weight_loaders_fp8_checkpoint import (
+    adapt_for_block_fp8_checkpoint,
+    is_block_quantized_key,
+    scale_key_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -696,6 +701,39 @@ class Qwen3_5MTPForCausalLM(nn.Module):
         self._require_mtp_weights(checkpoint)
 
         mappings = mtp_weight_mappings(self.config)
+
+        # The official FP8 release quantizes the predictor too: `Qwen3.8-27B-FP8`
+        # ships 22 `mtp.*` tensors, 7 of them `weight_scale_inv`. Nothing in
+        # `mtp_weight_mappings` names a scale key, so left alone those scales
+        # are simply never read and the fp8 bytes are reinterpreted as bf16
+        # magnitudes -- the predictor then drafts noise, which presents as a
+        # useless acceptance rate rather than as an error. Exactly the failure
+        # the target model's loader was fixed for.
+        #
+        # Detected from the checkpoint rather than from `quantization_config`,
+        # because the tensors are the authority on how they are stored and this
+        # model is built from the target's config without the factory's
+        # `quant_spec` plumbing.
+        #
+        # `adapt_for_block_fp8_checkpoint` needs no per-module knowledge: it
+        # adds the scale keys and wraps each affected loader so its slices
+        # arrive dequantized, leaving the sharding and QKV fusion that follow
+        # unchanged. `mtp.fc.weight` matches none of the quantized suffixes and
+        # carries no scale in the checkpoint, so it passes through -- upstream
+        # notes the same thing, that `mtp.fc` stays unquantized.
+        #
+        # The predictor therefore runs BF16 against an FP8 target. That is one
+        # layer of dequantized weights, and it costs nothing in correctness:
+        # rejection sampling makes the *target* the arbiter of every emitted
+        # token, so the draft's precision only moves the acceptance rate.
+        if self._checkpoint_is_block_fp8(checkpoint):
+            logger.info(
+                "Qwen3.5 MTP: reading a block-scaled FP8 predictor; the "
+                "128x128 tile scales are dequantized on load and the "
+                "predictor runs BF16 against the FP8 target."
+            )
+            mappings = adapt_for_block_fp8_checkpoint(self, mappings)
+
         rank_sharded = checkpoint.load_sharded_pipelined(
             self.rank, self.world_size, self, mappings, device
         ).state_dict
@@ -711,6 +749,22 @@ class Qwen3_5MTPForCausalLM(nn.Module):
             raise RuntimeError(f"MTP checkpoint had unexpected keys: {unexpected}")
         if missing:
             raise RuntimeError(f"MTP parameters were never filled: {missing}")
+
+    @staticmethod
+    def _checkpoint_is_block_fp8(checkpoint: SafetensorsCheckpoint) -> bool:
+        """Whether the predictor's own tensors are block-scaled FP8.
+
+        Keyed on the presence of a scale *for a predictor weight*, not on any
+        scale anywhere: a checkpoint could in principle quantize the target and
+        not the predictor, and dequantizing weights that were never quantized
+        would be as wrong as the reverse.
+        """
+        names = checkpoint.get_tensor_names()
+        return any(
+            scale_key_for(key) in names
+            for key in REQUIRED_MTP_KEYS
+            if is_block_quantized_key(key)
+        )
 
     def _require_mtp_weights(self, checkpoint: SafetensorsCheckpoint) -> None:
         """Fail by name when the checkpoint has no predictor to load.
