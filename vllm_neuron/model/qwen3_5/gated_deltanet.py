@@ -1039,16 +1039,23 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # Native backend could not take, while an in-place write to a
             # bound buffer is the same shape of thing as the state cache
             # write immediately below.
+            # Every slice bound here is a Python int, not a traced shape.
+            # `rows` and `candidates` come from shapes that are constant per
+            # compiled bucket, and the conv window's width is derived
+            # arithmetically rather than read off the tensor -- reading
+            # `window.shape[-1]` gives the same number but as a symbolic
+            # bound, which lowers to a dynamically-sized update rather than a
+            # static one.
             rows = index.shape[0]
             candidates = prefix_states.num_candidates
+            window_width = (self.conv_kernel_size - 1) + candidates
             self._spec_recurrent_scratch[:rows, :candidates].copy_(
                 prefix_states.recurrent_states.to(
                     self._spec_recurrent_scratch.dtype
                 )
             )
-            window = prefix_states.conv_window
-            self._spec_conv_scratch[:rows, :, : window.shape[-1]].copy_(
-                window.to(self._spec_conv_scratch.dtype)
+            self._spec_conv_scratch[:rows, :, :window_width].copy_(
+                prefix_states.conv_window.to(self._spec_conv_scratch.dtype)
             )
             self._spec_index_scratch[:rows].copy_(
                 index.to(self._spec_index_scratch.dtype)
