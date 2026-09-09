@@ -2,9 +2,16 @@
 
 What happened when the MTP implementation on `feat/qwen3-5-cached-prefill-mtp`
 was first taken to hardware, on the `trn2.3xlarge` (one Trainium2 device, 4
-cores, 96 GB) described in `AGENTS.md`. Written because two of the four
+cores, 96 GB) described in `AGENTS.md`. Written because several of the
 failures below are indistinguishable from something else at a glance, and one
 of them is another tenant's fault rather than the code's.
+
+**Scope: TP=4, PP=1.** That is the topology this work targets and the only one
+these findings apply to. TP=1 was used for two early bisects and turned out to
+be actively misleading -- it has a failure mode of its own that TP=4 does not
+(no process group, so a draft sampling path that needs one degrades), and a
+conclusion drawn there sent this investigation down a wrong branch. TP=8 is
+unreachable on this host regardless: one device, four cores.
 
 The component evidence this rests on is elsewhere:
 `tools/qwen3_5/run_mtp_checkpoint_gate.py` (real 0.8B and 27B FP8 checkpoints,
@@ -20,15 +27,16 @@ the KV pool was left to size itself from free HBM, and this model's attention
 reads every block its table can address, so the decode graph inherited the
 whole oversized pool as graph I/O. Details in failure 4.
 
-| Stage | TP=1 | TP=4 |
-| --- | --- | --- |
-| Config validation, capability dispatch | ok | ok |
-| Target loads, `set_return_target_hidden_states` fires | ok | ok (all 4 ranks) |
-| MTP draft loads, compiles, KV layer `layers.24.self_attn` | ok | ok (all 4 ranks) |
-| KV cache pool, 4 groups, draft group separate | ok | ok |
-| **Prefill** graph extraction (target **and** draft) | ok | ok (all 4 ranks) |
-| **Decode** graph extraction, KV pool unbounded | fails (NRT exec) | fails (NCC_EOOM002) |
-| Decode graph extraction, `--num-gpu-blocks-override 16` | see below | see below |
+| Stage (TP=4, PP=1) | Status |
+| --- | --- |
+| Config validation, capability dispatch | ok |
+| Target loads, `set_return_target_hidden_states` fires | ok, all 4 ranks |
+| MTP draft loads, compiles, KV layer `layers.24.self_attn` | ok, all 4 ranks |
+| KV cache pool, 4 groups, draft group separate | ok |
+| Recurrent-state scratch allocated (1 row x K+1) | ok, all 4 ranks |
+| **Prefill** graph extraction (target **and** draft) | ok, all 4 ranks |
+| **Decode** graph extraction, KV pool unbounded | fails, `NCC_EOOM002` |
+| **Decode** graph extraction, pool bounded | fails, draft tracing |
 
 So the draft model, the proposer, the capability seam, the hidden-state
 contract and the separate draft KV cache all reach the device intact. The
@@ -175,27 +183,57 @@ and only one of the two messages says anything useful -- so when a graph fails
 to extract at one topology, it is worth re-running at another before believing
 the error class.
 
-### What was wrongly suspected
+### 5. The draft's distributed argmax does not trace at a batch of one
 
-Recorded because these were plausible, investigated, and wrong -- and the next
-person will suspect the same things.
+With the pool bounded, the failure moved from compilation to **tracing**:
 
+```
+Dynamo failed to run FX node with fake tensors:
+  _maybe_view_chunk_cat(FakeTensor(size=(4, 1)), 4, -1)
+  RuntimeError: shape '[1, 4, 4, 1]' is invalid for input of size 4
+```
+
+from `Sampler` -> `sample(all_greedy=True)` -> `distributed_argmax`, whose
+gather is `all_gather_tensor(local_value, gather_dim=-1)`. With one request
+the tensor being gathered is `[1, 1]` and torch's own helper miscomputes the
+view. `nn/cpl.py` already carries an `allow_in_graph` workaround for that
+helper being dynamo-skipped, so this is a known-fragile spot rather than a
+surprise; the batch-of-one shape is simply past what the workaround covers.
+
+Fixed by removing the collective: the draft's head gathers the vocabulary
+(`gather_output=True`) and the greedy pick is a local `torch.argmax`. One
+all-gather of `[bs, vocab]` -- about 1 MB at bs=1 -- against the two the
+distributed argmax runs, and one code path with no dependence on a process
+group.
+
+### What was wrongly suspected, and one thing I got wrong twice
+
+Recorded because each was plausible, and because two of them cost real runs.
+
+- **`@AwsNeuronArgMax` as the unsupported op behind `NCC_EMOD023`.** It was
+  the only custom call present in the draft's module and absent from the three
+  target modules that compiled in the same run, which looked conclusive. It
+  cannot be the cause: `distributed_argmax` *finishes* with `torch.argmax`, so
+  the op lowers or `Sampler` could never work anywhere. The circumstantial
+  evidence was strong and wrong, and the target modules were a bad control --
+  in this configuration the target does not sample on device at all, so it was
+  never going to contain the op.
+- **That the draft therefore needed TP>1 to sample.** A startup guard was
+  added asserting exactly that, and then removed along with the code path it
+  guarded. It followed from the previous mistake.
 - **The target's multi-token GatedDeltaNet recurrence.** The leading suspect
-  for some time, on the reasoning that ordinary decode is one token and gives
-  the delta rule a single iteration while the speculative shape unrolls it
-  over `1+K`. It is not the cause. The in-place `core_out[:, :, t] = ...`
-  write in that loop was nonetheless replaced by a stack of per-step outputs,
-  which is the better formulation regardless: one `select_scatter` per step,
-  invisible at `seq_len == 1` and several once a speculative step verifies
-  candidates.
+  for some time: ordinary decode gives the delta rule one iteration and the
+  speculative shape unrolls it over `1+K`. Not the cause. The in-place
+  `core_out[:, :, t] = ...` write in that loop was replaced by a stack of
+  per-step outputs anyway, which is the better formulation: one
+  `select_scatter` per step, invisible at `seq_len == 1`.
 - **The extra hidden-states output.** `set_return_target_hidden_states` adds
-  one explicit graph output, and given failure 3 above that was a reasonable
-  suspicion. The prefill graph carries the same extra output and extracts
-  fine.
-- **The draft's unrolled propose loop.** Never reached:
-  `Capturing EAGLE3 decode graphs` appears **zero** times against its prefill
-  counterpart twice, so nothing MTP-specific about decode had been compiled
-  when the failure happened.
+  one explicit graph output, which after failure 3 was a reasonable
+  suspicion. The prefill graph carries the same output and extracts fine.
+
+The general lesson is about controls. Three of these came from comparing the
+draft's graph against the target's, and the target is a poor control for
+anything the draft does that the target does not do at all.
 
 ## Reproducing
 
