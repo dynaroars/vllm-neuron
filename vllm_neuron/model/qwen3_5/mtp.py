@@ -82,26 +82,30 @@ def extract_accepted_tokens(
     raw_sampled_token_ids: torch.Tensor,
     vocab_size: int,
     num_speculative_tokens: int,
+    rows: int,
     columns: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Resolve the bonus token and the rejection correction, at static shapes.
 
     Mirrors the EAGLE helper this replaces, with one difference that is the
-    entire reason it exists: **``columns`` is a Python int**, supplied by the
-    caller, instead of being read as ``raw_sampled_token_ids.shape[1]``.
+    entire reason it exists: the shape is **re-established as static** before
+    anything touches the tensor.
 
-    That read is what broke lowering. The sampler's raw output is ``[bs, 1]``
-    after a prefill and ``[bs, K+1]`` in steady state, and branching on the
-    shape makes Dynamo generalize the dimension across the two. The comparison
-    on the next line then emits a dynamically-shaped broadcast --
+    The sampler's raw output is ``[bs, 1]`` after a prefill and ``[bs, K+1]``
+    in steady state. Having seen both, Dynamo's automatic dynamic shapes mark
+    that dimension symbolic, and the very first comparison below then emits
 
         mhlo.dynamic_broadcast_in_dim ... -> tensor<1x?xi32>
 
-    -- and HLO has no dynamic shapes, so neuronx-cc rejects the whole module
-    with ``[NCC_EMOD023] Not all StableHLO ops are supported in HLO`` and no
-    indication of where it came from. Both graphs that need this are compiled
-    per bucket, so the column count *is* a constant at every call site; it
-    simply has to be passed rather than inferred.
+    which HLO cannot represent -- so neuronx-cc rejects the entire module with
+    ``[NCC_EMOD023] Not all StableHLO ops are supported in HLO``, naming no op
+    and no location.
+
+    Passing the extents in as Python ints is not on its own enough: the
+    *tensor* is still symbolic however the caller describes it. The reshape to
+    ``(rows, columns)`` is what pins it, and it is sound because both graphs
+    that use this are compiled per bucket -- the shape genuinely is constant
+    at each call site, it was only Dynamo generalizing across two of them.
 
     Args:
         input_ids: the draft's shifted token ids ``[T]``.
@@ -110,16 +114,20 @@ def extract_accepted_tokens(
         vocab_size: used to reject out-of-range ids, as the sampler's
             placeholder for a rejected token is ``-1``.
         num_speculative_tokens: ``K``, for the rejection correction.
-        columns: ``raw_sampled_token_ids.shape[1]`` as a Python int. One after
-            a prefill (nothing was speculated), ``K+1`` in steady state.
+        rows: the batch size, as a Python int.
+        columns: the sampler's column count, as a Python int. One after a
+            prefill (nothing was speculated), ``K+1`` in steady state.
 
     Returns ``(patched_input_ids, adjusted_sampling_positions, bonus_tokens)``.
     """
-    valid_mask = (raw_sampled_token_ids != -1) & (raw_sampled_token_ids < vocab_size)
+    # Static extents, restated. Everything below depends on this line.
+    raw = raw_sampled_token_ids.reshape(rows, columns)
+
+    valid_mask = (raw != -1) & (raw < vocab_size)
     valid_count = valid_mask.sum(dim=1)  # [bs]
     last_valid_idx = torch.clamp(valid_count - 1, min=0)  # [bs]
     bonus_token_ids = (
-        raw_sampled_token_ids.gather(1, last_valid_idx.unsqueeze(1).to(torch.long))
+        raw.gather(1, last_valid_idx.unsqueeze(1).to(torch.long))
         .squeeze(1)
         .to(torch.int32)
     )
@@ -681,27 +689,23 @@ class Qwen3_5MTPForCausalLM(nn.Module):
                 "Qwen3.5 MTP requires attn_metadata and sampling_positions"
             )
 
-        num_tokens = input_ids.shape[0]
-        batch_size = sampling_positions.shape[0]
-
         # The bonus token, and the correction for tokens the sampler rejected.
         # Both are computed on device so nothing crosses to the host between
         # the target's graph and this one.
         if raw_sampled_token_ids is not None:
-            # `columns` is read here, in Python, and handed over as an int --
-            # never read inside the traced helper. Reading a shape *there*
-            # makes Dynamo generalize the dimension across the prefill
-            # (`[bs, 1]`) and steady-state (`[bs, K+1]`) shapes, and the
-            # comparison against `vocab_size` then lowers to a
-            # dynamically-shaped broadcast that HLO cannot represent. See
-            # `extract_accepted_tokens`.
-            columns = int(raw_sampled_token_ids.shape[1])
+            # Both extents as Python ints, so the helper can reshape the
+            # sampler's output back to a static shape. Dynamo marks that
+            # column dimension dynamic after seeing both the prefill
+            # (`[bs, 1]`) and steady-state (`[bs, K+1]`) forms, and a symbolic
+            # extent cannot be lowered to HLO. See `extract_accepted_tokens`.
+            rows, columns = (int(n) for n in raw_sampled_token_ids.shape[:2])
             input_ids, sampling_positions, bonus_token_ids = extract_accepted_tokens(
                 input_ids,
                 sampling_positions,
                 raw_sampled_token_ids,
                 self.config.vocab_size,
                 self.num_speculative_tokens,
+                rows,
                 columns,
             )
         else:

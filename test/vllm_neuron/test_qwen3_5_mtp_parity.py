@@ -625,8 +625,9 @@ def test_extraction_takes_the_column_count_as_an_int_not_a_shape():
     from vllm_neuron.model.qwen3_5.mtp import extract_accepted_tokens
 
     params = list(inspect.signature(extract_accepted_tokens).parameters)
-    assert "columns" in params, (
-        "the column count must be passed in, not read from a tensor shape"
+    assert "columns" in params and "rows" in params, (
+        "both extents must be passed in, so the tensor can be reshaped back "
+        "to a static shape"
     )
     # Check the code, not the prose: the docstring explains the shape read it
     # exists to avoid, so a naive text search finds its own explanation.
@@ -637,8 +638,13 @@ def test_extraction_takes_the_column_count_as_an_int_not_a_shape():
     func = tree.body[0]
     body = func.body[1:] if ast.get_docstring(func) else func.body
     code = "\n".join(ast.unparse(node) for node in body)
+    # The reshape to the passed-in extents is the actual mechanism: passing
+    # the ints alone left the tensor symbolic and still failed to lower.
+    assert "reshape(rows, columns)" in code, (
+        "the sampler output must be reshaped to the static extents"
+    )
     assert "raw_sampled_token_ids.shape" not in code, (
-        "reading the shape inside the traced helper is what broke lowering"
+        "the traced helper must not depend on the incoming shape"
     )
 
 
@@ -680,7 +686,7 @@ def test_extraction_matches_the_behaviour_it_replaced(columns):
             # Mark a rejection, which is the case the correction exists for.
             raw[0, -1] = -1
         mine = ours(
-            input_ids.clone(), positions.clone(), raw.clone(), vocab, k, columns
+            input_ids.clone(), positions.clone(), raw.clone(), vocab, k, 1, columns
         )
         theirs = eagle(input_ids.clone(), positions.clone(), raw.clone(), vocab, k)
         for a, b in zip(mine, theirs):
