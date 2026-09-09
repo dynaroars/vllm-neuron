@@ -1215291,3 +1215291,88 @@ consistently off by one on both sides.
 MTP stays off by default. It is correct, and on this hardware at this model
 size it costs 1.65-1.80x. The `speculative_config` route works for anyone
 measuring it.
+
+## Long decodes, and per-token time as the metric
+
+Three follow-up questions: what `K` vLLM actually uses, whether per-token time
+holds up over a long generation, and how far the context can be pushed.
+
+### K defaults to 1 here, from the checkpoint
+
+vLLM resolves `num_speculative_tokens` from the checkpoint rather than a
+constant. `config/speculative.py:472` reads `mtp_num_hidden_layers` for
+`model_type in ("qwen3_5", "qwen3_5_moe")`, and line 810 defaults
+`num_speculative_tokens` to it when unset. `Qwen3.5-0.8B/config.json` says
+`mtp_num_hidden_layers: 1`, so **K=1 is the default**. Larger K is permitted
+(the constraint is only divisibility by `n_predict`) but reruns the single MTP
+layer, which is what the startup warning means and what the measurements show:
+K=2 depressed even position-1 acceptance, 0.30 down to 0.14. K=1 is the
+configuration to judge this checkpoint on.
+
+### Per-token time is flat in KV length
+
+16,384 output tokens, one request, no MTP, 16,640-token context. Per-token
+time by position, in 2048-token buckets:
+
+| position | 0 | 2048 | 4096 | 6144 | 8192 | 10240 | 12288 | 14336 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| mean ms | 43.58 | 43.29 | 43.29 | 43.89 | 43.20 | 43.71 | 43.43 | 43.19 |
+
+Flat over 16,383 decode steps -- 1.6% spread, no trend. Decode cost on this
+backend does **not** grow with sequence length.
+
+What it does grow with is the *block pool*. The same 43.4 ms appears in a
+16-token probe at this context, and the 2048-context runs cost 33.6 ms; at
+positions 0-2047 the actual KV occupancy is identical between the two, so the
+29% difference is the pool rather than the sequence.
+`Qwen3_5Attention._gather_cache` deliberately reads every block the table can
+address, because a data-dependent length is a Dynamo blocker -- so
+`--num-gpu-blocks-override` is a per-token tax paid by every request from its
+first token, short ones included. Sizing it to the context actually needed is
+worth more than it looks.
+
+### MTP does not get better with a longer context
+
+| ctx | config | per-token mean | steps | tokens/step | ms/step | vs baseline step |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2048 | no MTP | 33.58 ms | 1022 | 1.000 | 33.58 | 1.00x |
+| 2048 | K=1 | 51.65 ms | 741 | 1.379 | 71.24 | **2.12x** |
+| 16640 | no MTP | 43.45 ms | 16383 | 1.000 | 43.45 | 1.00x |
+| 16640 | K=1 | 72.83 ms | 13105 | 1.250 | 91.05 | **2.10x** |
+
+Steps and tokens per step are counted from the stream, not taken from the
+server's 10-second snapshots (`tools/qwen3_5/itl_by_position.py`).
+
+The absolute overhead grew with the pool, +37.7 ms to +47.6 ms, but the
+**ratio is invariant at ~2.11x**. The draft is a full attention layer reading
+the same block table, so it pays the same pool tax the target does; growing
+the context scales both sides together and changes nothing. The hope that a
+more expensive target step would amortize a fixed draft cost does not survive
+contact with this design.
+
+So the K=1 impossibility holds at both context lengths, and for the same
+reason: break-even needs 2.10-2.12 tokens per step and 2.00 is the arithmetic
+maximum.
+
+Acceptance does not degrade over a long generation -- tokens per step by
+position at 16K is 1.26, 1.24, 1.24, 1.23, 1.23, 1.26, 1.29, 1.27 -- and is
+better on a 512-token run (1.38 measured, per-position rate 0.43-0.54) than on
+a 64-token one (1.30, 0.28-0.34). Short benchmarks understate it.
+
+### Reading per-token time for a speculative run
+
+Report the **mean**, not the median. The distribution is bimodal: an accepted
+step delivers two tokens at about half the step cost each, a rejected step
+delivers one at the full cost. At 2048 the K=1 median per-token time is
+36.35 ms against a 33.58 ms baseline -- nearly a tie -- while the mean is
+51.65 ms, and the mean is what sets the wall clock. At 16K the two invert
+(median 89.23, mean 72.83) because rejections dominate. Either median on its
+own is misleading.
+
+### Running long contexts
+
+`MAX_MODEL_LEN=16640 BLOCKS=144` starts and serves; 16,384 tokens generated in
+712 s without MTP and 1,193 s with K=1, no failures. Cold start grows with the
+pool (210-615 s). Chunked prefill is on in this regime, since
+`max_num_batched_tokens` stays at 2048 -- so a long-context run differs from
+the 2048 runs in more than context alone.
