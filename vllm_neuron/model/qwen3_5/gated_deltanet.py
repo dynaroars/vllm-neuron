@@ -333,11 +333,15 @@ def recurrent_gated_delta_rule(
         if initial_state is None
         else initial_state.to(value)
     )
-    core_out = torch.zeros(
-        batch, heads, seq_len, v_dim, dtype=value.dtype, device=value.device
-    )
 
     prefix_states = [] if return_all_states else None
+    # Collected and stacked rather than scattered into a preallocated buffer.
+    # ``core_out[:, :, t] = ...`` inside the loop is one ``select_scatter`` per
+    # step: invisible at ``seq_len == 1``, which is all ordinary decode ever
+    # runs, and ``1+K`` of them once a speculative step verifies several
+    # candidates at once. A stack of per-step results is the same arithmetic
+    # with no in-place writes for a backend to lower.
+    steps = []
 
     for t in range(seq_len):
         q_t, k_t, v_t = query[:, :, t], key[:, :, t], value[:, :, t]
@@ -348,10 +352,12 @@ def recurrent_gated_delta_rule(
         kv_mem = (state * k_t.unsqueeze(-1)).sum(dim=-2)
         delta = (v_t - kv_mem) * beta_t
         state = state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
-        core_out[:, :, t] = (state * q_t.unsqueeze(-1)).sum(dim=-2)
+        steps.append((state * q_t.unsqueeze(-1)).sum(dim=-2))
         if prefix_states is not None:
             prefix_states.append(state)
 
+    # [B, H, T, Dv] -- the layout the preallocated buffer had.
+    core_out = torch.stack(steps, dim=2)
     output = core_out.transpose(1, 2).contiguous().to(initial_dtype)
     if prefix_states is not None:
         # [B, T, H, Dk, Dv]; entry t is the state after tokens 0..t.
