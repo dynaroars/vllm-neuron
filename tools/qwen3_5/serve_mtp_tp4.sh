@@ -67,6 +67,24 @@ export VLLM_NEURON_ENABLE_QWEN3_5=1
 # actually cold and the MTP run does not silently reuse the no-MTP NEFFs.
 export NEURON_COMPILE_CACHE_URL=${NEURON_COMPILE_CACHE_URL:-/mnt/s3/fs2/data/qwen35-mtp/cache-${TAG}}
 
+# KEEP_ARTIFACTS=1 retains the StableHLO module the compiler was given.
+#
+# Worth knowing before you need it: a compile failure names the module it
+# choked on --
+#   [NCC_EMOD023] The StableHLO module could not be converted to HLO:
+#   /tmp/neuron_backend/neuronx-cc/<hash>/module.mlir
+#       Not all StableHLO ops are supported in HLO.
+# -- and then the temp directory is deleted, so by the time you go looking for
+# the offending op the evidence is gone. torch-neuronx sets
+# TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS=0 by default
+# (torch_neuronx/__init__.py), which is why.
+if [[ "${KEEP_ARTIFACTS:-0}" == "1" ]]; then
+  export TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS=1
+  export TORCH_NEURONX_DEBUG_DIR=${TORCH_NEURONX_DEBUG_DIR:-/mnt/s3/fs2/data/qwen35-mtp/artifacts-${TAG}}
+  mkdir -p "$TORCH_NEURONX_DEBUG_DIR"
+  echo "preserving compilation artifacts in $TORCH_NEURONX_DEBUG_DIR"
+fi
+
 QUANT_FIELD=""
 if [[ "$MODEL" == *FP8* ]]; then
   # The FP8 release needs both the quantization setting and the HLO-boundary
