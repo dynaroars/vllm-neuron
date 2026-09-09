@@ -1215179,3 +1215179,115 @@ touch the *non*-speculative path -- the stacked recurrence, the cached-prefill
 selection, the target's optional hidden-state output -- none of which had been
 exercised on hardware before.
 
+
+## Naming the unwarmed shape instead of guessing it
+
+The `fail_on_recompile` stance says a graph retraced and nothing more: its
+message carries a filename inside `torch/_dynamo/external_utils.py` and a
+line number. Recovering the shape from that meant adding a candidate to
+warmup and re-serving -- one 8-minute device run per guess -- and two guesses
+in, the shape was still missing.
+
+The shapes are known on both sides before the compiled callable is entered,
+though, so the gap is a set difference rather than a search.
+`vllm_neuron/vllm/spec_decode/shape_coverage.py` records the signature of
+every warmup call through the proposer's single `model(...)` seam -- shared by
+`warmup`, `graph_extract` and the runtime path -- and compares the runtime
+call against that set, reporting the runtime shape, the nearest warmed shape,
+and only the entries that differ. It covers dtype and device as well as
+shape, since Dynamo guards on all three and `_build_synthetic_inputs`
+hardcodes its dtypes.
+
+One serve then answered it outright:
+
+```
+runtime:        ... input_ids=[3]:int32  raw_sampled_token_ids=[1, 1]:int32
+closest warmed: ... input_ids=[3]:int32  raw_sampled_token_ids=[1, 3]:int32
+differs in:
+  raw_sampled_token_ids: warmed [1, 3]:int32 != runtime [1, 1]:int32
+```
+
+Every other entry identical. The first decode after a prefill has no drafts
+to verify, so its sampler output is one column wide -- but its *token* count
+is the full speculative width, because the runner pads every decode step to
+that width and lets `num_valid_tokens` mark how many entries are real. The
+warmup had it inverted, one token per request and one column, warming a shape
+that never occurs while leaving the real one uncovered. The column count
+cannot be inferred from the token count at all, since that step and a
+verification batch agree on every other extent, so the caller now passes
+`sampler_columns` explicitly.
+
+Two other hypotheses were eliminated for free, by reading rather than
+serving: the draft's warmup metadata and the target's come from the same
+builder with the same arguments, and `raw_sampled_token_ids` really is
+`[bs, 1]` after a prefill and `[bs, K+1]` only in steady state.
+
+With that fixed MTP serves a request end-to-end at TP=4, PP=1, with coherent
+output and no recompile.
+
+## MTP vs no-MTP, Qwen3.5-0.8B, TP=4, PP=1
+
+Both configurations serve correctly -- no failed requests, coherent output --
+and both are **slower than not speculating at all**.
+
+| config | cold start | ITL p50 (128 in) | ITL p50 (512 in) | vs baseline |
+| --- | --- | --- | --- | --- |
+| no MTP | 420 s | 33.58 ms | 33.63 ms | -- |
+| MTP K=1 | 225 s | 53.48 ms | 55.56 ms | **1.65x slower** |
+| MTP K=2 | 225 s | 59.08 ms | 60.69 ms | **1.80x slower** |
+
+Acceptance, from the server's own `SpecDecoding metrics`:
+
+| config | mean acceptance length | per-position rate |
+| --- | --- | --- |
+| K=1 | 1.27 - 1.34 | 0.28 - 0.34 |
+| K=2 | 1.18 - 1.34 | 0.14 then 0.04 - 0.12 |
+
+### Why it loses, and the number that decides it
+
+Cost per decode *step*, which is what to compare -- a speculative step
+advances more than one token:
+
+| config | step cost | vs baseline step | overhead | break-even acceptance | max possible |
+| --- | --- | --- | --- | --- | --- |
+| no MTP | 33.6 ms | 1.00x | -- | -- | -- |
+| K=1 | 69.5 ms | 2.07x | +35.9 ms | 2.07 | 2.00 |
+| K=2 | 72.8 ms | 2.17x | +39.2 ms | 2.17 | 3.00 |
+
+The overhead is **essentially constant in K** -- +36 ms at K=1, +39 ms at
+K=2, while the token count per step goes from 2 to 3. So it is a fixed
+per-step cost, not a per-token one: a second device round-trip for the draft,
+which for a 0.8B model costs about as much as the whole target step. That is
+consistent with decode being device-bound at ~92% on this hardware.
+
+The consequence at K=1 is a proof rather than a measurement: break-even needs
+a mean acceptance length of 2.07, and 2.00 is the arithmetic maximum. **K=1
+cannot win at this overhead no matter how good the predictor is.** K=2 can in
+principle, but needs mean acceptance length above 2.17 of a possible 3 --
+roughly 58% per position against the 14% measured.
+
+So there are two independent levers, and the overhead one is the larger:
+
+1. **Fixed per-step overhead (+36 ms).** The draft is a separate NEFF launch.
+   Fusing it into the target's graph, or otherwise avoiding the second
+   round-trip, is what would change the shape of this result. Until it does,
+   no acceptance rate rescues K=1.
+2. **Acceptance (0.28-0.34 at K=1, 0.14 at K=2 position 1).** Whether 0.30 is
+   simply what this checkpoint's predictor does on a 0.8B model, or whether
+   something in the hidden-state handover is still off by a position, is
+   **not yet established**. Note that upstream warns `num_speculative_tokens
+   > 1` reuses the single MTP layer, which the K=2 numbers bear out -- K=2
+   depresses even position 1, from 0.30 to 0.14 -- so K=1 is the configuration
+   this checkpoint is designed for and the honest one to judge the head on.
+
+The discriminator for (2) needs no device: run the target and the predictor on
+CPU over a real prompt and count how often the draft's argmax equals the
+target's next token. The CPU parity tests already here check the predictor
+against a composed HF oracle, which would not catch a handover that is
+consistently off by one on both sides.
+
+### Default
+
+MTP stays off by default. It is correct, and on this hardware at this model
+size it costs 1.65-1.80x. The `speculative_config` route works for anyone
+measuring it.
