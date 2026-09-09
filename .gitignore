@@ -24,3 +24,8 @@ device-preflight.json
 
 # neuronx-cc scratch dumped into the working directory during compilation
 neuronxcc-*/
+
+# NFS silly-rename artifacts. This tree lives on an NFS mount, so deleting a
+# file another process still has open leaves a .nfsXXXX stub behind -- and a
+# `git add -A` then commits it. One reached a commit here that way.
+.nfs*
