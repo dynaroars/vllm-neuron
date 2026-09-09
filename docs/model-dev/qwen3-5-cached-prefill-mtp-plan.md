@@ -59,9 +59,13 @@ throughput optimization and any output difference is a bug.
   every recurrent-layer snapshot are available. Copy shared snapshots into
   writable request state before continuation; handle eviction, preemption,
   cancellation and request-slot reuse.
-- [ ] 1.5 Keep the existing scheduler contract: one prefill request per
+- [x] 1.5 Keep the existing scheduler contract: one prefill request per
   batch, decode batches scheduled separately. Mixed prefill/decode batches
   are out of scope.
+  *Confirmed, not changed:* `get_decode_padded_batch_size` returns `num_reqs`
+  unchanged once the query length exceeds the decode threshold, so prefill is
+  never padded up to a `num_seqs` bucket and the single-row block table is the
+  contract rather than an assumption. The error message now says so.
 
 ## 2. MTP and speculative verification
 
@@ -133,7 +137,7 @@ throughput optimization and any output difference is a bug.
 
 Reviewable commits, in order:
 
-1. [x] chunked-prefill completion -- `86b4de1`-adjacent; see log
+1. [x] chunked-prefill completion -- `908ba72`
 2. [ ] aligned prefix state
 3. [ ] MTP model and loading
 4. [ ] verification and state commit
