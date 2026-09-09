@@ -971,16 +971,27 @@ class Qwen3_5TextForCausalLM(nn.Module):
 
     # -- speculative state -------------------------------------------------
 
-    def enable_speculative_state_capture(self, enabled: bool = True) -> None:
+    def enable_speculative_state_capture(
+        self, enabled: bool = True, max_batch: int = 1, max_candidates: int = 2
+    ) -> None:
         """Ask every recurrent layer to retain per-prefix state.
 
-        Switched on only for a speculative method, because the capture costs
-        ``T x H x Dk x Dv`` per request per GatedDeltaNet layer and ordinary
-        decode has one candidate token and nothing to choose between.
+        Switched on only for a speculative method, because the scratch costs
+        ``max_batch x (K+1) x H x Dk x Dv`` per GatedDeltaNet layer and
+        ordinary decode has one candidate token and nothing to choose between.
+
+        Must be called **after** ``bind_kv_cache``: the scratch is allocated
+        on the state caches' device and dtype, and is written in place by the
+        compiled graph rather than returned from it, so it has to exist before
+        the graph is traced.
         """
         for _, layer in self.model.owned_layers():
             if layer.is_linear:
-                layer.linear_attn.enable_prefix_state_capture(enabled)
+                layer.linear_attn.enable_prefix_state_capture(
+                    enabled,
+                    max_batch=max_batch,
+                    max_candidates=max_candidates,
+                )
 
     def commit_speculative_state(self, accepted_lengths) -> bool:
         """Roll every recurrent layer back to the accepted prefix.

@@ -46,9 +46,11 @@ def _reset_dynamo():
     torch._dynamo.reset()
 
 
-def _compiled_layer(config):
+def _compiled_layer(config, max_candidates=5):
     layer = _layer(config)
-    layer.enable_prefix_state_capture(True)
+    layer.enable_prefix_state_capture(
+        True, max_batch=1, max_candidates=max_candidates
+    )
     compiled = torch.compile(
         layer.forward_paged, backend="aot_eager", fullgraph=True
     )
@@ -56,32 +58,32 @@ def _compiled_layer(config):
 
 
 def test_a_compiled_verification_step_leaves_a_usable_capture():
-    """The capture must exist and hold real tensors after a traced forward.
+    """The scratch must hold real, written values after a traced forward.
 
-    If Dynamo baked trace-time proxies into the attribute instead of replaying
-    the assignment with the graph's real outputs, this is where it shows: the
-    attribute would be absent, or hold something that is not a tensor.
+    The capture is an in-place write into a bound buffer, deliberately: making
+    the per-prefix states *outputs* of the graph is what the Neuron Native
+    backend could not take, and it killed the worker with no Python
+    traceback. A buffer mutation is the same kind of thing as the state-cache
+    write beside it, and this asserts the mutation survives tracing.
     """
     config = _config()
     torch.manual_seed(4)
-    layer, compiled = _compiled_layer(config)
+    layer, compiled = _compiled_layer(config, max_candidates=4)
     tokens = torch.randn(1, 4, config.hidden_size)
 
     _decode(layer, tokens, [1], 0, compiled=compiled)
 
-    pending = layer._pending_verification
-    assert pending is not None, (
-        "no capture after a compiled verification step -- the attribute "
-        "assignment did not survive tracing"
-    )
-    index, prefix = pending
-    assert torch.is_tensor(index)
-    assert torch.is_tensor(prefix.recurrent_states)
-    assert torch.is_tensor(prefix.conv_window)
-    assert prefix.num_candidates == 4
-    # Real tensors, not fake/meta proxies.
-    assert not prefix.recurrent_states.is_meta
-    assert torch.isfinite(prefix.recurrent_states).all()
+    # The scratch is a bound buffer the graph writes in place, so what has to
+    # survive tracing is the *mutation*, not an attribute assignment.
+    scratch = layer._spec_recurrent_scratch
+    assert scratch is not None
+    assert not scratch.is_meta
+    assert torch.isfinite(scratch).all()
+    # Actually written, not left at its zero fill.
+    assert scratch[0, :4].abs().sum() > 0
+    assert layer._spec_conv_scratch[0].abs().sum() > 0
+    # And the rows it wrote are the state rows the step addressed.
+    assert int(layer._spec_index_scratch[0]) == 1
 
 
 def test_committing_after_a_compiled_step_matches_ordinary_decoding():
@@ -95,7 +97,7 @@ def test_committing_after_a_compiled_step_matches_ordinary_decoding():
     accepted = 2
     tokens = torch.randn(1, 5, config.hidden_size)
 
-    layer, compiled = _compiled_layer(config)
+    layer, compiled = _compiled_layer(config, max_candidates=5)
     _decode(layer, tokens, [1], 0, compiled=compiled)
     assert layer.commit_verified_state(torch.tensor([accepted])) is True
     got = (
@@ -115,12 +117,16 @@ def test_committing_after_a_compiled_step_matches_ordinary_decoding():
     torch.testing.assert_close(got[1], expected[1], rtol=1e-5, atol=1e-5)
 
 
-def test_a_compiled_single_token_step_captures_nothing():
-    """Ordinary decode must not pay for the capture, compiled or not."""
+def test_a_compiled_single_token_step_writes_no_scratch():
+    """Ordinary decode must not pay for the capture, compiled or not.
+
+    One candidate means nothing to choose between, so the scratch stays at its
+    zero fill and the graph carries no capture at all.
+    """
     config = _config()
-    layer, compiled = _compiled_layer(config)
+    layer, compiled = _compiled_layer(config, max_candidates=3)
     _decode(layer, torch.randn(1, 1, config.hidden_size), [1], 0, compiled=compiled)
-    assert layer._pending_verification is None
+    assert layer._spec_recurrent_scratch.abs().sum() == 0
 
 
 def test_capture_off_traces_without_the_extra_outputs():
@@ -136,4 +142,4 @@ def test_capture_off_traces_without_the_extra_outputs():
         layer.forward_paged, backend="aot_eager", fullgraph=True
     )
     _decode(layer, torch.randn(1, 3, config.hidden_size), [1], 0, compiled=compiled)
-    assert layer._pending_verification is None
+    assert layer._spec_recurrent_scratch is None

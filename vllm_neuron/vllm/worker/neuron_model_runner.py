@@ -1453,33 +1453,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # verification step's recurrent state. Optional: a purely paged
             # target has nothing to undo, because the causal mask hides a
             # rejected token's KV until the slot is overwritten.
-            capture = getattr(
-                self.model, "enable_speculative_state_capture", None
-            )
-            # An escape hatch for bisecting a device failure, and nothing
-            # more. With the capture off, speculation on a hybrid model is
-            # *incorrect*: the recurrent layers keep the state for every
-            # candidate token including the rejected ones, and the output
-            # stays fluent while diverging from what ordinary decoding would
-            # produce. So it warns loudly rather than being a tuning knob.
-            capture_disabled = os.environ.get(
-                "VLLM_NEURON_UNSAFE_DISABLE_SPEC_STATE_CAPTURE"
-            ) == "1"
-            if capture is not None and capture_disabled:
-                logger.warning(
-                    "VLLM_NEURON_UNSAFE_DISABLE_SPEC_STATE_CAPTURE=1: "
-                    "per-prefix recurrent state will NOT be retained, so "
-                    "rejected speculative tokens stay folded into this "
-                    "model's recurrent state. Output will diverge from "
-                    "non-speculative decoding with no error. For isolating a "
-                    "device failure only -- never for serving."
-                )
-            elif capture is not None:
-                capture(True)
-                logger.info(
-                    "Target will retain per-prefix recurrent state so "
-                    "rejected candidates can be rolled back"
-                )
+            # The recurrent-state capture is switched on later, in
+            # ``initialize_kv_cache``: its scratch has to be allocated after
+            # the state caches are bound and before any graph is traced.
 
         self._target_tensor_capture = None
         self._draft_tensor_capture = None
@@ -8488,6 +8464,52 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 accepted_lengths.tolist(),
             )
 
+    def _enable_speculative_state_capture(self) -> None:
+        """Allocate the per-candidate recurrent-state scratch on the target.
+
+        Optional: a purely paged target has nothing to roll back, because the
+        causal mask hides a rejected token's KV until the slot is overwritten.
+        Only a model carrying recurrent state implements this.
+
+        Sized by the two quantities that bound a verification step -- the
+        padded batch and ``K+1`` candidate positions -- so it never grows at
+        runtime, which is what "bounded scratch" has to mean for a graph that
+        writes into it in place.
+        """
+        capture = getattr(self.model, "enable_speculative_state_capture", None)
+        if capture is None:
+            return
+
+        # An escape hatch for bisecting a device failure, and nothing more.
+        # With the capture off, speculation on a hybrid model is *incorrect*:
+        # the recurrent layers keep the state for every candidate token
+        # including the rejected ones, and the output stays fluent while
+        # diverging from what ordinary decoding would produce. So it warns
+        # loudly rather than being a tuning knob.
+        if os.environ.get("VLLM_NEURON_UNSAFE_DISABLE_SPEC_STATE_CAPTURE") == "1":
+            logger.warning(
+                "VLLM_NEURON_UNSAFE_DISABLE_SPEC_STATE_CAPTURE=1: per-prefix "
+                "recurrent state will NOT be retained, so rejected "
+                "speculative tokens stay folded into this model's recurrent "
+                "state. Output will diverge from non-speculative decoding "
+                "with no error. For isolating a device failure only -- never "
+                "for serving."
+            )
+            return
+
+        num_spec = self.drafter.num_speculative_tokens if self.drafter else 0
+        max_candidates = 1 + num_spec
+        buckets = self.neuron_config.num_seqs_buckets or [1]
+        max_batch = max(buckets)
+        capture(True, max_batch=max_batch, max_candidates=max_candidates)
+        logger.info(
+            "Target will retain per-prefix recurrent state so rejected "
+            "candidates can be rolled back (scratch: %d row(s) x %d "
+            "candidate(s) per GatedDeltaNet layer)",
+            max_batch,
+            max_candidates,
+        )
+
     @staticmethod
     def _accepted_lengths(
         sampled_token_ids: list[list[int]] | torch.Tensor,
@@ -9084,6 +9106,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self.drafter.model.bind_kv_cache(kv_caches)
             # validate all draft model layers belong to the same kv cache group
             self.drafter.validate_same_kv_cache_group(kv_cache_config)
+
+            # A hybrid target needs somewhere to keep the state for each
+            # candidate token until the rejection sampler rules. It has to be
+            # allocated *here*, after the caches are bound and before any
+            # graph is traced: the scratch follows the state caches' device
+            # and dtype, and the compiled graph writes into it in place. An
+            # earlier version returned the states from the forward instead,
+            # which made them extra explicit graph outputs and killed the
+            # worker with no Python traceback.
+            self._enable_speculative_state_capture()
 
         if has_kv_transfer_group():
             kv_caches_view = self.get_kv_cache_view_for_connector_registration(

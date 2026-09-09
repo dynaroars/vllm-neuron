@@ -505,11 +505,24 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # costs real memory (T x H x Dk x Dv per request, per layer) and
         # ordinary decoding has exactly one candidate to choose from.
         self.capture_prefix_states = False
-        #: ``(state_index, _PrefixStates)`` from the most recent verification
-        #: forward, or None. Holds the state rows alongside the states so the
-        #: commit writes to the slots this step wrote, not to whatever the
-        #: batch looks like by the time the verdict arrives.
-        self._pending_verification = None
+
+        # Preallocated scratch, written in place by the verification forward
+        # and read by ``commit_verified_state`` after the verdict arrives.
+        #
+        # Buffers rather than graph outputs, and that is the whole point.
+        # Returning the per-prefix states from the forward made them extra
+        # *explicit outputs* of the compiled graph, and on the Native backend
+        # every state tensor this model persists is instead a **mutated
+        # input** -- the KV and state caches are bound as plain attributes and
+        # written with ``index_copy_``, which is what the aliasing rewrite
+        # expects (48 mutated inputs, 2 explicit outputs in a captured
+        # prefill graph). Adding outputs to that killed the worker with no
+        # Python traceback. Writing into a bound buffer makes the capture
+        # exactly as ordinary as the state cache it belongs to.
+        self._spec_max_candidates = 0
+        self._spec_recurrent_scratch = None
+        self._spec_conv_scratch = None
+        self._spec_index_scratch = None
 
     def _install_weight_loaders(self):
         """Attach the per-rank shard transforms.
@@ -794,11 +807,59 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     # Speculative verification
     # ------------------------------------------------------------------
 
-    def enable_prefix_state_capture(self, enabled: bool = True) -> None:
-        """Retain per-prefix state on multi-token decode steps."""
+    def enable_prefix_state_capture(
+        self, enabled: bool = True, max_batch: int = 1, max_candidates: int = 2
+    ) -> None:
+        """Retain per-prefix state on multi-token decode steps.
+
+        Allocates the scratch here rather than lazily inside the forward: a
+        buffer the compiled graph mutates has to exist, on the right device,
+        before the graph is traced. It is sized by the two quantities that
+        bound a verification step -- the batch and ``K+1`` candidates -- so it
+        never grows at runtime.
+
+        Must run after ``bind_kv_cache``: the scratch follows the state
+        cache's device and dtype, and inferring either before the caches are
+        bound would put it on the host.
+        """
         self.capture_prefix_states = enabled
         if not enabled:
-            self._pending_verification = None
+            self._spec_max_candidates = 0
+            self._spec_recurrent_scratch = None
+            self._spec_conv_scratch = None
+            self._spec_index_scratch = None
+            return
+
+        if self.conv_state_cache is None or self.recurrent_state_cache is None:
+            raise RuntimeError(
+                f"layer {self.layer_idx}: enable_prefix_state_capture needs "
+                "the state caches bound first -- the scratch follows their "
+                "device and dtype"
+            )
+
+        recurrent = self.recurrent_state_cache
+        conv = self.conv_state_cache
+        self._spec_max_candidates = max_candidates
+        self._spec_recurrent_scratch = torch.zeros(
+            max_batch,
+            max_candidates,
+            *recurrent.shape[1:],
+            dtype=recurrent.dtype,
+            device=recurrent.device,
+        )
+        self._spec_conv_scratch = torch.zeros(
+            max_batch,
+            conv.shape[1],
+            conv.shape[2] + max_candidates,
+            dtype=conv.dtype,
+            device=conv.device,
+        )
+        # The state rows this step wrote, kept alongside the states so a batch
+        # reordering between the forward and the verdict cannot misdirect the
+        # commit. int32 to match the block table it comes from.
+        self._spec_index_scratch = torch.zeros(
+            max_batch, dtype=torch.int32, device=recurrent.device
+        )
 
     def commit_verified_state(self, accepted_lengths: torch.Tensor) -> bool:
         """Roll the state back to the accepted prefix of the last step.
@@ -826,49 +887,30 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         no-op while only paged models were served, and the reason it cannot be
         one now.
         """
-        pending = self._pending_verification
-        if pending is None:
-            return False
-        index, prefix_states = pending
-        # Consumed once. A second commit against the same capture would be
-        # applied to a state that had already been rolled back.
-        self._pending_verification = None
-
-        if prefix_states.recurrent_states is None:
+        if self._spec_recurrent_scratch is None:
             return False
 
-        accepted = accepted_lengths.reshape(-1).to(
-            device=index.device, dtype=torch.long
-        )
-        rows = index.shape[0]
-        if accepted.shape[0] > rows:
+        device = self._spec_recurrent_scratch.device
+        accepted = accepted_lengths.reshape(-1).to(device=device, dtype=torch.long)
+        rows = accepted.shape[0]
+        capacity = self._spec_recurrent_scratch.shape[0]
+        if rows > capacity:
             raise ValueError(
-                f"layer {self.layer_idx}: got {accepted.shape[0]} accepted "
-                f"lengths for {rows} state rows; the verdict must be in the "
-                "same batch order as the verification forward"
+                f"layer {self.layer_idx}: got {rows} accepted lengths but the "
+                f"verification scratch holds {capacity} rows; the verdict must "
+                "be in the same batch order as the verification forward"
             )
-        if accepted.shape[0] < rows:
-            # The caller knows about real requests; the forward also ran
-            # batch-padding rows. Those keep the full-acceptance state that
-            # was already written -- they address the allocator's reserved
-            # null page and nothing reads them -- so pad rather than making
-            # every caller reconstruct the padded width.
-            accepted = torch.cat(
-                [
-                    accepted,
-                    torch.full(
-                        (rows - accepted.shape[0],),
-                        prefix_states.num_candidates,
-                        dtype=torch.long,
-                        device=accepted.device,
-                    ),
-                ]
-            )
-        accepted = accepted.clamp(min=1, max=prefix_states.num_candidates)
+        # Clamped to the scratch's candidate capacity, which is K+1. A step
+        # that verified fewer than that wrote only the columns it used, and
+        # since the accepted count cannot exceed what was verified, the stale
+        # tail is never indexed.
+        accepted = accepted.clamp(min=1, max=self._spec_max_candidates)
+
+        index = self._spec_index_scratch[:rows].to(torch.long)
 
         # -- recurrent: pick each row's prefix state, [B, H, Dk, Dv].
-        picked = prefix_states.recurrent_states[
-            torch.arange(accepted.shape[0], device=accepted.device), accepted - 1
+        picked = self._spec_recurrent_scratch[
+            torch.arange(rows, device=device), accepted - 1
         ]
         self.recurrent_state_cache.index_copy_(
             0, index, picked.to(self.recurrent_state_cache.dtype)
@@ -877,9 +919,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # -- conv: the window ending at each row's last accepted token. The
         # same tensor-offset gather the padding case uses, for the same
         # reason: the offset is data and must not reach a shape.
-        if prefix_states.conv_window is not None and self.conv_kernel_size > 1:
+        if self.conv_kernel_size > 1:
             conv = _trailing_window(
-                prefix_states.conv_window, self.conv_kernel_size - 1, accepted
+                self._spec_conv_scratch[:rows],
+                self.conv_kernel_size - 1,
+                accepted,
             )
             self.conv_state_cache.index_copy_(
                 0, index, conv.to(self.conv_state_cache.dtype)
@@ -984,13 +1028,27 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
         if capture:
             output, new_conv_state, new_recurrent_state, prefix_states = result
-            # Retained per layer, keyed by the state rows this step wrote, so
-            # the commit reaches the same slots even if the batch is
-            # reordered before it runs.
-            self._pending_verification = (index, prefix_states)
+            # Written *into* the bound scratch, not returned. See the note on
+            # the scratch fields: extra explicit graph outputs are what the
+            # Native backend could not take, while an in-place write to a
+            # bound buffer is the same shape of thing as the state cache
+            # write immediately below.
+            rows = index.shape[0]
+            candidates = prefix_states.num_candidates
+            self._spec_recurrent_scratch[:rows, :candidates].copy_(
+                prefix_states.recurrent_states.to(
+                    self._spec_recurrent_scratch.dtype
+                )
+            )
+            window = prefix_states.conv_window
+            self._spec_conv_scratch[:rows, :, : window.shape[-1]].copy_(
+                window.to(self._spec_conv_scratch.dtype)
+            )
+            self._spec_index_scratch[:rows].copy_(
+                index.to(self._spec_index_scratch.dtype)
+            )
         else:
             output, new_conv_state, new_recurrent_state = result
-            self._pending_verification = None
 
         # Written optimistically -- the full-acceptance state -- exactly as
         # before. A step whose drafts are all accepted then needs no commit at

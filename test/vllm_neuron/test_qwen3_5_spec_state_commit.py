@@ -47,8 +47,15 @@ def _state_of(layer, slot):
     )
 
 
-def _fresh(config, num_slots=4):
+def _fresh(config, num_slots=4, capture=False, max_batch=2, max_candidates=5):
     layer = _layer(config, num_slots=num_slots)
+    if capture:
+        # Enabled after the caches are bound, because the scratch follows
+        # their device and dtype -- and because the compiled graph writes into
+        # it in place rather than returning it, so it has to exist first.
+        layer.enable_prefix_state_capture(
+            True, max_batch=max_batch, max_candidates=max_candidates
+        )
     return layer
 
 
@@ -67,8 +74,7 @@ def test_committed_state_equals_decoding_only_the_accepted_tokens(accepted):
 
     # Path A: verify all five candidates in one step, then commit to
     # `accepted`.
-    verified = _fresh(config)
-    verified.enable_prefix_state_capture(True)
+    verified = _fresh(config, capture=True, max_candidates=candidates)
     _decode_step(verified, tokens, slots=[1], cached_seq_len=0)
     assert verified.commit_verified_state(torch.tensor([accepted]))
     got = _state_of(verified, 1)
@@ -101,8 +107,7 @@ def test_without_the_commit_the_state_is_wrong_and_says_nothing():
     torch.manual_seed(4)
     tokens = torch.randn(1, 5, config.hidden_size)
 
-    uncommitted = _fresh(config)
-    uncommitted.enable_prefix_state_capture(True)
+    uncommitted = _fresh(config, capture=True, max_candidates=5)
     _decode_step(uncommitted, tokens, slots=[1], cached_seq_len=0)
     without = _state_of(uncommitted, 1)  # no commit
 
@@ -121,8 +126,7 @@ def test_full_acceptance_needs_no_rollback():
     torch.manual_seed(9)
     tokens = torch.randn(1, 4, config.hidden_size)
 
-    layer = _fresh(config)
-    layer.enable_prefix_state_capture(True)
+    layer = _fresh(config, capture=True, max_candidates=4)
     _decode_step(layer, tokens, slots=[1], cached_seq_len=0)
     before = _state_of(layer, 1)
     layer.commit_verified_state(torch.tensor([4]))
@@ -143,8 +147,7 @@ def test_the_commit_composes_across_steps():
     first = torch.randn(1, 4, config.hidden_size)
     second = torch.randn(1, 4, config.hidden_size)
 
-    layer = _fresh(config)
-    layer.enable_prefix_state_capture(True)
+    layer = _fresh(config, capture=True, max_candidates=4)
     _decode_step(layer, first, slots=[1], cached_seq_len=0)
     layer.commit_verified_state(torch.tensor([2]))
     _decode_step(layer, second, slots=[1], cached_seq_len=2)
@@ -176,8 +179,7 @@ def test_each_request_is_rolled_back_to_its_own_accepted_length():
     tokens = torch.randn(2, candidates, config.hidden_size)
     lengths = [1, 3]
 
-    layer = _fresh(config)
-    layer.enable_prefix_state_capture(True)
+    layer = _fresh(config, capture=True, max_candidates=candidates)
     _decode_step(layer, tokens, slots=[1, 2], cached_seq_len=0)
     layer.commit_verified_state(torch.tensor(lengths))
 
@@ -207,8 +209,7 @@ def test_a_verdict_shorter_than_the_batch_pads_to_full_acceptance():
     torch.manual_seed(2)
     tokens = torch.randn(2, 3, config.hidden_size)
 
-    layer = _fresh(config)
-    layer.enable_prefix_state_capture(True)
+    layer = _fresh(config, capture=True, max_candidates=3)
     _decode_step(layer, tokens, slots=[1, 2], cached_seq_len=0)
     optimistic_row_two = _state_of(layer, 2)
     # Only one real request's verdict supplied.
@@ -221,8 +222,7 @@ def test_a_verdict_shorter_than_the_batch_pads_to_full_acceptance():
 def test_a_verdict_longer_than_the_batch_is_refused():
     config = _config()
     tokens = torch.randn(1, 3, config.hidden_size)
-    layer = _fresh(config)
-    layer.enable_prefix_state_capture(True)
+    layer = _fresh(config, capture=True, max_candidates=3)
     _decode_step(layer, tokens, slots=[1], cached_seq_len=0)
     with pytest.raises(ValueError, match="same batch order"):
         layer.commit_verified_state(torch.tensor([1, 1, 1, 1, 1]))
@@ -246,41 +246,54 @@ def test_capture_is_off_by_default_and_commit_is_then_a_no_op():
     torch.testing.assert_close(after[1], before[1], rtol=0, atol=0)
 
 
-def test_a_capture_is_consumed_once():
-    """A second commit would roll back a state already rolled back."""
+def test_committing_the_same_verdict_twice_is_idempotent():
+    """The scratch persists, so a repeat commit re-selects the same state.
+
+    The earlier design consumed the capture so a second commit could not
+    re-apply a rollback. A preallocated scratch cannot do that without a
+    Python side effect from inside the traced forward -- which is what had to
+    go -- so the contract moved to the caller instead: the runner commits once
+    per verification step.
+
+    What is worth pinning is that the weaker contract is still safe. Selecting
+    the same accepted prefix again writes the same state, so a duplicate
+    commit is a no-op rather than a compounding rollback.
+    """
     config = _config()
     torch.manual_seed(6)
     tokens = torch.randn(1, 4, config.hidden_size)
-    layer = _fresh(config)
-    layer.enable_prefix_state_capture(True)
+    layer = _fresh(config, capture=True, max_candidates=4)
     _decode_step(layer, tokens, slots=[1], cached_seq_len=0)
     assert layer.commit_verified_state(torch.tensor([2])) is True
     once = _state_of(layer, 1)
-    assert layer.commit_verified_state(torch.tensor([1])) is False
+    assert layer.commit_verified_state(torch.tensor([2])) is True
     twice = _state_of(layer, 1)
+    torch.testing.assert_close(twice[0], once[0], rtol=0, atol=0)
     torch.testing.assert_close(twice[1], once[1], rtol=0, atol=0)
 
 
 def test_a_single_token_step_captures_nothing():
     """Non-speculative decode has one candidate and nothing to choose."""
     config = _config()
-    layer = _fresh(config)
-    layer.enable_prefix_state_capture(True)
+    layer = _fresh(config, capture=True, max_candidates=3)
     tokens = torch.randn(1, 1, config.hidden_size)
+    before = _state_of(layer, 1)
     _decode_step(layer, tokens, slots=[1], cached_seq_len=0)
-    assert layer._pending_verification is None
-    assert layer.commit_verified_state(torch.tensor([1])) is False
+    # The scratch is untouched, so a commit rolls the state to the state
+    # after 1 token -- which is where the step already left it.
+    layer.commit_verified_state(torch.tensor([1]))
+    after = _state_of(layer, 1)
+    assert not torch.allclose(after[1], before[1])
 
 
 def test_disabling_capture_drops_a_pending_commit():
     """Otherwise a stale capture could be applied a step later."""
     config = _config()
-    layer = _fresh(config)
-    layer.enable_prefix_state_capture(True)
+    layer = _fresh(config, capture=True, max_candidates=3)
     _decode_step(layer, torch.randn(1, 3, config.hidden_size), [1], 0)
-    assert layer._pending_verification is not None
+    assert layer._spec_recurrent_scratch is not None
     layer.enable_prefix_state_capture(False)
-    assert layer._pending_verification is None
+    assert layer._spec_recurrent_scratch is None
     assert layer.commit_verified_state(torch.tensor([1])) is False
 
 
@@ -294,8 +307,7 @@ def test_the_commit_writes_to_the_rows_the_forward_wrote():
     config = _config()
     torch.manual_seed(31)
     tokens = torch.randn(1, 4, config.hidden_size)
-    layer = _fresh(config)
-    layer.enable_prefix_state_capture(True)
+    layer = _fresh(config, capture=True, max_candidates=4)
     _decode_step(layer, tokens, slots=[3], cached_seq_len=0)
     untouched = _state_of(layer, 1)
     layer.commit_verified_state(torch.tensor([2]))
@@ -314,14 +326,12 @@ def test_the_commit_writes_to_the_rows_the_forward_wrote():
 def test_prefix_states_are_one_per_candidate_and_no_more():
     """Bounded scratch: T states, not a growing history."""
     config = _config()
-    layer = _fresh(config)
-    layer.enable_prefix_state_capture(True)
     candidates = 4
+    layer = _fresh(config, capture=True, max_candidates=candidates)
     _decode_step(layer, torch.randn(1, candidates, config.hidden_size), [1], 0)
-    _, prefix = layer._pending_verification
-    assert prefix.num_candidates == candidates
-    assert prefix.recurrent_states.shape[0] == 1
-    assert prefix.recurrent_states.shape[1] == candidates
+    scratch = layer._spec_recurrent_scratch
+    assert scratch.shape[1] == candidates
+    assert scratch.shape[0] == 2  # max_batch, fixed at allocation
 
 
 def test_the_conv_candidates_are_slices_of_one_window():
@@ -331,25 +341,24 @@ def test_the_conv_candidates_are_slices_of_one_window():
     buffer is ``kernel-1 + T`` columns wide however many candidates there are.
     """
     config = _config()
-    layer = _fresh(config)
-    layer.enable_prefix_state_capture(True)
     candidates = 4
+    layer = _fresh(config, capture=True, max_candidates=candidates)
     _decode_step(layer, torch.randn(1, candidates, config.hidden_size), [1], 0)
-    _, prefix = layer._pending_verification
     expected_width = (config.linear_conv_kernel_dim - 1) + candidates
-    assert prefix.conv_window.shape[-1] == expected_width
+    assert layer._spec_conv_scratch.shape[-1] == expected_width
 
 
 def test_the_last_prefix_state_is_the_state_that_was_written():
     """Sanity: the optimistic write is the final candidate's state."""
     config = _config()
     torch.manual_seed(17)
-    layer = _fresh(config)
-    layer.enable_prefix_state_capture(True)
     candidates = 4
+    layer = _fresh(config, capture=True, max_candidates=candidates)
     _decode_step(layer, torch.randn(1, candidates, config.hidden_size), [1], 0)
-    _, prefix = layer._pending_verification
     written = layer.recurrent_state_cache[1]
     torch.testing.assert_close(
-        prefix.recurrent_states[0, -1].to(written.dtype), written, rtol=0, atol=0
+        layer._spec_recurrent_scratch[0, -1].to(written.dtype),
+        written,
+        rtol=0,
+        atol=0,
     )
