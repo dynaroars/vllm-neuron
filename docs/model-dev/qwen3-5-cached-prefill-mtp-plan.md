@@ -32,13 +32,25 @@ throughput optimization and any output difference is a bug.
 
 ## 1. Cached and chunked prefill
 
-- [ ] 1.1 Retain and validate the existing `head_dim=256` cached-attention
+- [x] 1.1 Retain and validate the existing `head_dim=256` cached-attention
   implementation. Select cached attention whenever a request has prior
   context, including prefix hits -- do **not** rely solely on
   `kv_segment_size` to select it.
-- [ ] 1.2 Carry absolute positions, valid token counts and cache lengths
+  *Done:* `Qwen3_5TextConfig.has_cached_prefill_context` (static, resolved at
+  construction) is read once into `Qwen3_5Attention.reads_cache_on_prefill`.
+  The engine's `enable_prefix_caching` now reaches the config through the
+  factory. Validated by `test_qwen3_5_chunked_prefill_e2e.py` (11 tests)
+  against HuggingFace, and confirmed to *fail* under the old
+  `kv_segment_size`-only selection.
+- [x] 1.2 Carry absolute positions, valid token counts and cache lengths
   through every chunk. Padding must leave both convolution and GatedDeltaNet
   recurrent state unchanged.
+  *Verified already in place, not rewritten:* the runner computes
+  `positions_np = num_computed_tokens + arange` (absolute), redirects padding
+  writes to the reserved null block, and passes `num_valid_tokens`;
+  `_trailing_window` ends the conv window at the last real token and
+  `mask_padding` zeroes both `beta` and `g`. The chunk-invariance tests cover
+  the combination.
 - [ ] 1.3 Implement prefix caching with vLLM's `mamba_cache_mode="align"`
   semantics. Replace the fixed "one state page spanning `max_model_len`"
   assumption with aligned state pages plus explicit source/destination state
@@ -121,7 +133,7 @@ throughput optimization and any output difference is a bug.
 
 Reviewable commits, in order:
 
-1. [ ] chunked-prefill completion
+1. [x] chunked-prefill completion -- `86b4de1`-adjacent; see log
 2. [ ] aligned prefix state
 3. [ ] MTP model and loading
 4. [ ] verification and state commit
@@ -185,3 +197,11 @@ Entries appended as work lands; newest last.
   code seams; findings above.
 - 2026-09-09: scope narrowed on request -- EAGLE3 dropped entirely,
   validation restated as MTP vs no-MTP comparison.
+- 2026-09-09: **commit 1 landed.** Cached-attention selection made explicit
+  and validated end-to-end through the hybrid stack. The notable finding is
+  that the *plumbing* for chunking was already correct -- absolute positions,
+  valid-token counts, null-block padding redirection, conv/recurrent padding
+  masks -- and the only real defect was the selection condition, which is
+  also the one with no symptom when it is wrong. 1.5 needed no change beyond
+  a clearer error: prefill is never padded to a `num_seqs` bucket, so the
+  one-row block table is the contract rather than an assumption.

@@ -169,6 +169,14 @@ class Qwen3_5TextConfig:
 
     neuron_config: NeuronConfig | None = None
 
+    #: Whether the engine has automatic prefix caching on. An *engine*
+    #: decision, not a checkpoint property, so the factory reads it off
+    #: ``cache_config`` and attaches it here -- the same route
+    #: ``quant_spec`` takes. Consumed only by
+    #: ``has_cached_prefill_context``; see that property for why attention
+    #: cannot infer this from ``kv_segment_size``.
+    prefix_caching: bool = False
+
     #: What the *checkpoint* says about its own weights, parsed from the
     #: top-level ``quantization_config``. ``None`` for an unquantized
     #: checkpoint. Set by the factory rather than by ``from_hf_config``,
@@ -373,6 +381,44 @@ class Qwen3_5TextConfig:
     def needs_tiled_cached_prefill(self) -> bool:
         """True when cached prefill needs the bounded torch attention path."""
         return self.head_dim > MAX_KERNEL_HEAD_DIM
+
+    @property
+    def has_cached_prefill_context(self) -> bool:
+        """True when a prefill forward may be handed a non-empty KV cache.
+
+        Two independent features put prior context in front of a prefill, and
+        attention has to read the cache for **either** of them:
+
+        * **segmented (chunked) prefill** -- chunk *n* attends to chunks
+          ``0..n-1``, which live only in the cache;
+        * **automatic prefix caching** -- a prefix hit starts the request at
+          ``num_computed_tokens > 0`` with those tokens already cached and
+          *not* re-presented as input.
+
+        Selecting the cached path on ``kv_segment_size`` alone happens to cover
+        both today, but only by a chain of coincidence: this runner refuses APC
+        unless segmented prefill is also on
+        (``neuron_model_runner.py`` -- "Automatic Prefix Caching (APC) requires
+        segmented prefill"), so APC currently implies a non-zero segment size.
+        That is someone else's validation rule, one release away from being
+        relaxed, and the failure mode if it is relaxed is not an exception: it
+        is ``forward_prefill`` running flash attention over the new tokens
+        only, attending to a fraction of the prompt and returning fluent,
+        confident, wrong output. So the condition is stated directly instead of
+        inferred.
+
+        A **static** property, resolved once at construction, never a tensor
+        predicate. The cached path is a superset of the single-shot one -- it
+        gathers the whole addressable context and masks by absolute position,
+        so it is equally correct when there is no prior context, merely slower
+        -- which is what lets one compile-time answer serve every request. A
+        per-request answer would be a data-dependent branch on
+        ``cached_seq_len``, and that is precisely the shape Dynamo refuses.
+        """
+        return bool(self.prefix_caching) or bool(
+            self.neuron_config is not None
+            and self.neuron_config.kv_segment_size_buckets
+        )
 
     # ------------------------------------------------------------------
     # Construction

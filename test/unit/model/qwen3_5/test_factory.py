@@ -18,6 +18,11 @@ from vllm_neuron.model.qwen3_5.quantization import (
 )
 from vllm_neuron.model.registry import get_models
 
+#: The factory logs cached-prefill selection at INFO, and this package's
+#: logging config leaves module loggers above that, so caplog has to name
+#: the logger rather than only raising the root level.
+_FACTORY_LOGGER = "vllm_neuron.model.qwen3_5.factory"
+
 
 class _NeuronConfigStub:
     def __init__(self, quantization=None, kv_segment_size_buckets=None):
@@ -150,7 +155,7 @@ def test_accepts_the_block_scaled_fp8_checkpoint_it_can_now_read(caplog):
     config.quant_spec = Qwen3_5QuantizationSpec(
         weight_format=WeightFormat.FP8_BLOCK128
     )
-    with caplog.at_level("INFO"):
+    with caplog.at_level("INFO", logger=_FACTORY_LOGGER):
         Qwen3_5ForCausalLM._validate_config(config, _NeuronConfigStub())
     assert "block-scaled FP8" in caplog.text
     # The GDN surprise is worth saying out loud: this format quantizes it.
@@ -206,11 +211,12 @@ def test_rejects_unsupported_tp_degree_at_startup():
 
 
 def test_accepts_bounded_cached_prefill_at_head_dim_256(caplog):
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("INFO", logger=_FACTORY_LOGGER):
         Qwen3_5ForCausalLM._validate_config(
             Qwen3_5TextConfig(), _NeuronConfigStub(kv_segment_size_buckets=[2048])
         )
     assert "bounded query tiles" in caplog.text
+    assert "segmented prefill=True" in caplog.text
 
 
 def test_single_shot_prefill_is_accepted_when_no_segment_buckets_are_set():
@@ -219,6 +225,27 @@ def test_single_shot_prefill_is_accepted_when_no_segment_buckets_are_set():
         Qwen3_5ForCausalLM._validate_config(
             Qwen3_5TextConfig(), _NeuronConfigStub(kv_segment_size_buckets=buckets)
         )
+
+
+def test_prefix_caching_alone_announces_that_prefill_reads_the_cache(caplog):
+    """APC without chunking still puts a cache in front of prefill.
+
+    This is the configuration the old ``kv_segment_size``-only selection would
+    have got wrong, so the factory has to see it as cached prefill.
+    """
+    config = Qwen3_5TextConfig()
+    config.prefix_caching = True
+    with caplog.at_level("INFO", logger=_FACTORY_LOGGER):
+        Qwen3_5ForCausalLM._validate_config(
+            config, _NeuronConfigStub(kv_segment_size_buckets=None)
+        )
+    assert "prefix caching=True" in caplog.text
+    assert "segmented prefill=False" in caplog.text
+
+
+def test_prefix_caching_defaults_off_outside_an_engine():
+    """Unit tests and offline tools must get the single-shot path."""
+    assert Qwen3_5ForCausalLM._prefix_caching_enabled() is False
 
 
 def test_tp_degree_defaults_to_one_outside_an_engine():

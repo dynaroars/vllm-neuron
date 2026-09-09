@@ -82,6 +82,10 @@ class Qwen3_5ForCausalLM(nn.Module):
         # never reaches ``text_config``, so it is read here and attached
         # rather than in ``from_configs``.
         config.quant_spec = read_quantization_spec(hf_config)
+        # Engine-level, not checkpoint-level, so it arrives the same way.
+        # Attention selects its prefill path from this; see
+        # ``Qwen3_5TextConfig.has_cached_prefill_context``.
+        config.prefix_caching = cls._prefix_caching_enabled()
         cls._validate_config(config, neuron_config)
 
         if vision_neuron_config is not None:
@@ -196,12 +200,42 @@ class Qwen3_5ForCausalLM(nn.Module):
         tp_degree = cls._tp_degree()
         resolve_sharding(config, tp_degree)
 
-        if neuron_config is not None and neuron_config.kv_segment_size_buckets:
-            logger.warning(
-                "Qwen3.5 cached prefill uses bounded query tiles at head_dim=%d; "
-                "the recurrence consumes one prefill bucket at a time.",
+        # Read the segment buckets off the argument rather than off
+        # ``config.neuron_config``. They are the same object in the real path
+        # -- ``from_configs`` attaches it -- but ``_validate_config`` is also
+        # called directly, with the config and the neuron config as separate
+        # arguments, and inferring from the config there would silently report
+        # "not chunked" for a chunked run.
+        segmented = bool(
+            neuron_config is not None and neuron_config.kv_segment_size_buckets
+        )
+        if segmented or config.prefix_caching:
+            logger.info(
+                "Qwen3.5 prefill reads the KV cache (segmented prefill=%s, "
+                "prefix caching=%s): attention gathers the whole addressable "
+                "context and masks by absolute position, in bounded query "
+                "tiles at head_dim=%d. The recurrence consumes one prefill "
+                "bucket at a time.",
+                segmented,
+                bool(config.prefix_caching),
                 config.head_dim,
             )
+
+    @staticmethod
+    def _prefix_caching_enabled() -> bool:
+        """Whether the engine turned on automatic prefix caching.
+
+        Defaults to ``False`` outside an engine, which is what every unit test
+        and offline tool wants: no engine means no prefix hits, and the
+        single-shot prefill path is the one they are checking.
+        """
+        try:
+            from vllm.config import get_current_vllm_config
+
+            cache_config = get_current_vllm_config().cache_config
+            return bool(getattr(cache_config, "enable_prefix_caching", False))
+        except Exception:  # pragma: no cover - unit tests run outside an engine
+            return False
 
     @staticmethod
     def _tp_degree() -> int:

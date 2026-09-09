@@ -18,10 +18,14 @@ projection, RoPE and ``o_proj`` into one call. Qwen3.5 needs partial RoPE
 between attention and ``o_proj``, which the fused ``W_out`` leaves nowhere to
 insert. Correctness first; fusing is a later, measured change.
 
-*Segmented prefill is unavailable.* ``attention_segmented_cte`` raises above
-head_dim 128 -- a head must fit in one SBUF partition -- and Qwen3.5's is 256.
-``NF.flash_attention`` falls back to torch at that width rather than raising, so
-prefill uses it and ``max_model_len`` is bounded by the single-shot limit.
+*The segmented-attention kernel is unavailable, but chunked prefill is not.*
+``attention_segmented_cte`` raises above head_dim 128 -- a head must fit in one
+SBUF partition -- and Qwen3.5's is 256. So prefill-with-context does not go
+through that kernel; it goes through ``cached_prefill_attention``, which
+gathers the whole addressable context, masks by absolute position, and bounds
+the score matrix by tiling the *query* axis rather than the key axis. Selected
+by ``Qwen3_5Attention.reads_cache_on_prefill`` whenever the engine may hand
+this graph prior context -- chunked prefill or a prefix-cache hit.
 
 *Every cache read is a fixed-size gather plus a mask.* No Python ``int`` derived
 from ``cached_seq_len`` may size a slice: nine consecutive DeepSeek-V4 device
@@ -51,6 +55,7 @@ from .attention import (
     Qwen3_5RotaryEmbedding,
     apply_output_gate,
     apply_partial_rotary_pos_emb,
+    cached_prefill_attention,
     double_freqs,
     split_query_and_gate,
 )
@@ -265,6 +270,12 @@ class Qwen3_5Attention(nn.Module):
             )
         )
 
+        # Resolved once, at construction: whether a prefill forward may be
+        # handed prior context in the cache, and must therefore read it. See
+        # ``Qwen3_5TextConfig.has_cached_prefill_context`` for why this is a
+        # static property and not a per-request test.
+        self.reads_cache_on_prefill = config.has_cached_prefill_context
+
         self.q_norm = Qwen3_5RMSNorm(self.head_dim, config.rms_norm_eps, self.dtype)
         self.k_norm = Qwen3_5RMSNorm(self.head_dim, config.rms_norm_eps, self.dtype)
 
@@ -433,13 +444,25 @@ class Qwen3_5Attention(nn.Module):
 
         self._write_cache(key, value, meta["slot_mapping"], meta["block_size"])
 
-        if meta.get("kv_segment_size", 0) > 0:
-            from .attention import cached_prefill_attention
-
+        # Either the engine told this graph it may see prior context, or this
+        # particular metadata carries a segment size. The first is the durable
+        # signal and the second is kept because callers that build metadata by
+        # hand -- the oracle and paged-state tests, `run_cached_prefill_device`
+        # -- set it without going through the factory that resolves the first.
+        if self.reads_cache_on_prefill or meta.get("kv_segment_size", 0) > 0:
             if positions is None:
                 raise ValueError("cached prefill requires absolute positions")
             if meta["block_table_tensor"].shape[0] != 1:
-                raise ValueError("cached prefill requires one request per batch")
+                # The scheduler contract: one prefill request per batch, with
+                # decode batches scheduled separately. Prefill is never padded
+                # up to a `num_seqs` bucket -- `get_decode_padded_batch_size`
+                # returns `num_reqs` unchanged once the query length exceeds
+                # the decode threshold -- so more than one row here means the
+                # contract changed, not that a row is padding.
+                raise ValueError(
+                    "cached prefill requires one request per batch; got "
+                    f"{meta['block_table_tensor'].shape[0]} block-table rows"
+                )
             cached_k, cached_v = self._gather_cache(meta["block_table_tensor"])
             key_rep = cached_k[0].repeat_interleave(self.num_kv_groups, dim=0)
             value_rep = cached_v[0].repeat_interleave(self.num_kv_groups, dim=0)
