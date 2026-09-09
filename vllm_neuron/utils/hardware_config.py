@@ -50,6 +50,15 @@ _INSTANCE_CONFIGS: dict[str, InstanceConfig] = {
             "0000:f6:00.0",  # ND 15
         ),
     ),
+    # trn2.3xlarge carries a single Trainium2 device and a single EFA adapter,
+    # at a BDF unrelated to any entry in the 16-device trn2 map above. Without
+    # its own entry the ND0 lookup lands on the 48xlarge's "0000:c9:00.0",
+    # which does not exist on this instance, and EFA affinity raises.
+    "trn2-3xl": InstanceConfig(
+        instance_family="trn2-3xl",
+        max_neuron_devices=1,
+        efa_bdf_mapping=("0000:32:00.0",),  # ND 0
+    ),
     "trn3pd": InstanceConfig(
         instance_family="trn3pd",
         max_neuron_devices=16,
@@ -133,6 +142,10 @@ def get_instance_family() -> str:
     if family.startswith("trn3"):
         return "trn3pds"
     if family.startswith("trn2"):
+        # The single-device trn2.3xlarge has its own EFA BDF; every other trn2
+        # size shares the 16-device layout.
+        if product_name == "trn2.3xlarge":
+            return "trn2-3xl"
         return "trn2"
     return family
 
