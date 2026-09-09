@@ -37,6 +37,8 @@ whole oversized pool as graph I/O. Details in failure 4.
 | **Prefill** graph extraction (target **and** draft) | ok, all 4 ranks |
 | **Decode** graph extraction, KV pool unbounded | fails, `NCC_EOOM002` |
 | **Decode** graph extraction, pool bounded | fails, draft tracing |
+| Draft tracing, logits gathered | ok, all 4 ranks |
+| Draft graph **lowering** (`hlo2penguin`) | **fails**, `NCC_EMOD023` |
 
 So the draft model, the proposer, the capability seam, the hidden-state
 contract and the separate draft KV cache all reach the device intact. The
@@ -235,6 +237,49 @@ The general lesson is about controls. Three of these came from comparing the
 draft's graph against the target's, and the target is a poor control for
 anything the draft does that the target does not do at all.
 
+### 6. The draft's base graph does not lower -- the open blocker
+
+With everything above fixed, at TP=4/PP=1 the draft loads, traces, and has its
+prefill *and* decode graphs captured on all four ranks. What fails is the
+lowering of the draft's own graph:
+
+```
+Failed to warmup for prefill bucket 2048: Compilation error for
+    operation=mtp_draft
+  [NCC_EMOD023] The StableHLO module could not be converted to HLO.
+      Not all StableHLO ops are supported in HLO.
+```
+
+Four facts bound it.
+
+**It is the draft's graph, not the target's.** `operation=mtp_draft` is the
+`model_name` the MTP proposer sets. Every target graph in the same run
+converts.
+
+**It is not the propose loop.** `K=1` fails identically to `K=2`, and at `K=1`
+the loop runs `range(K-1) == 0` times, so the unrolled recurrent steps,
+`compute_slot_mapping` and the per-step metadata are absent from the graph.
+The failure is in the *base* predictor pass.
+
+**It is not any single op that can be named by comparison.**
+`probe_lowering_failure.sh` re-runs the lowering pass on the preserved
+modules in about a second each and reports **4 failing and 3 converting
+partitions of the same graph**. Both sets contain `@AwsNeuronArgMax` and
+`@AwsNeuronCustomNativeKernel`, so neither can be the cause, and the op *sets*
+of the failing and converting partitions are otherwise identical.
+
+**The compiler will not localize it.** `NCC_EMOD023` says only "not all
+StableHLO ops are supported"; the driver classifies it as
+`An Internal Compiler Error has occurred`, and re-running `hlo2penguin` by hand
+with `--verbose=info --logfile-verbose=debug` adds nothing.
+
+So this is where it stands: a lowering gap that reproduces in one second on a
+preserved module, with converting siblings to diff against, and no op-level
+message from the tool. The next step is either bisecting inside the 27 KB
+binary MLIR partitions (they are bytecode, not text) or handing the preserved
+modules to whoever owns `neuronx-cc`, which the probe script exists to make
+easy.
+
 ## Reproducing
 
 ```
@@ -259,3 +304,12 @@ BLOCKS=16 ./tools/qwen3_5/serve_mtp_tp4.sh 8300 2
 `compare_mtp_runs.py` exits non-zero if the greedy token streams differ, which
 is the acceptance criterion: MTP is a throughput optimization, so under greedy
 sampling any output difference is a bug.
+
+To work the open blocker:
+
+```
+# Preserve the modules, then find the failing partition in ~1s each:
+KEEP_ARTIFACTS=1 TORCH_NEURONX_DEBUG_DIR=/tmp/mtp-art \
+  ./tools/qwen3_5/serve_mtp_tp4.sh 8300 2
+./tools/qwen3_5/probe_lowering_failure.sh /tmp/mtp-art
+```
