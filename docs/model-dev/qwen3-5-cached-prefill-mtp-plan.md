@@ -1,0 +1,187 @@
+# Qwen3.5 cached prefill and MTP serving -- implementation plan
+
+Tracking document for the work on branch `feat/qwen3-5-cached-prefill-mtp`
+(branched from `qwen3.5-on-0.24` at `a111c21`).
+
+Status legend: `[ ]` not started, `[~]` in progress, `[x]` done,
+`[!]` blocked or deliberately not done (reason recorded inline).
+
+## Summary
+
+Complete the existing cached-prefill foundation, add cross-request prefix
+reuse, and implement the checkpoint's lightweight MTP predictor with correct
+speculative verification. The installed vLLM 0.24 implementation is the
+behavioral reference.
+
+Target: dense, text-only Qwen3.5-family models, tensor parallelism, existing
+BF16/FP8 support. Pipeline parallelism is excluded.
+
+**EAGLE3 is out of scope entirely.** The existing EAGLE3 proposer and draft
+model are neither extended nor preserved as a compatibility target, and
+EAGLE3 regressions are not part of acceptance. Where EAGLE-only dispatch
+assumptions sit in shared code, they are replaced with explicit proposer
+capabilities because MTP needs a different dispatch -- not in order to keep
+EAGLE3 working.
+
+**Validation is MTP versus no-MTP.** Every correctness claim about
+speculation is made by comparing a run with
+`speculative_config={"method": "mtp", ...}` against the same run with
+speculation disabled on the same checkpoint, prompts and sampling
+parameters. Greedy decoding must produce identical tokens; MTP is a
+throughput optimization and any output difference is a bug.
+
+## 1. Cached and chunked prefill
+
+- [ ] 1.1 Retain and validate the existing `head_dim=256` cached-attention
+  implementation. Select cached attention whenever a request has prior
+  context, including prefix hits -- do **not** rely solely on
+  `kv_segment_size` to select it.
+- [ ] 1.2 Carry absolute positions, valid token counts and cache lengths
+  through every chunk. Padding must leave both convolution and GatedDeltaNet
+  recurrent state unchanged.
+- [ ] 1.3 Implement prefix caching with vLLM's `mamba_cache_mode="align"`
+  semantics. Replace the fixed "one state page spanning `max_model_len`"
+  assumption with aligned state pages plus explicit source/destination state
+  indices.
+- [ ] 1.4 Reuse a prefix only at a boundary where full-attention KV *and*
+  every recurrent-layer snapshot are available. Copy shared snapshots into
+  writable request state before continuation; handle eviction, preemption,
+  cancellation and request-slot reuse.
+- [ ] 1.5 Keep the existing scheduler contract: one prefill request per
+  batch, decode batches scheduled separately. Mixed prefill/decode batches
+  are out of scope.
+
+## 2. MTP and speculative verification
+
+- [ ] 2.1 Register a Qwen3.5 MTP draft architecture; support
+  `speculative_config={"method": "mtp", "num_speculative_tokens": K}` using
+  the target checkpoint.
+- [ ] 2.2 Build the predictor from its dedicated `mtp.*` decoder layer,
+  fusion projection and norms. Use target embedding/head weights, sharing
+  device parameters where compatible. Preserve checkpoint precision rules;
+  fail clearly when required MTP weights are missing.
+- [ ] 2.3 Match upstream token/hidden-state alignment and normalization
+  exactly. Invoke the predictor repeatedly to propose multiple tokens; never
+  load a second full target model.
+- [ ] 2.4 Add an MTP proposer on the existing draft compilation, cache
+  allocation and rejection-sampling infrastructure. Replace EAGLE-only
+  dispatch assumptions (`EagleProposer.__init__`'s
+  `assert self.method == "eagle3"`, and the runner's dispatch on it) with
+  explicit proposer capabilities. EAGLE3 behavior is not a constraint: the
+  capability seam exists so MTP can dispatch differently, and the EAGLE3
+  path is left as-is without being re-validated.
+- [ ] 2.5 Extend the target forward contract to return verification logits
+  and MTP input hidden states. Compile verification buckets for K+1 input
+  positions; maintain separate draft KV caches.
+- [ ] 2.6 During verification, retain convolution and recurrent state after
+  each candidate input in bounded scratch storage. Select the checkpoint
+  matching the accepted input prefix after rejection sampling; the correction
+  or bonus token is consumed on the following step.
+- [ ] 2.7 Implement the runner's currently empty state-update hook. Apply
+  state selection before another forward or prefix-cache publication, keyed
+  by request identity. Mask rejected KV positions and realign draft history.
+- [ ] 2.8 Support synchronous scheduling, existing on-device greedy
+  rejection, and CPU probabilistic rejection. Reject asynchronous MTP
+  explicitly until its state-commit ordering is implemented and tested.
+- [ ] 2.9 Support MTP together with aligned prefix caching: resume or
+  reconstruct draft context from the valid shared prefix, recomputing the
+  boundary token needed to obtain its target hidden state.
+
+## 3. Validation and acceptance
+
+- [ ] 3.1 Component parity: chunked attention and recurrent state vs full
+  prefill; MTP weights, intermediate activations and logits vs installed
+  upstream. Cover TP sharding and FP8 checkpoint loading.
+- [ ] 3.2 State lifecycle: partial/exact prefix hits, divergent
+  continuations sharing a prefix, noncontiguous blocks, padding, eviction,
+  preemption, cancellation, batch reordering.
+- [ ] 3.3 Speculation, always as MTP-vs-no-MTP on the same checkpoint and
+  inputs: K=1,2,4; zero/partial/full acceptance; EOS; context limits;
+  changing batch membership. After each rejection, compare committed state
+  and subsequent logits against the no-MTP run of the same prompt.
+- [ ] 3.4 Combined serving: cold prompts, chunked prompts and shared
+  prefixes, each run twice -- MTP enabled and MTP disabled -- and compared.
+  Greedy decoding must be token-identical between the two; probabilistic
+  rejection is validated separately (distributional, not token-identical).
+- [ ] 3.5 Device ladder: `/home/ubuntu/.venv-torch-neuronx-dev`, isolated
+  compile caches, component checks before full-model runs. 0.8B checkpoint
+  first, then the existing 27B FP8 configuration at TP=4; TP=8 when hardware
+  is available.
+- [ ] 3.6 Record compile time, peak memory, prefix-cache hits, TTFT,
+  inter-token latency, throughput, MTP acceptance rate -- each with its
+  no-MTP counterpart on the same workload, so the benefit is a measured
+  delta rather than a standalone number. Demonstrate reduced repeated-prefix
+  computation and an MTP throughput benefit on a documented representative
+  workload.
+- [ ] 3.7 Run the existing Qwen state/cache/parity tests. Update serving
+  examples and the stale known-issues document with measured support and
+  remaining restrictions. EAGLE3 regressions are explicitly not run.
+
+## 4. Delivery and defaults
+
+Reviewable commits, in order:
+
+1. [ ] chunked-prefill completion
+2. [ ] aligned prefix state
+3. [ ] MTP model and loading
+4. [ ] verification and state commit
+5. [ ] combined serving validation
+
+Defaults and interpretations:
+
+- Cross-request prefix reuse is included -- it is the default reading of
+  "cached prefill".
+- Support aligned caching only; reject `mamba_cache_mode="all"` with MTP,
+  matching the installed upstream restriction.
+- MTP stays opt-in; ordinary decoding remains available without allocating
+  speculative state buffers. That no-MTP path is also the validation
+  reference, so it has to stay exercised.
+- EAGLE3 is ignored: not extended, not preserved, not regression-tested.
+
+## Findings from the survey (2026-09-09)
+
+Recorded here so the implementation does not re-derive them.
+
+- **Upstream reference is exact**: `vllm/model_executor/models/qwen3_5_mtp.py`
+  in the installed 0.24. `Qwen3_5MultiTokenPredictor` = shared
+  `embed_tokens`, `fc: 2H -> H` (ColumnParallel, `gather_output=True`, no
+  bias), one `Qwen3_5DecoderLayer(layer_type="full_attention")`, plus
+  `norm`, `pre_fc_norm_hidden`, `pre_fc_norm_embedding`. Forward is
+  `fc(cat[pre_fc_norm_embedding(embed(ids)), pre_fc_norm_hidden(h)])` ->
+  layer (residual `None`) -> `norm`. It is the module that raises on
+  `mamba_cache_mode == "all"`.
+- **The MTP layer is a full-attention layer, not GDN.** So the draft carries
+  its own KV cache and *no* recurrent state -- which is why the hard part of
+  2.6/2.7 is the *target's* GDN state, not the draft's.
+- **Checkpoint has exactly the 15 tensors** the module wants
+  (`mtp.fc`, `mtp.layers.0.*`, `mtp.norm`, `mtp.pre_fc_norm_{hidden,embedding}`),
+  and they are shape-identical to a target full-attention layer:
+  0.8B `q_proj [4096, 1024]` (8 heads x 2 for `attn_output_gate` x 256),
+  `o_proj [1024, 2048]`, `fc [1024, 2048]`. `mtp_num_hidden_layers=1`,
+  `mtp_use_dedicated_embeddings=false`, `tie_word_embeddings=true` -- so
+  embed and head both come from the target.
+- **Seams to change**: `vllm_neuron/vllm/spec_decode/eagle.py:43`
+  (`assert self.method == "eagle3"`) and
+  `vllm_neuron/vllm/worker/neuron_model_runner.py:8338`
+  (`_update_states_after_model_execute`, a documented no-op whose docstring
+  says "Neuron does not support hybrid models yet" -- that is the hook 2.7
+  has to fill).
+- **Existing cached-prefill foundation** landed in `31a3be1`:
+  `attention.py::cached_prefill_attention` (tiled, masks by absolute
+  position) selected in `model.py::forward_prefill` on
+  `meta.get("kv_segment_size", 0) > 0` -- the selection condition 1.1 has to
+  widen -- and requires `block_table_tensor.shape[0] == 1`.
+- **`docs/model-dev/qwen3-5-known-issues.md` is stale** in two entries:
+  "Chunked/segmented prefill is unavailable" and "Multi-token prediction
+  (MTP) is not implemented". Both are this work's subject; 3.7 rewrites
+  them.
+
+## Progress log
+
+Entries appended as work lands; newest last.
+
+- 2026-09-09: branch created from `a111c21`; plan recorded.
+- 2026-09-09: surveyed upstream reference, checkpoint tensors and the two
+  code seams; findings above.
+- 2026-09-09: scope narrowed on request -- EAGLE3 dropped entirely,
+  validation restated as MTP vs no-MTP comparison.
