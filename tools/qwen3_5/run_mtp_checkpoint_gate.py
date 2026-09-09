@@ -123,9 +123,23 @@ def check_required_tensors(checkpoint: SafetensorsCheckpoint) -> None:
 
 
 def check_weights_land(config, checkpoint_path, cache_dir) -> Qwen3_5MTPForCausalLM:
-    model = Qwen3_5MTPForCausalLM(config, num_speculative_tokens=1).eval()
+    # Built on **meta**, exactly as MTPProposer.compile_and_load_draft_model
+    # builds it. Not a detail: a model constructed with real storage loads
+    # fine by copying into its parameters, while a meta-built one has shapes
+    # and dtypes but no storage and raises "Cannot copy out of meta tensor".
+    # Constructing on CPU here would have made this gate pass while every
+    # device serve failed at startup -- which is precisely what happened.
+    with torch.device("meta"):
+        model = Qwen3_5MTPForCausalLM(config, num_speculative_tokens=1)
+    model = model.eval()
     # load_weights raises on any missing or unexpected key, which is the check.
     model.load_weights(checkpoint_path, torch.device("cpu"), cache_dir)
+    still_meta = [n for n, p in model.named_parameters() if p.is_meta]
+    if still_meta:
+        raise SystemExit(
+            f"FAIL: {len(still_meta)} parameter(s) are still on meta after "
+            f"loading: {still_meta[:5]}"
+        )
     filled = sum(p.numel() for p in model.parameters())
     logger.info(
         "PASS: every mapped parameter filled (%d parameters, %.1fM elements)",

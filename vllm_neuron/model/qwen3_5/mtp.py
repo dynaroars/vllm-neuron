@@ -744,7 +744,16 @@ class Qwen3_5MTPForCausalLM(nn.Module):
             if tensor.dtype != want:
                 rank_sharded[name] = tensor.to(want)
 
-        missing, unexpected = self.load_state_dict(rank_sharded, strict=False)
+        # ``assign=True``, not a plain copy. The proposer builds this model
+        # under ``torch.device("meta")`` -- as the EAGLE path does -- so the
+        # parameters have shapes and dtypes but no storage, and copying into
+        # them raises "Cannot copy out of meta tensor; no data!". Assigning
+        # replaces the parameter objects with the loaded tensors instead,
+        # which is also what makes the dtype normalization above meaningful:
+        # after an assign the parameter's dtype is whatever was assigned.
+        missing, unexpected = self.load_state_dict(
+            rank_sharded, strict=False, assign=True
+        )
         if unexpected:
             raise RuntimeError(f"MTP checkpoint had unexpected keys: {unexpected}")
         if missing:
