@@ -1215376,3 +1215376,111 @@ own is misleading.
 pool (210-615 s). Chunked prefill is on in this regime, since
 `max_num_batched_tokens` stays at 2048 -- so a long-context run differs from
 the 2048 runs in more than context alone.
+
+## Merging compact KV cache: correct for the target, wrong for the draft
+
+`qwen3.5-on-0.24` gained compact KV allocation (commit `1b9bb67`). Instead of
+every layer's alias exposing the whole allocator pool, each cache group gets
+its own small physical page space and the runner remaps scheduler block IDs
+into it before the graph sees a block table or slot mapping. On the 27B it
+took warmed TPOT from 230.6 ms to 143.5 ms.
+
+It merged with no conflicts, which is not the same as being safe: it touches
+`neuron_model_runner.py`, and the MTP draft consumes the target's attention
+metadata.
+
+### What the merge does here
+
+Enabled, the log reads `physical blocks per group=[2, 2, 2, 9] ... across 25
+independent layer tensors` -- 24 target layers plus the draft's one, so the
+draft's cache is compact-allocated too and its layer sits in the
+full-attention group with the target's.
+
+### Verified by comparing token IDs, not by eye
+
+Everything is greedy, so a correct implementation must reproduce the
+non-speculative baseline exactly. Comparing saved `token_ids` across runs at
+identical settings (K=1, 512 output tokens, 2048 context):
+
+| comparison | result | conclusion |
+| --- | --- | --- |
+| base pre-merge vs MTP pre-merge | 512/512 identical | verification was sound |
+| base pre-merge vs base compact | 512/512 identical | **compact is correct for the target** |
+| base compact vs MTP compact | diverges at token 1, 48/512 and 24/512 | **MTP + compact is wrong** |
+
+And compact is faster on this model too: 31.20 ms/token against 33.58, TTFT
+142 ms against 155 ms.
+
+Acceptance collapsed alongside it, 0.43-0.54 down to 0.135-0.149, which is the
+signature of a draft reading the wrong KV rather than of a slower one.
+
+The failure is quiet. The served text stays coherent and keeps reciting the
+prompt's facts correctly -- "Paris is the capital of France", and so on -- so
+nothing about it looks broken; only a token-level comparison against the
+baseline shows it. A hypothesis that the null/padding pages were being read
+unmasked, and that compact merely changed which garbage sat there, is refuted
+by the middle row: the target is bit-identical, so nothing is leaking into it.
+
+### The interlock that was missing
+
+`requires_compact_kv_cache_tensors` is a model-level flag with no interlock
+against speculative decoding, so enabling MTP on the merged branch silently
+produced wrong output. Silence is the real defect here.
+
+It is also worth being precise about what the divergence proves, because the
+obvious reading is wrong. A draft that merely reads bad KV cannot change the
+output at all: rejection sampling reproduces the target's distribution
+whatever the proposal distribution is, which is the entire point of it. A bad
+draft costs acceptance, not correctness -- and under greedy decoding a correct
+speculative implementation must reproduce the baseline token for token.
+
+So the divergence is not explained by "the draft's proposals got worse". It
+says something in the *verification* path is wrong under compact: the target's
+forward over the proposed tokens, the slot mapping the rejected tokens are
+written through, or the accepted-prefix state rollback. The collapsed
+acceptance is a second symptom, and the economical explanation covering both
+is that the draft's writes land in pages the target also uses -- which would
+corrupt the target's KV during verification and degrade the proposals at the
+same time. That hypothesis was tested and refuted, along with two
+others.
+
+### Three refuted explanations
+
+Recorded because each looked convincing and each cost a device run or a
+careful read, and because the root cause is still open.
+
+1. **The draft's own cache pages.** Leaving the draft's single layer at full
+   pool size while the target stays compact changes nothing: acceptance stays
+   at 0.14 and the output still diverges. So the draft's own page space is not
+   where this goes wrong.
+2. **An unremapped `full_block_table_tensor`.** The spec-decode slot
+   correction needs indices into the untrimmed cache, which looked like a
+   plausible place for scheduler IDs to survive. It is not: the runtime
+   builds it as `blk_table_tensor.clone()` from
+   `blk_table.get_device_tensor(...)`, which is the remapped device tensor,
+   so it carries compact IDs like everything else.
+3. **The async spec-decode slot correction.** `correct_spec_decode_positions_
+   and_slot_mapping` rewrites slot mappings for rejected positions, which
+   would explain corruption confined to the speculative path. But it exists
+   for *async* scheduling, which the MTP proposer refuses outright and which
+   the serve script disables, so it never runs in this configuration.
+
+The remaining hypothesis class is a write landing outside the compact tensor
+-- the sentinel `-1` block ID producing a negative slot, say -- which a large
+pool would absorb in slack and a 9-page pool would not. Testing it wants an
+assertion that every non-sentinel slot falls inside
+`compact_blocks[group] * block_size`, checked on device. That is the
+instrument to build next, rather than a fourth guess: the pattern of this
+whole bring-up is that reasoning from comparison lost every time and making
+the machine name the answer won every time.
+
+### What ships
+
+Compact allocation yields to speculative decoding rather than the reverse:
+when a drafter is installed, compact is disabled with a warning that names the
+consequence. Both configurations are then correct -- speculative decoding
+behaves exactly as it did before the merge, and every non-speculative run
+keeps the optimization, which is where its measured win actually is. The gate
+is pinned by `test/unit/vllm/worker/test_compact_spec_interlock.py`, because
+it is a few lines inside a 9,000-line `initialize_kv_cache` and is exactly
+the sort of thing a future merge drops.

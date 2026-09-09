@@ -9074,6 +9074,39 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         compact_tensors = bool(
             getattr(self.model, "requires_compact_kv_cache_tensors", False)
         )
+        if compact_tensors and self.drafter is not None:
+            # Compact allocation and speculative decoding are not yet correct
+            # together, so the faster one yields rather than the correct one.
+            #
+            # Measured with MTP K=1 at 512 output tokens, everything greedy so
+            # a correct implementation must reproduce the non-speculative
+            # baseline token for token: the target under compact is
+            # bit-identical to it (512/512) and MTP without compact is
+            # bit-identical to it (512/512), but the two together diverge at
+            # the first token (48/512). Acceptance falls from 0.43-0.54 to
+            # 0.14 at the same time.
+            #
+            # Root cause is not established. Three explanations were tested
+            # and refuted: the draft's own cache pages (leaving that one layer
+            # at full pool size changes nothing), an unremapped
+            # `full_block_table_tensor` (it is a clone of the remapped device
+            # tensor), and the async spec-decode slot correction (this
+            # configuration rejects async scheduling, so it never runs).
+            # Details in docs/model-dev/qwen3-5-mtp-device-bringup.md.
+            #
+            # Disabling rather than raising keeps both configurations correct:
+            # speculative decoding stays available and behaves exactly as it
+            # did before the merge, and every non-speculative run keeps the
+            # optimization. What must not happen is the two silently combining
+            # -- the served text stays fluent and only a token-level
+            # comparison reveals it.
+            logger.warning(
+                "Compact KV cache disabled: not correct with speculative "
+                "decoding (%s), which silently changes the sampled tokens. "
+                "Non-speculative serving keeps compact allocation.",
+                self._spec_method_name(),
+            )
+            compact_tensors = False
         if compact_tensors:
             if not isolate_shared_tensors:
                 raise ValueError("compact KV cache requires independent layer tensors")
@@ -9097,14 +9130,6 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 for i, group in enumerate(kv_cache_config.kv_cache_groups)
                 for layer_name in group.layer_names
             }
-            logger.info(
-                "Compact KV cache enabled: physical blocks per group=%s "
-                "(includes reserved null block), %.2f GiB across %d "
-                "independent layer tensors",
-                compact_blocks,
-                sum(layer_compact_bytes.values()) / (1024**3),
-                len(layer_compact_bytes),
-            )
         else:
             self._compact_kv_block_mappers = None
             layer_compact_bytes = {}
