@@ -175,23 +175,23 @@ class Qwen3_5ForCausalLM(nn.Module):
                 spec.weight_format.value,
             )
 
-        # Multi-token prediction is out of scope. This used to raise, on the
-        # premise that no released checkpoint ships MTP weights so honouring
-        # the config would build a subtree nothing could fill. That premise is
-        # wrong: Qwen3.5-0.8B and Qwen3.8-27B both ship 15 `mtp.*` tensors, and
-        # both declare mtp_num_hidden_layers=1. Raising therefore made every
-        # real checkpoint unservable at every TP degree.
+        # Multi-token prediction is implemented, opt-in, and built elsewhere:
+        # `qwen3_5/mtp.py` holds the predictor and the engine reaches it only
+        # through `speculative_config={"method": "mtp", ...}`. The target
+        # decoder never builds it, so with speculation off the `mtp.*` weights
+        # are still skipped by prefix at load time -- exactly as
+        # `model.visual.*` is -- and no speculative state is allocated.
         #
-        # Warn instead. Nothing here builds an MTP subtree -- this field is read
-        # nowhere else in the model -- so the `mtp.*` weights are simply skipped
-        # by prefix at load time, exactly as `model.visual.*` is, and the
-        # decoder serves normally without speculative decoding.
+        # This is therefore an INFO, not a warning: a checkpoint declaring a
+        # predictor it is not being asked to use is the ordinary case, and it
+        # used to say "not implemented", which is now false.
         if config.mtp_num_hidden_layers:
-            logger.warning(
-                "Qwen3.5: config declares mtp_num_hidden_layers=%d, but "
-                "multi-token prediction is not implemented. The mtp.* weights "
-                "are skipped and the model serves as a plain decoder; "
-                "speculative decoding is unavailable.",
+            logger.info(
+                "Qwen3.5: checkpoint declares mtp_num_hidden_layers=%d. The "
+                "predictor is available for speculative decoding via "
+                "speculative_config={'method': 'mtp', "
+                "'num_speculative_tokens': K}; without it the mtp.* weights "
+                "are skipped and the model serves as a plain decoder.",
                 config.mtp_num_hidden_layers,
             )
 

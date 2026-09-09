@@ -359,6 +359,14 @@ FOLDED_NORM_SUFFIXES = (
     "self_attn.q_norm.weight",
     "self_attn.k_norm.weight",
     "model.norm.weight",
+    # The MTP predictor's two fusion norms. Upstream declares both as
+    # ``Qwen3_5RMSNorm`` (``vllm/model_executor/models/qwen3_5_mtp.py``), so
+    # they take the same ``+1`` as every other norm of that class. Missing the
+    # fold here would not raise: the released weights sit near zero, so the
+    # predictor would keep drafting fluent tokens at a much lower acceptance
+    # rate, which reads as "MTP is not worth much" rather than as a bug.
+    "pre_fc_norm_embedding.weight",
+    "pre_fc_norm_hidden.weight",
 )
 
 

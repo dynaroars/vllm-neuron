@@ -69,16 +69,29 @@ throughput optimization and any output difference is a bug.
 
 ## 2. MTP and speculative verification
 
-- [ ] 2.1 Register a Qwen3.5 MTP draft architecture; support
+- [x] 2.1 Register a Qwen3.5 MTP draft architecture; support
   `speculative_config={"method": "mtp", "num_speculative_tokens": K}` using
   the target checkpoint.
-- [ ] 2.2 Build the predictor from its dedicated `mtp.*` decoder layer,
+  *Done:* `Qwen3_5MTP` / `Qwen3_5MTPForCausalLM` registered under the existing
+  `VLLM_NEURON_ENABLE_QWEN3_5` gate. `from_configs` takes the *target's*
+  config, since for `method="mtp"` the draft checkpoint is the target.
+- [x] 2.2 Build the predictor from its dedicated `mtp.*` decoder layer,
   fusion projection and norms. Use target embedding/head weights, sharing
   device parameters where compatible. Preserve checkpoint precision rules;
   fail clearly when required MTP weights are missing.
-- [ ] 2.3 Match upstream token/hidden-state alignment and normalization
+  *Done:* `vllm_neuron/model/qwen3_5/mtp.py`. 15 parameters, exactly matching
+  `mtp_weight_mappings`; embedding and head read the target's keys (tied for
+  0.8B). `REQUIRED_MTP_KEYS`/`missing_mtp_keys` name what is absent rather
+  than drafting from an untrained layer. Validated against the real 0.8B by
+  `tools/qwen3_5/run_mtp_checkpoint_gate.py`.
+- [x] 2.3 Match upstream token/hidden-state alignment and normalization
   exactly. Invoke the predictor repeatedly to propose multiple tokens; never
   load a second full target model.
+  *Done and independently checked:* numerical parity against an oracle built
+  from HF's own `Qwen3_5DecoderLayer`/`Qwen3_5RMSNorm` composed in upstream's
+  order, with negative controls for the concat order and the `+1` fold. The
+  K-step recurrence is asserted to feed each step the token it drafted and
+  *its own* previous output.
 - [ ] 2.4 Add an MTP proposer on the existing draft compilation, cache
   allocation and rejection-sampling infrastructure. Replace EAGLE-only
   dispatch assumptions (`EagleProposer.__init__`'s
@@ -139,7 +152,7 @@ Reviewable commits, in order:
 
 1. [x] chunked-prefill completion -- `908ba72`
 2. [ ] aligned prefix state
-3. [ ] MTP model and loading
+3. [x] MTP model and loading
 4. [ ] verification and state commit
 5. [ ] combined serving validation
 
@@ -201,6 +214,15 @@ Entries appended as work lands; newest last.
   code seams; findings above.
 - 2026-09-09: scope narrowed on request -- EAGLE3 dropped entirely,
   validation restated as MTP vs no-MTP comparison.
+- 2026-09-09: **commit 3 (MTP model and loading) landed.** The predictor
+  reuses `Qwen3_5DecoderLayer` unchanged -- `mtp.layers.0` is shape-identical
+  to a target full-attention layer -- so what is new is the fusion, the
+  norms, the K-step recurrence and the loading. The checkpoint gate earned
+  its place immediately: it caught the two fusion norms loading *unfolded*,
+  because they are named `pre_fc_norm_embedding`/`pre_fc_norm_hidden` and the
+  `*norm.weight` filter copied from the target model reaches neither. That
+  bug is invisible -- finite, fluent output at a lower acceptance rate -- and
+  is now pinned by a test.
 - 2026-09-09: **commit 1 landed.** Cached-attention selection made explicit
   and validated end-to-end through the hybrid stack. The notable finding is
   that the *plumbing* for chunking was already correct -- absolute positions,

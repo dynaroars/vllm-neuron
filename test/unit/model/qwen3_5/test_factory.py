@@ -187,19 +187,44 @@ def test_an_unquantized_checkpoint_still_passes():
     Qwen3_5ForCausalLM._validate_config(config, _NeuronConfigStub())
 
 
-def test_warns_about_mtp_rather_than_refusing_to_load(caplog):
+def test_an_advertised_mtp_layer_neither_blocks_nor_alarms(caplog):
     """An advertised MTP layer must not block a real checkpoint.
 
-    This previously raised, on the premise that no released checkpoint ships
-    MTP weights. That premise was wrong -- Qwen3.5-0.8B and Qwen3.8-27B both
-    ship 15 ``mtp.*`` tensors and both declare ``mtp_num_hidden_layers=1`` --
-    so raising made every real checkpoint unservable at every TP degree.
-    Nothing builds an MTP subtree, so the weights are simply skipped.
+    This once raised, on the premise that no released checkpoint ships MTP
+    weights. That premise was wrong -- Qwen3.5-0.8B and Qwen3.8-27B both ship
+    15 ``mtp.*`` tensors and both declare ``mtp_num_hidden_layers=1`` -- so
+    raising made every real checkpoint unservable at every TP degree.
+
+    It then warned "not implemented", which is now also wrong: the predictor
+    lives in ``qwen3_5/mtp.py``. The target decoder still does not build it --
+    speculation is opt-in through ``speculative_config`` -- so a checkpoint
+    carrying a predictor nobody asked to use is the ordinary case and says so
+    at INFO.
     """
     config = Qwen3_5TextConfig(mtp_num_hidden_layers=1)
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("INFO", logger=_FACTORY_LOGGER):
         Qwen3_5ForCausalLM._validate_config(config, _NeuronConfigStub())
-    assert "multi-token prediction is not implemented" in caplog.text
+    assert "mtp_num_hidden_layers=1" in caplog.text
+    assert "'method': 'mtp'" in caplog.text
+    assert "not implemented" not in caplog.text
+
+
+def test_the_mtp_draft_is_registered_only_under_the_qwen3_5_gate():
+    """The draft architecture must not advertise itself by default."""
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("VLLM_NEURON_ENABLE_QWEN3_5", None)
+        names = [name for name, _ in get_models()]
+    assert "Qwen3_5MTP" not in names
+
+    with mock.patch.dict(os.environ, {"VLLM_NEURON_ENABLE_QWEN3_5": "1"}):
+        registered = dict(get_models())
+    from vllm_neuron.model.qwen3_5.mtp import Qwen3_5MTPForCausalLM
+
+    assert registered["Qwen3_5MTP"] is Qwen3_5MTPForCausalLM
+    assert registered["Qwen3_5MTPForCausalLM"] is Qwen3_5MTPForCausalLM
+    # And it is a distinct class from the target factory: registering the
+    # target under the draft's name would load a second full model.
+    assert registered["Qwen3_5MTP"] is not registered["Qwen3_5ForCausalLM"]
 
 
 def test_rejects_unsupported_tp_degree_at_startup():

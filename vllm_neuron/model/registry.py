@@ -64,4 +64,15 @@ def get_models() -> list[tuple[str, type]]:
         # decoder and skip the model.visual.* subtree at load time.
         models.append(("Qwen3_5ForConditionalGeneration", Qwen3_5ForCausalLM))
 
+        # The multi-token-prediction draft, reached only when the engine is
+        # given `speculative_config={"method": "mtp", ...}`. Registered under
+        # the names the speculative config resolves to: for `method="mtp"`
+        # the draft *is* the target checkpoint, so the architecture string
+        # vLLM hands the proposer is the target's, prefixed. Ordinary decoding
+        # never constructs this, and it allocates no speculative state.
+        from .qwen3_5.mtp import Qwen3_5MTPForCausalLM
+
+        models.append(("Qwen3_5MTP", Qwen3_5MTPForCausalLM))
+        models.append(("Qwen3_5MTPForCausalLM", Qwen3_5MTPForCausalLM))
+
     return models
