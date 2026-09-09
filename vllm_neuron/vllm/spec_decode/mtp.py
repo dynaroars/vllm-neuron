@@ -260,6 +260,7 @@ class MTPProposer:
         num_tokens: int,
         num_reqs: int,
         device: torch.device | None = None,
+        sampler_columns: int | None = None,
     ) -> dict:
         """Inputs that trace the same code path the runtime takes.
 
@@ -288,9 +289,17 @@ class MTPProposer:
             device=device,
         )
 
-        # Shape has to match runtime: [bs, K+1] when the batch is a
-        # verification batch, [bs, 1] after a prefill.
-        if num_tokens == num_reqs * (1 + self.num_speculative_tokens):
+        # Shape has to match runtime, and it does not follow from the token
+        # count: the runner pads every decode step to the full speculative
+        # width, so the *first* decode after a prefill carries
+        # `bs * (1 + K)` tokens (with `num_valid_tokens` saying only one is
+        # real) while its sampler output is still `[bs, 1]`, there being no
+        # drafts to verify yet. Inferring the column count from `num_tokens`
+        # gets that step exactly backwards, which is why callers who know the
+        # step being warmed pass `sampler_columns` explicitly.
+        if sampler_columns is not None:
+            columns = sampler_columns
+        elif num_tokens == num_reqs * (1 + self.num_speculative_tokens):
             columns = self.num_speculative_tokens + 1
         else:
             columns = 1
@@ -307,14 +316,25 @@ class MTPProposer:
         )
 
     def warmup(
-        self, num_tokens: int, num_reqs: int, attn_metadata: AttentionMetadata
+        self,
+        num_tokens: int,
+        num_reqs: int,
+        attn_metadata: AttentionMetadata,
+        sampler_columns: int | None = None,
     ) -> None:
         assert self.model is not None
-        logger.info("MTP warmup: num_tokens=%d, num_reqs=%d", num_tokens, num_reqs)
+        logger.info(
+            "MTP warmup: num_tokens=%d, num_reqs=%d, sampler_columns=%s",
+            num_tokens,
+            num_reqs,
+            sampler_columns,
+        )
         self.propose(
             attn_metadata=attn_metadata,
             is_warmup=True,
-            **self._build_synthetic_inputs(num_tokens, num_reqs),
+            **self._build_synthetic_inputs(
+                num_tokens, num_reqs, sampler_columns=sampler_columns
+            ),
         )
 
     def graph_extract(
@@ -323,18 +343,24 @@ class MTPProposer:
         num_reqs: int,
         attn_metadata: AttentionMetadata,
         device: torch.device | None = None,
+        sampler_columns: int | None = None,
     ) -> None:
         if self.compiled_warmup_model is None:
             logger.debug("MTP graph extraction skipped (no compiled model)")
             return
         logger.info(
-            "MTP graph capture: num_tokens=%d, num_reqs=%d", num_tokens, num_reqs
+            "MTP graph capture: num_tokens=%d, num_reqs=%d, sampler_columns=%s",
+            num_tokens,
+            num_reqs,
+            sampler_columns,
         )
         self.propose(
             attn_metadata=attn_metadata,
             is_warmup=True,
             model_override=self.compiled_warmup_model,
-            **self._build_synthetic_inputs(num_tokens, num_reqs, device=device),
+            **self._build_synthetic_inputs(
+                num_tokens, num_reqs, device=device, sampler_columns=sampler_columns
+            ),
         )
 
     def validate_same_kv_cache_group(self, kv_cache_config: KVCacheConfig) -> None:

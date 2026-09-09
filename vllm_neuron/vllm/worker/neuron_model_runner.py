@@ -5159,32 +5159,33 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 device=device,
             )
 
-            # Also the *non*-speculative decode shape: one token per request.
+            # Also the first decode after a prefill, which is a third shape
+            # the two above do not cover.
             #
-            # The first decode step after a prefill has no drafts to verify
-            # yet, so the runner schedules one token per request and hands the
-            # proposer a `[bs, 1]` sampler output instead of `[bs, K+1]`. That
-            # is a third shape combination, and the two above do not cover it.
+            # That step has no drafts to verify yet, so its sampler output is
+            # `[bs, 1]` rather than `[bs, K+1]`. Its *token* count, though, is
+            # the full speculative width `bs * (1 + K)`, because the runner
+            # pads every decode step to that width and lets
+            # `num_valid_tokens` mark how many are real. So it is the
+            # speculative metadata and token count paired with a
+            # single-column sampler output -- not, as it first appears, a
+            # one-token-per-request batch. Warming the latter warms a shape
+            # that never occurs and leaves the real one uncovered.
             #
             # It only matters for a method whose draft graph is specialized
             # per shape rather than compiled once with dynamic extents. MTP is:
             # a symbolic extent cannot be lowered to HLO at all, so its
             # proposer marks the shapes static -- and then an uncovered shape
-            # is a hard failure at the first request,
-            # "Detected recompile when torch.compile stance is
-            # 'fail_on_recompile'", rather than a silent recompile.
+            # is a hard failure at the first request. The proposer's
+            # ShapeCoverage names which shape; `fail_on_recompile` alone does
+            # not.
             if not self.spec_capabilities.uses_aux_hidden_states:
-                nonspec_metadata = self._build_warmup_attention_metadata(
-                    num_tokens=batch_size,
-                    num_reqs=batch_size,
-                    ctx_bucket=ctx_bucket,
-                    device=device,
-                )
                 self.drafter.graph_extract(
-                    num_tokens=batch_size,
+                    num_tokens=draft_num_tokens,
                     num_reqs=batch_size,
-                    attn_metadata=nonspec_metadata,
+                    attn_metadata=draft_attn_metadata,
                     device=device,
+                    sampler_columns=1,
                 )
 
     def warmup_decode(
@@ -5314,20 +5315,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 attn_metadata=draft_attn_metadata,
             )
 
-            # The non-speculative decode shape too -- see the matching note in
-            # extract_decode_graphs. The first decode after a prefill carries
-            # one token per request and a `[bs, 1]` sampler output, and for a
-            # shape-specialized draft an unwarmed shape fails the first
-            # request outright.
+            # The first-decode-after-prefill shape too -- see the matching
+            # note in extract_decode_graphs. Speculative token count and
+            # metadata, single-column sampler output, because that step has
+            # no drafts to verify yet; for a shape-specialized draft an
+            # unwarmed shape fails the first request outright.
             if not self.spec_capabilities.uses_aux_hidden_states:
                 self.drafter.warmup(
-                    num_tokens=batch_size,
+                    num_tokens=draft_num_tokens,
                     num_reqs=batch_size,
-                    attn_metadata=self._build_warmup_attention_metadata(
-                        num_tokens=batch_size,
-                        num_reqs=batch_size,
-                        ctx_bucket=ctx_bucket,
-                    ),
+                    attn_metadata=draft_attn_metadata,
+                    sampler_columns=1,
                 )
 
     # ------------------------------------------------------------------------
