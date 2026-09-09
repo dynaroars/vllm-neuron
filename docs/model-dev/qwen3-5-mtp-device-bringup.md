@@ -25,8 +25,9 @@ before that point works, at both TP=1 and TP=4:
 | Target loads, `set_return_target_hidden_states` fires | ok | ok (all 4 ranks) |
 | MTP draft loads, compiles, KV layer `layers.24.self_attn` | ok | ok (all 4 ranks) |
 | KV cache pool, 4 groups, draft group separate | ok | ok |
-| **Prefill** graph extraction (target **and** draft) | ok | -- |
-| **Decode** graph extraction | **fails** | -- |
+| **Prefill** graph extraction (target **and** draft) | ok | ok (all 4 ranks) |
+| **Decode** graph extraction (target, speculative shape) | **fails** | **fails** |
+| Decode graph extraction (draft) | never reached | never reached |
 
 So the draft model, the proposer, the capability seam, the hidden-state
 contract and the separate draft KV cache all reach the device intact. The
@@ -144,19 +145,43 @@ shape; a decode step here carries `1 + K` tokens per request.
 "Capturing EAGLE3 prefill graphs" is also just a stale log string on the
 shared drafter path; it was the MTP draft that extracted.
 
+**It is the target's graph, not the draft's.** `extract_decode_graphs`
+compiles three things in order: the target at the speculative shape
+(`batch x (1+K)` tokens), the target at one token, and only then the draft.
+The log shows `Capturing EAGLE3 decode graphs` **zero** times against
+`Capturing EAGLE3 prefill graphs` twice, so the draft's decode graph is never
+reached. Everything MTP-specific about decode is therefore still unexercised;
+what fails is the *target* being asked to decode more than one token per
+request.
+
+That is a shape this model has never run. Ordinary decode is one token per
+request, so `recurrent_gated_delta_rule` has a single iteration; the
+speculative shape unrolls it over `1+K` steps in each of the 18 (0.8B) or 48
+(27B) GatedDeltaNet layers. The related known-issues entry is worth reading
+next to this: GDN *prefill* already falls back to the torch chunk rule because
+the NKI scan misbehaves once its 18 call sites interact in the full graph,
+even though the kernel is exact in isolation at every geometry tried. A
+multi-token decode recurrence is new territory in the same area.
+
 Suspects, in the order worth eliminating:
 
-1. **the draft's unrolled recurrent loop.** At `K=1` the loop runs
-   `range(K-1) == 0` times, so `compute_slot_mapping` and the per-step
-   metadata never enter the graph at all. If `K=1` extracts and `K=2` does
-   not, this is it. Cheapest bisect by a wide margin.
-2. **the target's decode graph at `1+K` tokens.** Non-speculative decode is
-   one token per request; the speculative shape is new, and
-   `forward_decode` reshapes `[tokens] -> [batch, steps]` and masks by
-   absolute position over the gathered cache.
-3. **the draft's own cache addressing.** Its KV group is unified with the
-   target's full-attention group, so its `block_size` is the group's (288 at
-   TP=4, 576 at TP=1) rather than the 32 its spec requested.
+1. **the target's GatedDeltaNet recurrence at `T > 1`.** The leading
+   candidate, per the above. Note `K=1` does *not* isolate it -- that is still
+   `1+K = 2` tokens per request. Isolating it means running the target's
+   decode graph at 2 tokens with the recurrence stubbed, or bisecting the
+   layer count.
+2. **`forward_decode`'s multi-token reshape.** It reshapes
+   `[tokens] -> [batch, steps]` and masks by absolute position over the
+   gathered cache; correct on CPU at every step count tested, but the device
+   kernel selection differs.
+3. **the extra hidden-states output.** `set_return_target_hidden_states`
+   adds one explicit graph output. Unlikely to be the cause -- the prefill
+   graph carries the same extra output and extracts fine -- but it is the
+   other thing this change adds to the target's graph, and turning it off is
+   cheap.
+
+The state capture is **not** a suspect: this failure reproduces with
+`VLLM_NEURON_UNSAFE_DISABLE_SPEC_STATE_CAPTURE=1`.
 
 ## Reproducing
 
