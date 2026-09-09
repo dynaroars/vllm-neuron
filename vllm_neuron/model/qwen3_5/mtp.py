@@ -451,6 +451,28 @@ class Qwen3_5MTPForCausalLM(nn.Module):
         if self.on_device_sampling:
             from vllm_neuron.nn.sampler import Sampler
 
+            # Refuse now if the greedy pick would fall back to `torch.argmax`.
+            #
+            # `sample(all_greedy=True)` uses `distributed_argmax` -- a kernel
+            # that lowers -- only when a process group is available
+            # (`_can_use_distributed_argmax`), and plain `torch.argmax`
+            # otherwise. The fallback emits `@AwsNeuronArgMax`, which the HLO
+            # converter rejects, so the run dies mid-compile with
+            # `[NCC_EMOD023] Not all StableHLO ops are supported in HLO` and
+            # nothing pointing at sampling. Better to say it here.
+            #
+            # This is why the draft is a TP>1 story on device: at TP=1 there
+            # is no group to distribute the argmax over.
+            if tp.device_group is None:
+                raise ValueError(
+                    "Qwen3.5 MTP needs a tensor-parallel process group to "
+                    "sample the draft on device: the greedy pick falls back "
+                    "to torch.argmax without one, and that lowers to "
+                    "@AwsNeuronArgMax, which neuronx-cc cannot convert to "
+                    "HLO ([NCC_EMOD023]) -- a failure that surfaces minutes "
+                    "into compilation with no mention of sampling. Serve the "
+                    "draft at tensor_parallel_size > 1."
+                )
             self.sampler = Sampler(
                 on_device_sampling_config, process_group=tp.device_group
             )
