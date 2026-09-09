@@ -179,10 +179,17 @@ throughput optimization and any output difference is a bug.
   prefixes, each run twice -- MTP enabled and MTP disabled -- and compared.
   Greedy decoding must be token-identical between the two; probabilistic
   rejection is validated separately (distributional, not token-identical).
-- [ ] 3.5 Device ladder: `/home/ubuntu/.venv-torch-neuronx-dev`, isolated
+- [~] 3.5 Device ladder: `/home/ubuntu/.venv-torch-neuronx-dev`, isolated
   compile caches, component checks before full-model runs. 0.8B checkpoint
   first, then the existing 27B FP8 configuration at TP=4; TP=8 when hardware
   is available.
+  *Rungs so far:* `check_mtp_tp4_shapes.py` answers whether TP=4 can work
+  without spending a compile (both checkpoints pass); the checkpoint gate runs
+  on both the 0.8B (BF16) and the 27B (FP8, dequantized) and now builds on
+  **meta** as the proposer does -- which is what a CPU-constructed gate could
+  not catch, and it let a startup failure through on the first device attempt.
+  `serve_mtp_tp4.sh` + `compare_mtp_runs.py` drive the MTP/no-MTP pair.
+  TP=8 remains unreachable: this host has one device with 4 cores.
 - [ ] 3.6 Record compile time, peak memory, prefix-cache hits, TTFT,
   inter-token latency, throughput, MTP acceptance rate -- each with its
   no-MTP counterpart on the same workload, so the benefit is a measured
