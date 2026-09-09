@@ -42,6 +42,7 @@ from vllm_neuron.model.registry import get_models
 from vllm_neuron.utils.neuron_utils import model_forward_context
 
 from .capabilities import MTP
+from .shape_coverage import ShapeCoverage
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,7 @@ class MTPProposer:
         self.model: nn.Module | None = None
         self.compiled_warmup_model = None
         self.attn_layer_names: list[str] = []
+        self.shape_coverage = ShapeCoverage("MTP draft graph")
 
         self._reject_unsupported_scheduling()
 
@@ -446,7 +448,7 @@ class MTPProposer:
             else model_forward_context(self.vllm_config)
         ):
             rank_tensor = self.rank_tensor.to(target_device)
-            stacked_tokens, drafts_only, _ = model(
+            call = dict(
                 input_ids=input_ids,
                 positions=target_positions,
                 initial_target_hidden_states=target_hidden_states,
@@ -455,6 +457,15 @@ class MTPProposer:
                 rank=rank_tensor,
                 raw_sampled_token_ids=raw_sampled_token_ids,
             )
+            # Every extent below is marked static, so warmup must have traced
+            # this exact combination or the call retraces and the stance
+            # aborts it. Comparing here names the missing shape; the stance's
+            # own error says only that one is missing.
+            if is_warmup:
+                self.shape_coverage.record(call)
+            else:
+                self.shape_coverage.check(call)
+            stacked_tokens, drafts_only, _ = model(**call)
         elapsed = time.perf_counter() - started
 
         name = self.speculative_config.model
