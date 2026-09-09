@@ -531,6 +531,19 @@ class Qwen3_5MTPForCausalLM(nn.Module):
     # -- sampling ----------------------------------------------------------
 
     def _sample_draft_token(self, logits: torch.Tensor) -> torch.Tensor:
+        """The draft's greedy pick.
+
+        Two implementations, and the choice is not a preference. ``Sampler``
+        reaches the answer through topk and **lowers**; ``torch.argmax``
+        becomes an ``@AwsNeuronArgMax`` custom call that the HLO converter
+        rejects, taking the whole module with it
+        (``[NCC_EMOD023] Not all StableHLO ops are supported in HLO``).
+
+        So the argmax branch is for CPU only -- unit tests and the checkpoint
+        gate, which have no TP process group to build a ``Sampler`` with.
+        ``MTPProposer`` always requests on-device sampling for the device
+        path, precisely so this branch is never traced.
+        """
         if self.on_device_sampling:
             return self.sampler(logits).to(torch.int32)
         return torch.argmax(logits, dim=-1).to(torch.int32)

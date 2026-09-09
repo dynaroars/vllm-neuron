@@ -158,13 +158,29 @@ class MTPProposer:
         # the draft config are the target's own.
         hf_config = self.vllm_config.model_config.hf_config
 
-        on_device_sampling_config = (
-            OnDeviceSamplingConfig(all_greedy=True)
-            if self.on_device_sampling
-            else None
-        )
+        # The draft always samples on device, and greedily, regardless of what
+        # the *target* was configured to do.
+        #
+        # Greedily because that is the method: upstream forces greedy draft
+        # sampling, since the target is the arbiter of every emitted token and
+        # the draft only proposes. On device because the alternative does not
+        # compile. Coupling this to the target's `on_device_sampling` -- which
+        # is what the EAGLE proposer does, and what this did first -- sends the
+        # draft down a `torch.argmax` fallback that lowers to
+        # `@AwsNeuronArgMax`, and the HLO converter rejects the module:
+        #
+        #   [NCC_EMOD023] The StableHLO module could not be converted to HLO.
+        #       Not all StableHLO ops are supported in HLO.
+        #
+        # That op was the *only* structural difference between the draft's
+        # graph and the target's, which otherwise use an identical op set.
+        # `Sampler` reaches the same answer through topk, which does lower.
+        #
+        # The EAGLE path has the same `torch.argmax` fallback and has never hit
+        # this, because EAGLE3 is always served with on-device sampling on --
+        # so the fallback is latent there rather than absent.
         neuron_config = NeuronConfig(
-            on_device_sampling_config=on_device_sampling_config
+            on_device_sampling_config=OnDeviceSamplingConfig(all_greedy=True)
         )
 
         with torch.device("meta"):
