@@ -53,6 +53,37 @@ _DRAFT_ARCH_BY_TARGET = {
 }
 
 
+def _mark_metadata_static(metadata: dict) -> None:
+    """Tell Dynamo that nothing in this metadata varies within a graph.
+
+    Every tensor here is bucket-shaped: the runner compiles a graph per
+    prefill bucket and per decode batch size, so within any one graph the
+    extents are fixed. Across graphs they differ -- ``slot_mapping`` is 2048
+    entries on a prefill and ``bs * (1+K)`` on a decode step -- and Dynamo's
+    automatic dynamic shapes unify them, which makes the extent symbolic.
+
+    A symbolic extent is fatal rather than merely slower here. HLO has no
+    dynamic shapes, so the draft's module is rejected wholesale with
+
+        [NCC_EMOD023] Not all StableHLO ops are supported in HLO
+
+    naming neither the op nor where it came from. Recover that with
+    ``tools/qwen3_5/name_lowering_failure.sh``, which is how each of these was
+    found -- one per iteration, since the compiler only ever reports the first.
+
+    Stated once, over the whole dict, rather than tensor by tensor: the
+    invariant is a property of how the runner buckets its graphs, not of any
+    particular entry, and enumerating entries means rediscovering this every
+    time the metadata grows a field.
+    """
+    for value in metadata.values():
+        if torch.is_tensor(value):
+            for dim in range(value.dim()):
+                torch._dynamo.mark_static(value, dim)
+        elif isinstance(value, dict):
+            _mark_metadata_static(value)
+
+
 class MTPProposer:
     """Drives the target checkpoint's own multi-token predictor."""
 
@@ -406,6 +437,7 @@ class MTPProposer:
         raw_sampled_token_ids = raw_sampled_token_ids.to(target_device)
 
         draft_metadata = {name: attn_metadata[name] for name in self.attn_layer_names}
+        _mark_metadata_static(draft_metadata)
 
         started = time.perf_counter()
         with (
