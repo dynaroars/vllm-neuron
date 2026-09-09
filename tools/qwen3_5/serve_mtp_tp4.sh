@@ -101,6 +101,27 @@ if [[ "$SPEC_TOKENS" -gt 0 ]]; then
   SPEC_ARGS=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${SPEC_TOKENS}}")
 fi
 
+# --num-gpu-blocks-override is REQUIRED, and leaving it out is what made the
+# decode graph fail to compile the first time:
+#
+#   [NCC_EOOM002] Maximum peak HBM usage of 47.87GB exceeds HBM limit of
+#   24.00GB for Trn2 ... 30.58GB I/O tensors, 32.56GB internal (scratchpad)
+#
+# Left to size the pool from free HBM, vLLM allocated 2246 blocks -- it
+# reported "Maximum concurrency for 2,048 tokens per request: 204.18x" while
+# max_num_seqs is 1. The block table's column count follows the pool, and
+# `Qwen3_5Attention._gather_cache` deliberately reads *every* block the table
+# can address (a data-dependent length would be a Dynamo blocker), so an
+# oversized pool turns directly into an oversized decode graph.
+#
+# The number is not max_num_seqs x max_model_len / block_size. This model is
+# hybrid: vLLM unifies its pages into four groups and pads the full-attention
+# block size to match the Mamba page bytes, giving per_group block sizes
+# [2048, 2048, 2048, 288] at TP=4 and 8 full-attention blocks per request.
+# 16 leaves room for the allocator's reserved null page and still bounds the
+# graph. serve_27b_fp8_tp4.sh carries the same override for the same reason.
+BLOCKS=${BLOCKS:-16}
+
 exec vllm serve "$MODEL" \
   -tp "$TP" \
   --port "$PORT" \
@@ -108,6 +129,7 @@ exec vllm serve "$MODEL" \
   --max-num-seqs 1 \
   --max-num-batched-tokens 2048 \
   --block-size 32 \
+  --num-gpu-blocks-override "$BLOCKS" \
   --gpu-memory-utilization 0.6 \
   --no-async-scheduling \
   --no-enable-prefix-caching \

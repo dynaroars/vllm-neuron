@@ -15,9 +15,10 @@ here; what is in question is the compiled graph.
 
 ## Status
 
-**Not yet serving.** The MTP-versus-no-MTP benchmark asked for at TP=4/PP=1
-has not been produced, because the decode graph does not extract. Everything
-before that point works, at both TP=1 and TP=4:
+The blocker turned out to be the serve configuration rather than the model:
+the KV pool was left to size itself from free HBM, and this model's attention
+reads every block its table can address, so the decode graph inherited the
+whole oversized pool as graph I/O. Details in failure 4.
 
 | Stage | TP=1 | TP=4 |
 | --- | --- | --- |
@@ -26,8 +27,8 @@ before that point works, at both TP=1 and TP=4:
 | MTP draft loads, compiles, KV layer `layers.24.self_attn` | ok | ok (all 4 ranks) |
 | KV cache pool, 4 groups, draft group separate | ok | ok |
 | **Prefill** graph extraction (target **and** draft) | ok | ok (all 4 ranks) |
-| **Decode** graph extraction (target, speculative shape) | **fails** | **fails** |
-| Decode graph extraction (draft) | never reached | never reached |
+| **Decode** graph extraction, KV pool unbounded | fails (NRT exec) | fails (NCC_EOOM002) |
+| Decode graph extraction, `--num-gpu-blocks-override 16` | see below | see below |
 
 So the draft model, the proposer, the capability seam, the hidden-state
 contract and the separate draft KV cache all reach the device intact. The
@@ -118,70 +119,83 @@ caches not yet bound then, so it moves to `initialize_kv_cache`), and it is no
 longer "consumed once" -- the runner commits once per step instead, and a
 duplicate commit re-selects the same prefix and is a no-op.
 
-### 4. Decode graph extraction fails -- the open blocker
+### 4. Decode graph extraction -- an oversized KV pool, not the model
 
-With the capture disabled, extraction gets *much* further:
+With the capture fixed, extraction gets much further:
 
 ```
 Extracting graphs for 1 prefill buckets: [(2048, 0)]
   Capturing prefill graphs for: bucket_size=2048, kv_segment_size=0
   Capturing EAGLE3 prefill graphs for bucket size: 2048     <- the draft
-  Successfully extracted graph for prefill bucket 2048
+  Successfully extracted graph for prefill bucket 2048       <- all 4 ranks
 Capturing decode graphs for batch size: 1
   ... 6 minutes ...
-Failed to extract graph for decode (batch=1, seq=2048):
-    NRT Execution error occurred on Neuron for operation=Qwen3.5-0.8B
-RuntimeError: Model graph extraction failed for decode (batch=1, seq=2048)
+Failed to extract graph for decode (batch=1, seq=2048)
 ```
 
-Note three things about this.
+and at TP=4 the compiler says exactly why:
 
-It is an **execution** error, not a compile error: the NEFF was built and
-failed when extraction ran it once. It is the **decode** graph only -- the
-prefill graph for both target and draft extracted successfully. And the
-`seq=2048` in the message is the worker's error formatting, not the decode
-shape; a decode step here carries `1 + K` tokens per request.
+```
+[ERROR] [NCC_EOOM002] Maximum peak HBM usage of 47.87GB exceeds HBM limit of
+24.00GB for Trn2. This consists of 192.00KB model constants, 30.58GB I/O
+tensors, 32.56GB internal (scratchpad) tensors, ...
+```
 
-"Capturing EAGLE3 prefill graphs" is also just a stale log string on the
-shared drafter path; it was the MTP draft that extracted.
+**30.58 GB of I/O tensors for a 0.8B model.** The cause is the KV pool, and
+the chain is short:
 
-**It is the target's graph, not the draft's.** `extract_decode_graphs`
-compiles three things in order: the target at the speculative shape
-(`batch x (1+K)` tokens), the target at one token, and only then the draft.
-The log shows `Capturing EAGLE3 decode graphs` **zero** times against
-`Capturing EAGLE3 prefill graphs` twice, so the draft's decode graph is never
-reached. Everything MTP-specific about decode is therefore still unexercised;
-what fails is the *target* being asked to decode more than one token per
-request.
+- the serve did not pass `--num-gpu-blocks-override`, so vLLM sized the pool
+  from free HBM and allocated **2246 blocks**, reporting
+  `Maximum concurrency for 2,048 tokens per request: 204.18x` while
+  `max_num_seqs` is **1**;
+- the block table's column count follows the pool;
+- `Qwen3_5Attention._gather_cache` **deliberately reads every block the table
+  can address** rather than `cached_seq_len` blocks, because a
+  data-dependent length would be a Dynamo blocker -- validity is applied as a
+  mask, never as a slice;
+- so an oversized pool becomes an oversized decode graph, directly.
 
-That is a shape this model has never run. Ordinary decode is one token per
-request, so `recurrent_gated_delta_rule` has a single iteration; the
-speculative shape unrolls it over `1+K` steps in each of the 18 (0.8B) or 48
-(27B) GatedDeltaNet layers. The related known-issues entry is worth reading
-next to this: GDN *prefill* already falls back to the torch chunk rule because
-the NKI scan misbehaves once its 18 call sites interact in the full graph,
-even though the kernel is exact in isolation at every geometry tried. A
-multi-token decode recurrence is new territory in the same area.
+`serve_27b_fp8_tp4.sh` already carries this override, with a comment saying
+free-HBM sizing reserved "over four times what this configuration can reach";
+`serve_mtp_tp4.sh` simply failed to carry it over. The block count is *not*
+`max_num_seqs x max_model_len / block_size`: this model is hybrid, vLLM
+unifies its pages into four groups and pads the full-attention block size to
+match the Mamba page bytes, giving per-group block sizes
+`[2048, 2048, 2048, 288]` at TP=4 and 8 full-attention blocks per request.
 
-Suspects, in the order worth eliminating:
+**Two lessons worth separating.** The one that generalizes is that the
+`_gather_cache`-reads-everything design -- correct, and necessary for
+traceability -- makes the KV pool size a *compile-time* cost rather than only
+a memory-footprint cost. That is why the same omission is fatal here and
+merely wasteful elsewhere.
 
-1. **the target's GatedDeltaNet recurrence at `T > 1`.** The leading
-   candidate, per the above. Note `K=1` does *not* isolate it -- that is still
-   `1+K = 2` tokens per request. Isolating it means running the target's
-   decode graph at 2 tokens with the recurrence stubbed, or bisecting the
-   layer count.
-2. **`forward_decode`'s multi-token reshape.** It reshapes
-   `[tokens] -> [batch, steps]` and masks by absolute position over the
-   gathered cache; correct on CPU at every step count tested, but the device
-   kernel selection differs.
-3. **the extra hidden-states output.** `set_return_target_hidden_states`
-   adds one explicit graph output. Unlikely to be the cause -- the prefill
-   graph carries the same extra output and extracts fine -- but it is the
-   other thing this change adds to the target's graph, and turning it off is
-   cheap.
+The other is about diagnosis. TP=1 reported this as an **NRT execution error**
+and TP=4 as a **compilation error** with the budget attached. Same root cause,
+and only one of the two messages says anything useful -- so when a graph fails
+to extract at one topology, it is worth re-running at another before believing
+the error class.
 
-The state capture is **not** a suspect: this failure reproduces with
-`VLLM_NEURON_UNSAFE_DISABLE_SPEC_STATE_CAPTURE=1`.
+### What was wrongly suspected
+
+Recorded because these were plausible, investigated, and wrong -- and the next
+person will suspect the same things.
+
+- **The target's multi-token GatedDeltaNet recurrence.** The leading suspect
+  for some time, on the reasoning that ordinary decode is one token and gives
+  the delta rule a single iteration while the speculative shape unrolls it
+  over `1+K`. It is not the cause. The in-place `core_out[:, :, t] = ...`
+  write in that loop was nonetheless replaced by a stack of per-step outputs,
+  which is the better formulation regardless: one `select_scatter` per step,
+  invisible at `seq_len == 1` and several once a speculative step verifies
+  candidates.
+- **The extra hidden-states output.** `set_return_target_hidden_states` adds
+  one explicit graph output, and given failure 3 above that was a reasonable
+  suspicion. The prefill graph carries the same extra output and extracts
+  fine.
+- **The draft's unrolled propose loop.** Never reached:
+  `Capturing EAGLE3 decode graphs` appears **zero** times against its prefill
+  counterpart twice, so nothing MTP-specific about decode had been compiled
+  when the failure happened.
 
 ## Reproducing
 
@@ -195,8 +209,9 @@ PATH=/home/ubuntu/.venv-torch-neuronx-dev/bin:$PATH \
   python tools/qwen3_5/run_mtp_checkpoint_gate.py \
     --checkpoint /mnt/s3/fs2/weights/Qwen3.5-0.8B
 
-# Serve (K=0 is the no-MTP comparison run):
-./tools/qwen3_5/serve_mtp_tp4.sh 8300 2
+# Serve (K=0 is the no-MTP comparison run). BLOCKS bounds the KV pool and
+# therefore the decode graph; do not drop it.
+BLOCKS=16 ./tools/qwen3_5/serve_mtp_tp4.sh 8300 2
 
 # Both runs plus the comparison, once serving works:
 ./tools/qwen3_5/run_mtp_benchmark.sh 2
