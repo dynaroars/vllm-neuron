@@ -145,9 +145,17 @@ throughput optimization and any output difference is a bug.
 
 ## 3. Validation and acceptance
 
-- [ ] 3.1 Component parity: chunked attention and recurrent state vs full
+- [~] 3.1 Component parity: chunked attention and recurrent state vs full
   prefill; MTP weights, intermediate activations and logits vs installed
   upstream. Cover TP sharding and FP8 checkpoint loading.
+  *Done:* chunked attention and recurrent state vs full prefill through the
+  whole stack against HuggingFace (`test_qwen3_5_chunked_prefill_e2e.py`); MTP
+  activations against an HF-composed transcription of upstream's formula, with
+  negative controls (`test_qwen3_5_mtp_parity.py`); real-checkpoint weight
+  landing, fused QKV, norm fold and the K=1/2/4 propose contract
+  (`tools/qwen3_5/run_mtp_checkpoint_gate.py`). *Not done:* TP>1 sharding of
+  the predictor and FP8-checkpoint MTP loading -- both by construction
+  (existing loaders, existing policy) but neither measured.
 - [~] 3.2 State lifecycle: partial/exact prefix hits, divergent
   continuations sharing a prefix, noncontiguous blocks, padding, eviction,
   preemption, cancellation, batch reordering.
@@ -175,9 +183,18 @@ throughput optimization and any output difference is a bug.
   delta rather than a standalone number. Demonstrate reduced repeated-prefix
   computation and an MTP throughput benefit on a documented representative
   workload.
-- [ ] 3.7 Run the existing Qwen state/cache/parity tests. Update serving
+- [x] 3.7 Run the existing Qwen state/cache/parity tests. Update serving
   examples and the stale known-issues document with measured support and
   remaining restrictions. EAGLE3 regressions are explicitly not run.
+  *Done:* `test/unit` 786 passed / 6 skipped; `test/vllm_neuron -k qwen3_5`
+  232 passed / 26 skipped. The whole-directory run additionally shows the 12
+  pre-existing DeepSeek-V4 failures and a 13th, order-dependent
+  `test_upstream_compat.py` failure that persists with all four new test files
+  `--ignore`d -- both pre-existing, neither caused here. Known-issues doc
+  rewritten: the "chunked prefill is unavailable" and "MTP is not
+  implemented" entries moved to Resolved, and two honest new coverage gaps
+  added (no device measurements; unaligned recurrent state pages).
+  `tools/qwen3_5/serve_08b_mtp.sh` added as the first device rung.
 
 ## 4. Delivery and defaults
 

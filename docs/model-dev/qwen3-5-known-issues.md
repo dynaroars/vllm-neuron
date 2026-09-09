@@ -71,6 +71,81 @@ pre-quantized input: I=4352 compiles and matches. Packed-ROW inputs now defer
 to the kernel, so the shard does **not** need splitting into two 2176-wide
 partitions.
 
+### Chunked prefill -- previously listed as unavailable
+
+**This entry used to say chunked prefill was impossible and that the factory
+raised on it. Both halves are now wrong.** What is true is narrower: the
+*segmented-attention kernel* is unusable at `head_dim=256`, because a head
+must fit in one SBUF partition. Chunked prefill does not need that kernel.
+
+`attention.py::cached_prefill_attention` gathers the whole addressable
+context, masks by absolute position, and bounds the score matrix by tiling the
+**query** axis rather than the key axis -- so a chunk attends to every
+previously cached token and a chunk boundary changes nothing. Validated
+end-to-end through the full hybrid stack against HuggingFace by
+`test_qwen3_5_chunked_prefill_e2e.py`, over seven different chunkings of one
+prompt, plus prefix hits, divergent continuations sharing a prefix, and
+decode-after-chunking.
+
+The plumbing chunking needs was already correct and is now tested rather than
+assumed: the runner carries absolute positions
+(`num_computed_tokens + arange`), redirects padding writes to the reserved
+null block, and passes `num_valid_tokens`; `_trailing_window` ends the
+convolution window at the last real token and `mask_padding` zeroes both
+`beta` and `g`, so padding leaves neither state advanced.
+
+**The trap that was actually there.** Selection, not capability. The cached
+path was chosen on `meta["kv_segment_size"] > 0`, which covers prefix caching
+today only because this runner refuses APC unless segmented prefill is also
+on. Nothing about that is a Qwen3.5 property -- and if it is ever relaxed, the
+failure is not an exception: prefill runs flash attention over the new tokens
+only, attends to a fraction of the prompt, and returns fluent, confident,
+wrong output. The condition is now stated directly as
+`Qwen3_5TextConfig.has_cached_prefill_context` (chunking **or** prefix
+caching), resolved once at construction. It has to be static and it can be:
+the cached path masks rather than slices, so it is equally correct with no
+prior context.
+
+### Multi-token prediction (MTP) -- previously listed as not implemented
+
+**Also now wrong.** The predictor is built, loaded and driven; see
+`vllm_neuron/model/qwen3_5/mtp.py` and `vllm_neuron/vllm/spec_decode/mtp.py`.
+It is opt-in through
+`speculative_config={"method": "mtp", "num_speculative_tokens": K}`, and with
+speculation off the `mtp.*` weights are still skipped by prefix and no
+speculative buffers are allocated.
+
+The checkpoint's 15 `mtp.*` tensors are one full-attention decoder layer plus
+a fusion projection and three norms, shape-identical to a target layer, so
+`Qwen3_5DecoderLayer` is reused unchanged. Numerical parity is against an
+oracle assembled from HuggingFace's own `Qwen3_5DecoderLayer` and
+`Qwen3_5RMSNorm` in the order the installed vLLM `qwen3_5_mtp.py` composes
+them (`transformers` ships no MTP class).
+
+**Two traps worth knowing, both silent.**
+
+*The norm fold.* `pre_fc_norm_embedding` and `pre_fc_norm_hidden` end in
+`embedding.weight` and `hidden.weight`, so the `*norm.weight` filter the
+target model uses to apply HF's `+1` fold reaches neither. They loaded
+unfolded -- computing `x_norm * w` where HF computes `x_norm * (1 + w)` --
+and, since the released weights sit near zero, the result stayed finite and
+fluent at a much lower acceptance rate. That reads as "MTP is not worth much",
+not as a bug. Caught by `tools/qwen3_5/run_mtp_checkpoint_gate.py` against the
+real 0.8B; the loader now keys off the fold predicate itself.
+
+*The recurrent state.* Verification runs `K+1` candidates through the target
+in one forward, before the rejection sampler has ruled. Full attention needs
+no cleanup -- a rejected token's KV sits in a slot the next step overwrites,
+hidden by the causal mask until then. **A recurrence has no mask**: every
+candidate the delta rule walked over has already folded itself into the state
+the next step resumes from, and the rule is not invertible. Accepting two of
+five leaves every GatedDeltaNet layer three tokens ahead of the truth, with no
+error and no visible corruption. `_update_states_after_model_execute` -- until
+now a documented no-op reading "Neuron does not support hybrid models yet" --
+selects the state matching the accepted prefix; every candidate's conv state
+is a slice of one retained window, while the recurrent accumulators have to be
+stored per prefix.
+
 ### The 27B's fused QKV did not fit SBUF at TP=4 -- in either precision
 
 Worth reading even though it is fixed, because three different things get
@@ -133,6 +208,39 @@ check runs first.
 
 ## Coverage gaps
 
+### MTP is not yet measured on device, and async MTP is refused
+
+What is implemented and tested is listed above; what is *not* done is a device
+ladder. Compile time, peak memory, TTFT, inter-token latency, throughput and
+acceptance rate have not been measured for `method="mtp"` on real hardware,
+and no MTP-versus-no-MTP serving comparison has been run. Until it is, treat
+the throughput benefit as unquantified rather than as demonstrated -- the
+correctness argument stands on component and state-lifecycle tests, not on a
+served workload.
+
+Async scheduling with MTP **raises at startup**, deliberately.
+`MTPProposer._reject_unsupported_scheduling` refuses it because async
+scheduling advances `num_computed_tokens` before the rejection sampler's
+verdict is known, and the accepted-prefix state selection above has to run
+before the next forward reads the state. That ordering is implemented and
+tested for synchronous scheduling only. Serve with `--no-async-scheduling`.
+
+Also not done: masking rejected KV positions and realigning the *draft's* own
+KV history. The target's paged cache does not need it (the causal mask hides a
+rejected slot until it is overwritten); whether the draft's does is untested.
+
+### Cross-request prefix state pages are not aligned
+
+Prefix *caching* works for the full-attention KV, and a prefill that resumes
+from `num_computed_tokens > 0` is correct (above). What is not implemented is
+vLLM's `mamba_cache_mode="align"` page layout for the **recurrent** state:
+`Qwen3_5GatedDeltaNet.state_index` still assumes one state page per request
+spanning `max_model_len`, so a recurrent snapshot cannot be shared between two
+requests that share a prefix. Divergent continuations therefore replay the
+prefix rather than copying a snapshot, and eviction, preemption and
+cancellation of shared state are untested. Upstream's `Qwen3_5MTP` refuses
+`mamba_cache_mode="all"` outright, and so should any implementation here.
+
 ### GatedDeltaNet layers are never quantized
 
 48 of the 64 layers (20.7% of served weights) use plain `nn.Linear` for their
@@ -149,15 +257,6 @@ Trn2 has no FP4 tensor-engine format to target even if one existed. An FP4
 `quantization_config` is refused by name at startup rather than silently
 misread -- see "FP4 is not applicable and not implemented" in the bringup doc.
 
-### Multi-token prediction (MTP) is not implemented
-
-Both released checkpoints (0.8B and 27B) ship 15 `mtp.*` tensors and declare
-`mtp_num_hidden_layers=1`. Nothing builds an MTP subtree; those weights are
-skipped by prefix at load time, same as `model.visual.*`. The model serves
-correctly as a plain decoder -- speculative decoding is simply unavailable.
-`factory.py::_validate_config` warns about this rather than raising, since
-raising would make every real checkpoint unservable.
-
 ### Vision input is not served
 
 The text decoder only; no vision tower is built. Every released checkpoint
@@ -165,17 +264,6 @@ carries a `vision_config`, so the runner always supplies a
 `vision_neuron_config` -- accepted so the checkpoint loads, then discarded
 with a warning. `model.visual.*` weights are skipped by prefix. Image and
 video inputs do not work.
-
-### Chunked/segmented prefill is unavailable
-
-`head_dim=256` exceeds the segmented-attention kernel's 128-element partition
-bound, and `Qwen3_5Attention.forward_prefill` has no segmented branch at all
-(unlike `qwen3`, which dispatches to `NF.segmented_attention`). Handed a
-chunk, it would attend within that chunk only and silently ignore everything
-cached before it -- coherent, confident, wrong output. `factory.py` raises at
-startup if `kv_segment_size_buckets` is set (i.e. whenever
-`max_num_batched_tokens < max_model_len`); single-shot prefill
-(`max_num_batched_tokens == max_model_len`) is required.
 
 ## Performance, not correctness
 

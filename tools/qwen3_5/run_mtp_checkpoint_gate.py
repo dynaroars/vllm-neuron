@@ -11,7 +11,11 @@ the right parameters at the right shapes. This does that, and needs no device:
 * the ``+1`` fold reached the three predictor norms and did *not* reach
   anything that must not have it;
 * a forward pass over real weights produces finite logits, and the predictor
-  is not the identity on its inputs.
+  is not the identity on its inputs;
+* the whole proposer contract runs at K=1, 2 and 4 -- shifted target ids, the
+  bonus token spliced in, and the K-step recurrence -- so the draft's own KV
+  writes and position arithmetic are exercised at the real vocabulary and head
+  geometry rather than only at tiny fixture dims.
 
 Usage::
 
@@ -257,6 +261,89 @@ def check_forward(model, config) -> None:
         raise SystemExit("FAIL: predictor is the identity on its hidden input")
 
 
+def check_propose(model, config, num_spec: int) -> None:
+    """The whole proposer contract, over real weights, on CPU.
+
+    Everything above checks the predictor as a module. This drives it the way
+    ``MTPProposer`` does: shifted target ids, a bonus token to splice in, and
+    the K-step recurrence -- so it covers the parts no unit test at tiny dims
+    reaches, in particular that the draft's own KV writes and its
+    position arithmetic hold at the real vocabulary and head geometry.
+    """
+    layer = mtp_layer_index(config)
+    model.num_speculative_tokens = num_spec
+
+    prompt = 6
+    torch.manual_seed(1)
+    target_token_ids = torch.randint(
+        0, config.vocab_size, (prompt,), dtype=torch.int32
+    )
+    positions = torch.arange(prompt, dtype=torch.int32)
+    target_hidden = torch.randn(prompt, config.hidden_size, dtype=config.torch_dtype)
+    sampling_positions = torch.tensor([prompt - 1], dtype=torch.long)
+    # Post-prefill shape: one column, so nothing is treated as rejected.
+    bonus = int(torch.randint(0, config.vocab_size, (1,)))
+    raw_sampled = torch.tensor([[bonus]], dtype=torch.int32)
+
+    # The proposer shifts by one; do the same here so this exercises the same
+    # inputs the runtime path builds.
+    shifted = torch.cat(
+        [target_token_ids[1:], target_token_ids[-1:]]
+    )
+
+    meta = {
+        attention_layer_name(layer): {
+            "block_table_tensor": torch.arange(NUM_BLOCKS, dtype=torch.int32).view(
+                1, -1
+            ),
+            "slot_mapping": torch.arange(prompt, dtype=torch.int64),
+            "max_query_len": prompt,
+            "block_size": BLOCK_SIZE,
+            "max_blocks_per_seq": NUM_BLOCKS,
+            "decode_token_threshold": 1,
+            "cached_seq_len": torch.tensor([[0]], dtype=torch.int32),
+            "kv_segment_size": 0,
+        }
+    }
+
+    with torch.no_grad():
+        stacked, drafts_only, extra = model(
+            input_ids=shifted,
+            positions=positions,
+            initial_target_hidden_states=target_hidden,
+            attn_metadata=meta,
+            sampling_positions=sampling_positions,
+            raw_sampled_token_ids=raw_sampled,
+        )
+
+    if stacked.shape != (1, 1 + num_spec):
+        raise SystemExit(
+            f"FAIL: stacked tokens {tuple(stacked.shape)}, want {(1, 1 + num_spec)}"
+        )
+    if drafts_only.shape != (1, num_spec):
+        raise SystemExit(
+            f"FAIL: drafts {tuple(drafts_only.shape)}, want {(1, num_spec)}"
+        )
+    if extra is not None:
+        raise SystemExit("FAIL: per-pass logits are an EAGLE-only output")
+    if int(stacked[0, 0]) != bonus:
+        raise SystemExit(
+            f"FAIL: bonus token {int(stacked[0, 0])} does not match the "
+            f"sampler's {bonus}; the accepted token must pass through untouched"
+        )
+    ids = drafts_only.reshape(-1).tolist()
+    if any(not 0 <= tok < config.vocab_size for tok in ids):
+        raise SystemExit(f"FAIL: draft ids out of vocabulary range: {ids}")
+
+    logger.info(
+        "PASS: propose(K=%d) -> bonus %d + drafts %s (all in [0, %d))",
+        num_spec,
+        bonus,
+        ids,
+        config.vocab_size,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -287,6 +374,8 @@ def main() -> None:
     check_fused_qkv(model, config, checkpoint)
     check_norm_fold(model, config, checkpoint)
     check_forward(model, config)
+    for num_spec in (1, 2, 4):
+        check_propose(model, config, num_spec)
     logger.info("ALL CHECKS PASSED")
 
 

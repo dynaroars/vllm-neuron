@@ -1,0 +1,91 @@
+#!/bin/bash
+# Serve Qwen3.5-0.8B with the checkpoint's own MTP predictor, TP=1.
+#
+#   ./serve_08b_mtp.sh [port] [K]
+#
+# The first rung of the MTP device ladder: the smallest checkpoint that ships
+# the predictor, at the smallest topology, so a failure is a failure of MTP and
+# not of the 27B's memory budget or FP8. Serve the same model without
+# --speculative-config to get the comparison run -- under greedy sampling the
+# two must emit identical tokens, because MTP is a throughput optimization and
+# any output difference is a bug.
+#
+# Four settings are load-bearing here and none is discoverable from a failure
+# message:
+#
+#   VLLM_NEURON_ENABLE_QWEN3_5 gates both the target and the MTP draft in the
+#   registry. Without it vLLM resolves the checkpoint's declared
+#   Qwen3_5ForConditionalGeneration to its own upstream class and fails with
+#   "has no attribute 'from_configs'", which says nothing about the gate.
+#
+#   PATH must include the venv's bin: neuronx-cc lives there, and without it
+#   every NKI compile dies with "posix_spawn failed: No such file or
+#   directory".
+#
+#   PYTHONPATH must point at this checkout. The editable install resolves
+#   vllm_neuron to the main repo, so a worktree's changes are otherwise
+#   silently not what is running.
+#
+#   --no-async-scheduling is REQUIRED, not a preference. MTP raises at startup
+#   under async scheduling: async advances num_computed_tokens before the
+#   rejection sampler has ruled, and this target's GatedDeltaNet layers commit
+#   a recurrent snapshot every forward, so selecting the snapshot matching the
+#   accepted prefix would have to be ordered against a verdict that has not
+#   arrived. The refusal is deliberate -- the alternative is decoding from a
+#   state conditioned on rejected tokens, which produces fluent, wrong output.
+#
+# Also note --max-model-len 2048: _resolve_vision_auto_config synthesizes a
+# vision_attention_block_size of 2048 from the mere presence of vision_config
+# in the checkpoint, and then rejects any smaller token bucket. Every released
+# Qwen3.5 checkpoint carries one, so a text-only run still cannot go below it.
+set -euo pipefail
+
+PORT=${1:-8300}
+SPEC_TOKENS=${2:-1}
+MODEL=${MODEL:-/mnt/s3/fs2/weights/Qwen3.5-0.8B}
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+VENV=/home/ubuntu/.venv-torch-neuronx-dev
+LOG=${LOG:-/mnt/s3/fs2/data/qwen35-mtp/serve_08b_mtp_k${SPEC_TOKENS}.log}
+
+export PATH="$VENV/bin:$PATH"
+export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
+export NEURON_SKIP_EFA_AFFINITY=1
+export VLLM_NEURON_ENABLE_QWEN3_5=1
+
+# An isolated compile cache, so a cold-start measurement is actually cold and
+# does not silently reuse the non-speculative run's NEFFs.
+export NEURON_COMPILE_CACHE_URL=${NEURON_COMPILE_CACHE_URL:-/mnt/s3/fs2/data/qwen35-mtp/cache-k${SPEC_TOKENS}}
+
+mkdir -p "$(dirname "$LOG")" "$NEURON_COMPILE_CACHE_URL"
+echo "model=$MODEL repo=$REPO tp=1 K=$SPEC_TOKENS port=$PORT -> $LOG"
+
+# For method="mtp" the draft *is* the target checkpoint: speculative_config
+# needs no separate model, and MTPProposer builds the predictor from the
+# target's own config. Passing a draft model here would be wrong, not
+# redundant.
+SPEC_CONFIG="{\"method\":\"mtp\",\"num_speculative_tokens\":${SPEC_TOKENS}}"
+
+# CPU sampling. The draft's own sampling is forced greedy either way
+# (OnDeviceSamplingConfig(all_greedy=True) inside the proposer); disabling
+# on-device sampling for the *target* keeps the verdict on the host, where the
+# runner's RejectionSampler rules on the drafts -- which is the path
+# emits_on_device_rejection=False describes.
+NEURON_CONFIG='{"neuron_config":{
+  "on_device_sampling_config":null,
+  "num_batched_tokens_buckets":[2048],
+  "num_seqs_buckets":[1]
+}}'
+
+exec vllm serve "$MODEL" \
+  -tp 1 \
+  --port "$PORT" \
+  --max-model-len 2048 \
+  --max-num-seqs 1 \
+  --max-num-batched-tokens 2048 \
+  --block-size 32 \
+  --gpu-memory-utilization 0.6 \
+  --no-async-scheduling \
+  --no-enable-prefix-caching \
+  --speculative-config "$SPEC_CONFIG" \
+  --additional-config "$NEURON_CONFIG" \
+  2>&1 | tee "$LOG"
