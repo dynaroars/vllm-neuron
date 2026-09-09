@@ -1822,6 +1822,21 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             "req_indices_per_token": req_indices_per_token,
         }
 
+    def _spec_method_name(self) -> str:
+        """The active speculative method, for log messages.
+
+        These four capture/warmup sites used to hardcode "EAGLE3" while
+        calling ``self.drafter``, whatever that is. With one method the label
+        was merely redundant; with two it is wrong, and it reads as though the
+        EAGLE3 path were running when the MTP draft is what is being compiled.
+        That cost a reader a question, which is the whole argument for fixing
+        it: the only unambiguous signal was the compiler naming
+        ``operation=mtp_draft``.
+        """
+        if self.spec_capabilities is not None:
+            return self.spec_capabilities.method
+        return "draft"
+
     @property
     def _spec_drafts_from_target_hidden(self) -> bool:
         """Whether the target's forward must return hidden states.
@@ -4756,7 +4771,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # === Draft model graph capture ===
         if self.drafter is not None:
             logger.info(
-                "Capturing EAGLE3 prefill graphs for bucket size: %d", bucket_size
+                "Capturing %s draft prefill graphs for bucket size: %d",
+                self._spec_method_name(),
+                bucket_size,
             )
             self.drafter.graph_extract(
                 num_tokens=bucket_size,
@@ -4838,7 +4855,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # === Draft model warmup ===
         if self.drafter is not None:
-            logger.info("Warming up EAGLE3 for bucket size: %d", bucket_size)
+            logger.info(
+                "Warming up the %s draft for bucket size: %d",
+                self._spec_method_name(),
+                bucket_size,
+            )
             self.drafter.warmup(
                 num_tokens=bucket_size,
                 num_reqs=1,
@@ -5116,7 +5137,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
 
             # === Draft model decode graph capture ===
-            logger.info("Capturing EAGLE3 decode graphs for batch size: %d", batch_size)
+            logger.info(
+                "Capturing %s draft decode graphs for batch size: %d",
+                self._spec_method_name(),
+                batch_size,
+            )
             num_spec_tokens = self.speculative_config.num_speculative_tokens
             draft_num_tokens = batch_size * (1 + num_spec_tokens)
 
@@ -5241,7 +5266,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
 
             # === Draft model warmup ===
-            logger.info("Warming up EAGLE3 for batch size: %d", batch_size)
+            logger.info(
+                "Warming up the %s draft for batch size: %d",
+                self._spec_method_name(),
+                batch_size,
+            )
             num_spec_tokens = self.speculative_config.num_speculative_tokens
             draft_num_tokens = batch_size * (1 + num_spec_tokens)
 
