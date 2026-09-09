@@ -84,7 +84,12 @@ from vllm_neuron.model.neuron_config import (
     NeuronConfig,
 )
 from vllm_neuron.vllm.sample.rejection_sampler import RejectionSampler
+from vllm_neuron.vllm.spec_decode.capabilities import (
+    EAGLE3 as EAGLE3_CAPABILITIES,
+    capabilities_for,
+)
 from vllm_neuron.vllm.spec_decode.eagle import EagleProposer
+from vllm_neuron.vllm.spec_decode.mtp import MTPProposer
 from vllm_neuron.vllm.platform import SO_DISABLED_MESSAGE
 from vllm_neuron.utils.bucket_utils import (
     get_max_num_batched_tokens,
@@ -754,18 +759,30 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # async_execution_buffer.
         self._async_spec_transition_full_draft_cache: dict[str, torch.Tensor] = {}
 
+        # Which speculative method is active, as capabilities rather than as a
+        # method string compared in eight places. See
+        # ``vllm_neuron/vllm/spec_decode/capabilities.py``: the questions the
+        # runner asks -- does the target return hidden states, are they
+        # auxiliary layers, how wide are they, is async scheduling allowed --
+        # had one answer between them while only EAGLE3 existed, and have
+        # different answers now that MTP does.
+        self.spec_capabilities = None
+
         if self.speculative_config:
-            # TODO add more spec decode methods
-            if self.speculative_config.method == "eagle3":
-                self.is_eagle3_spec = True
+            self.spec_capabilities = capabilities_for(self.speculative_config.method)
+            if self.spec_capabilities is EAGLE3_CAPABILITIES:
                 self.drafter = EagleProposer(
                     self.vllm_config, self.device, self.on_device_sampling
                 )
-                self.rejection_sampler = RejectionSampler()
             else:
-                raise ValueError(
-                    f"Unsupported speculative decoding method: {self.speculative_config.method}"
+                self.drafter = MTPProposer(
+                    self.vllm_config, self.device, self.on_device_sampling
                 )
+            # Kept as its own attribute because several sites are genuinely
+            # EAGLE3-specific -- the aux-layer protocol, the async-spec
+            # correction prologue -- and must not fire for MTP.
+            self.is_eagle3_spec = self.spec_capabilities.uses_aux_hidden_states
+            self.rejection_sampler = RejectionSampler()
 
         # InputBatch is initialized in initialize_kv_cache once KV cache groups are known
         self.input_batch = None
@@ -1410,6 +1427,27 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 raise RuntimeError(
                     "Model does not support EAGLE3 interface but EAGLE3 spec decoding was requested"
                 )
+        elif self._spec_drafts_from_target_hidden:
+            # A method that drafts from the target's *own* final hidden state
+            # rather than from selected auxiliary layers, so there is no
+            # aux-layer protocol to negotiate -- only one extra graph output
+            # to ask for. Refuse by name if the target cannot provide it,
+            # rather than reaching the first speculative step and unpacking a
+            # tuple that is one element short.
+            enable = getattr(self.model, "set_return_target_hidden_states", None)
+            if enable is None:
+                raise RuntimeError(
+                    f"speculative_config method="
+                    f"{self.spec_capabilities.method!r} needs the target to "
+                    "return its final hidden states, but "
+                    f"{type(self.model).__name__} has no "
+                    "set_return_target_hidden_states()."
+                )
+            enable(True)
+            logger.info(
+                "Target will return final hidden states for the %s draft",
+                self.spec_capabilities.method,
+            )
 
         self._target_tensor_capture = None
         self._draft_tensor_capture = None
@@ -1775,6 +1813,26 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             "prev_num_draft_tokens": prev_num_draft,
             "req_indices_per_token": req_indices_per_token,
         }
+
+    @property
+    def _spec_drafts_from_target_hidden(self) -> bool:
+        """Whether the target's forward must return hidden states.
+
+        True for EAGLE3 (three concatenated auxiliary layers) and for MTP (the
+        target's own post-final-norm hidden state). The runner does not need to
+        know which: it only needs to know that the forward returns one more
+        tensor than usual and that the proposer wants it. What the tensor
+        *contains* is the proposer's business, and its width is recorded in
+        ``ProposerCapabilities.hidden_state_multiplier``.
+
+        Distinct from ``is_eagle3_spec``, which stays EAGLE3-only because the
+        aux-layer selection protocol and the async-spec correction prologue
+        genuinely are.
+        """
+        return (
+            self.spec_capabilities is not None
+            and self.spec_capabilities.needs_target_hidden_states
+        )
 
     def _model_is_async_spec_decoded(self) -> bool:
         """Whether the model uses the ``@async_speculative_decoding``
@@ -5980,9 +6038,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             sampler_output.sampled_token_ids, scheduler_output
         )
 
-        # If spec decode enabled, log acceptance stats and propose draft tokens.
-        # aux_hidden_states is None when eagle3 is not active.
-        if self.is_eagle3_spec and aux_hidden_states is not None:
+        # If spec decode enabled, log acceptance stats and propose draft
+        # tokens. ``target_hidden_states`` is None when no method that drafts
+        # from the target's activations is active. It carries EAGLE3's three
+        # concatenated aux layers or MTP's single final hidden state -- which,
+        # is the proposer's business, not this site's.
+        if self._spec_drafts_from_target_hidden and aux_hidden_states is not None:
             max_position = positions.max().item() if positions.numel() > 0 else 0
             num_spec_tokens = self.drafter.num_speculative_tokens
             # Stop proposing early enough that the scheduler never trims
@@ -7315,8 +7376,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         last_accepted_token: torch.Tensor | None = None
 
         if self.on_device_sampling:
-            if self.is_eagle3_spec:
-                if spec_decode_metadata is not None:
+            if self._spec_drafts_from_target_hidden:
+                # The fourth element exists only when the *target* graph runs
+                # rejection sampling itself. EAGLE3's does; a target whose
+                # drafts are judged by the runner's host-side RejectionSampler
+                # returns one element fewer, and unpacking the wrong arity is
+                # a shape error at the first speculative step.
+                if (
+                    spec_decode_metadata is not None
+                    and self.spec_capabilities.emits_on_device_rejection
+                ):
                     # Eagle3 + spec decode: model returns 4-tuple
                     # (sampled_tokens, aux_hidden_states, gathered_logits,
                     #  last_accepted_token). The fourth element is emitted
@@ -7346,8 +7415,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 else:
                     model_output_tensor = model_output
                 aux_hidden_states = None
-        elif self.is_eagle3_spec:
-            # Eagle3 without ODS: model returns (logits, aux_hidden_states)
+        elif self._spec_drafts_from_target_hidden:
+            # Without ODS: model returns (logits, target_hidden_states)
             model_output_tensor, aux_hidden_states = model_output
         else:
             model_output_tensor = model_output
@@ -8462,9 +8531,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         logits_indices: torch.Tensor | None = None,
         raw_sampled_token_ids: torch.Tensor | None = None,
     ) -> list[list[int]] | torch.Tensor:
-        # TODO: now only supports EAGLE speculative decoding
-        # Add more when needed
-        assert isinstance(self.drafter, EagleProposer)
+        # Any registered proposer: both answer the same propose() contract.
+        # Which one is active is a capability question, not an isinstance
+        # question -- see vllm/spec_decode/capabilities.py.
+        assert self.drafter is not None
 
         num_reqs = self.input_batch.num_reqs
 
@@ -8906,7 +8976,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         self.model.bind_kv_cache(kv_caches)
 
         if self.speculative_config and self.speculative_config.use_eagle():
-            assert isinstance(self.drafter, EagleProposer)
+            assert self.drafter is not None
             # This binds the cache tensors to the draft model
             self.drafter.model.bind_kv_cache(kv_caches)
             # validate all draft model layers belong to the same kv cache group
@@ -8962,7 +9032,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             all_kv_cache_specs[layer_name] = spec
 
         if self.speculative_config and self.speculative_config.use_eagle():
-            assert isinstance(self.drafter, EagleProposer)
+            assert self.drafter is not None
 
             drafter_kv_spec = self.drafter.model.get_kv_spec()
             for layer in drafter_kv_spec.layers:

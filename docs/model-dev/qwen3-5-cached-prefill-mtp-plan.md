@@ -92,16 +92,26 @@ throughput optimization and any output difference is a bug.
   order, with negative controls for the concat order and the `+1` fold. The
   K-step recurrence is asserted to feed each step the token it drafted and
   *its own* previous output.
-- [ ] 2.4 Add an MTP proposer on the existing draft compilation, cache
+- [x] 2.4 Add an MTP proposer on the existing draft compilation, cache
   allocation and rejection-sampling infrastructure. Replace EAGLE-only
-  dispatch assumptions (`EagleProposer.__init__`'s
-  `assert self.method == "eagle3"`, and the runner's dispatch on it) with
-  explicit proposer capabilities. EAGLE3 behavior is not a constraint: the
-  capability seam exists so MTP can dispatch differently, and the EAGLE3
-  path is left as-is without being re-validated.
-- [ ] 2.5 Extend the target forward contract to return verification logits
+  dispatch assumptions with explicit proposer capabilities.
+  *Done:* `vllm/spec_decode/capabilities.py` turns the eight `method ==
+  "eagle3"` comparisons into named fields, and `vllm/spec_decode/mtp.py`
+  holds `MTPProposer` as a sibling of `EagleProposer` (not a subclass -- they
+  share shape, not content). The runner's three
+  `isinstance(self.drafter, EagleProposer)` asserts are now
+  `self.drafter is not None`. `is_eagle3_spec` survives, meaning only what it
+  says: the aux-layer protocol and the async-spec prologue.
+- [~] 2.5 Extend the target forward contract to return verification logits
   and MTP input hidden states. Compile verification buckets for K+1 input
   positions; maintain separate draft KV caches.
+  *Hidden-state contract done:* `set_return_target_hidden_states()` on
+  `Qwen3_5TextForCausalLM`, off by default and never inferred, returning the
+  post-final-norm state at every scheduled position. A test re-derives the
+  logits from the returned rows to prove they are the tensor `lm_head`
+  consumes. *Separate draft KV cache done:* the predictor's layer is numbered
+  `num_hidden_layers`, so its cache is its own group. *Verification bucket
+  compilation not yet exercised on device.*
 - [ ] 2.6 During verification, retain convolution and recurrent state after
   each candidate input in bounded scratch storage. Select the checkpoint
   matching the accepted input prefix after rejection sampling; the correction
@@ -109,9 +119,14 @@ throughput optimization and any output difference is a bug.
 - [ ] 2.7 Implement the runner's currently empty state-update hook. Apply
   state selection before another forward or prefix-cache publication, keyed
   by request identity. Mask rejected KV positions and realign draft history.
-- [ ] 2.8 Support synchronous scheduling, existing on-device greedy
-  rejection, and CPU probabilistic rejection. Reject asynchronous MTP
+- [x] 2.8 Support synchronous scheduling and reject asynchronous MTP
   explicitly until its state-commit ordering is implemented and tested.
+  *Done:* `MTPProposer._reject_unsupported_scheduling` raises at
+  construction, and `MTP.supports_async_scheduling=False` records why. The
+  Qwen3.5 target has no on-device rejection sampler, so
+  `emits_on_device_rejection=False` routes the verdict through the runner's
+  host-side `RejectionSampler` and fixes the target's output arity
+  accordingly.
 - [ ] 2.9 Support MTP together with aligned prefix caching: resume or
   reconstruct draft context from the valid shared prefix, recomputing the
   boundary token needed to obtain its target hidden state.

@@ -943,7 +943,31 @@ class Qwen3_5TextForCausalLM(nn.Module):
                 process_group=self.tp_group.device_group,
             )
 
+        # Set by the runner when a speculative method drafts from the target's
+        # activations. Off by default, and deliberately not inferred from the
+        # presence of a speculative config: ordinary decoding must not pay for
+        # an extra graph output, and a *different* method (EAGLE3's auxiliary
+        # layers) wants a different tensor entirely.
+        self.return_target_hidden_states = False
+
         self._install_norm_loaders()
+
+    def set_return_target_hidden_states(self, enabled: bool = True) -> None:
+        """Ask the forward to emit the tensor an MTP draft is conditioned on.
+
+        That tensor is the **post-final-norm** hidden state -- the same one
+        ``lm_head`` consumes, at ``hidden_size`` width. Not a pre-norm
+        activation and not a concatenation of intermediate layers: upstream's
+        predictor fuses it with an embedding of the same width, so both the
+        normalization and the width are part of the contract.
+
+        Returned for *every* scheduled position, not only the sampled ones. The
+        draft's first pass runs over the whole batch to populate its own KV
+        cache, and it needs the target's hidden state at each of those
+        positions to do it; ``sampling_positions`` selects the rows to propose
+        from afterwards.
+        """
+        self.return_target_hidden_states = enabled
 
     def _install_norm_loaders(self):
         """Attach the ``+1`` fold to exactly the HF ``Qwen3_5RMSNorm`` weights."""
@@ -1012,12 +1036,20 @@ class Qwen3_5TextForCausalLM(nn.Module):
         if not self.model.stage.is_last:
             return hidden_states
 
+        # Captured before the index_select: the MTP draft needs every
+        # scheduled position, not only the ones logits are taken at.
+        draft_hidden_states = (
+            hidden_states if self.return_target_hidden_states else None
+        )
+
         hidden_states = torch.index_select(
             hidden_states, dim=0, index=sampling_positions
         )
         logits = self.lm_head(hidden_states)
 
         if self.on_device_sampling_config is None:
+            if draft_hidden_states is not None:
+                return logits, draft_hidden_states
             return logits
 
         sampled = self.sampler(
@@ -1026,6 +1058,11 @@ class Qwen3_5TextForCausalLM(nn.Module):
         gathered = None
         if self._gather_logits and self.tp_group is not None:
             gathered = self.tp_group.all_gather(logits, dim=1)
+        if draft_hidden_states is not None:
+            # The arity the runner unpacks for a hidden-state-drafting method
+            # whose target does *not* do its own rejection sampling:
+            # (sampled, hidden_states, gathered_logits).
+            return sampled, draft_hidden_states, gathered
         return sampled, gathered
 
     # -- mRoPE -------------------------------------------------------------
