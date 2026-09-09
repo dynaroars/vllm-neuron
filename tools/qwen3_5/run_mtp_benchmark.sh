@@ -24,7 +24,16 @@ K=${1:-2}
 PORT=${2:-8300}
 MODEL=${MODEL:-/mnt/s3/fs2/weights/Qwen3.5-0.8B}
 TP=${TP:-4}
+# Both of these pad to the single 2048-token prefill bucket the serve script
+# compiles, so their prefill cost is identical and only the decode differs.
+# That is deliberate -- MTP acts on decode -- but it makes the `total tok/s`
+# column meaningless (it is padding accounting over identical computation).
+# Read `output_tokens_per_s` and `tpot_mean_ms`, which is what
+# compare_mtp_runs.py reports.
 INPUT_LENS=${INPUT_LENS:-128,512}
+# Long enough that the decode phase dominates and an acceptance rate has room
+# to show up: at K=2 a fully-accepted step advances 3 tokens, so 64 output
+# tokens is ~22 steps rather than a handful.
 OUTPUT_LEN=${OUTPUT_LEN:-64}
 REQUESTS=${REQUESTS:-4}
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
