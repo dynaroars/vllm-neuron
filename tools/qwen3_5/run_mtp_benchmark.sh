@@ -103,9 +103,38 @@ serve_and_bench() {
 
   echo "=== stopping $label ==="
   kill "$serve_pid" 2>/dev/null || true
-  # The serve script execs vllm, so kill the group's children too.
-  pkill -f "vllm serve $MODEL" 2>/dev/null || true
-  sleep 20
+  stop_all_vllm
+}
+
+stop_all_vllm() {
+  # Kill the engine and its workers, not just the launch command.
+  #
+  # A failed graph extraction leaves `VLLM::EngineCore` and its
+  # `VLLM::Worker_TP*` children reparented to init and **still holding the
+  # Neuron device**. Their cmdline is "VLLM::Worker_TP0", not
+  # "vllm serve ...", so matching the launch command misses them entirely --
+  # and the next TP=4 serve then waits forever for four cores nothing will
+  # release. Observed exactly that between the two runs of this script.
+  #
+  # Patterns are built at runtime because a pkill whose pattern appears in the
+  # invoking shell's own argv kills that shell too (seen as a bare exit 144).
+  local serve_pat="vllm"$'\x20'"serve"
+  local vllm_prefix="VLLM"$'\x3a\x3a'
+  local pid cmd
+  for round in TERM KILL; do
+    for pid in $(
+      pgrep -f "$serve_pat" 2>/dev/null
+      pgrep -f "$vllm_prefix" 2>/dev/null
+    ); do
+      [[ "$pid" == "$$" ]] && continue
+      cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+      case "$cmd" in
+        *run_mtp_benchmark.sh*|*pgrep*) continue ;;
+      esac
+      kill "-$round" "$pid" 2>/dev/null || true
+    done
+    sleep 10
+  done
 }
 
 serve_and_bench "$K" "k${K}"
