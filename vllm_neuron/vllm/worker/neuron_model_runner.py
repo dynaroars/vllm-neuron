@@ -107,6 +107,70 @@ NULL_BLOCK_ID = 0
 PAD_SLOT_ID = -1
 
 
+class _CompactKVBlockMapper:
+    """Stable scheduler-block to compact physical-block mapping for one group.
+
+    The scheduler owns a common, potentially much larger block-ID space. A
+    hybrid cache group can address only ``max_live_blocks`` of those IDs at
+    once. Keep IDs stable for as long as they occur in the input batch and
+    recycle their compact slots only after they disappear. Block zero remains
+    the reserved/null page in both spaces.
+
+    Prefix caching retains blocks after they leave the input batch, so this
+    mapper is intentionally used only when prefix caching is disabled.
+    """
+
+    def __init__(self, max_live_blocks: int, scheduler_num_blocks: int) -> None:
+        self.capacity = max_live_blocks + 1
+        self.scheduler_num_blocks = scheduler_num_blocks
+        self._global_to_local: dict[int, int] = {}
+
+    def sync(self, block_table: torch.Tensor) -> None:
+        active = {
+            int(block_id)
+            for block_id in block_table.reshape(-1).tolist()
+            if int(block_id) != NULL_BLOCK_ID
+        }
+        for block_id in tuple(self._global_to_local):
+            if block_id not in active:
+                del self._global_to_local[block_id]
+
+        used = set(self._global_to_local.values())
+        free = iter(sorted(set(range(1, self.capacity)) - used))
+        for block_id in sorted(active - set(self._global_to_local)):
+            if not 0 < block_id < self.scheduler_num_blocks:
+                raise ValueError(f"scheduler block ID {block_id} is out of range")
+            try:
+                self._global_to_local[block_id] = next(free)
+            except StopIteration as exc:
+                raise RuntimeError(
+                    f"compact KV cache needs {len(active)} live blocks but has "
+                    f"capacity for {self.capacity - 1}"
+                ) from exc
+
+    def remap_block_table(self, block_table: torch.Tensor) -> torch.Tensor:
+        self.sync(block_table)
+        result = torch.zeros_like(block_table)
+        for global_id, local_id in self._global_to_local.items():
+            result = torch.where(
+                block_table == global_id,
+                torch.full_like(result, local_id),
+                result,
+            )
+        return result
+
+    def remap_slot_mapping(self, slots: np.ndarray, block_size: int) -> np.ndarray:
+        block_ids = slots // block_size
+        offsets = slots % block_size
+        lookup = np.zeros(self.scheduler_num_blocks, dtype=slots.dtype)
+        for global_id, local_id in self._global_to_local.items():
+            lookup[global_id] = local_id
+        valid = (block_ids > 0) & (block_ids < self.scheduler_num_blocks)
+        remapped = np.zeros_like(slots)
+        remapped[valid] = lookup[block_ids[valid]] * block_size + offsets[valid]
+        return remapped
+
+
 def _remap_null_block_to_sentinel(block_table: torch.Tensor) -> torch.Tensor:
     """Remap vLLM's null-block (0) in an int32 block table to -1 so the
     Neuron attention kernel can DMA-skip inactive slots via oob_mode.skip.
@@ -769,6 +833,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # InputBatch is initialized in initialize_kv_cache once KV cache groups are known
         self.input_batch = None
+        self._compact_kv_block_mappers: list[_CompactKVBlockMapper] | None = None
         self._kv_snapshot_enabled: bool = False
         self._block_table_snapshot: list[torch.Tensor] | None = None
         self._encoder_cache_snapshot_enabled: bool = False
@@ -2270,9 +2335,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         To avoid data dependencies that block async execution, we should store the
         full block table tensor on device instead of updating it in place with commit_block_table
         """
-        for block_table in self.input_batch.block_table.block_tables:
+        for group_id, block_table in enumerate(
+            self.input_batch.block_table.block_tables
+        ):
+            block_table_cpu = block_table.block_table.cpu
+            if self._compact_kv_block_mappers is not None:
+                block_table_cpu = self._compact_kv_block_mappers[
+                    group_id
+                ].remap_block_table(block_table_cpu)
             block_table.block_table.gpu = _remap_null_block_to_sentinel(
-                block_table.block_table.cpu.to(self.device)
+                block_table_cpu.to(self.device)
             )
         # Snapshot block tables for KV cache analysis (survives request freeing).
         # Apply remap on CPU tensor directly to avoid device→CPU transfer.
@@ -2287,8 +2359,18 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         To avoid data dependencies that block async execution, we should store the
         full slot mapping tensor on device instead of updating it in place with commit_slot_mapping
         """
-        for block_table in self.input_batch.block_table.block_tables:
-            block_table.slot_mapping.gpu = block_table.slot_mapping.cpu.to(self.device)
+        for group_id, block_table in enumerate(
+            self.input_batch.block_table.block_tables
+        ):
+            if self._compact_kv_block_mappers is not None:
+                slot_mapping = torch.from_numpy(
+                    self._compact_kv_block_mappers[group_id].remap_slot_mapping(
+                        block_table.slot_mapping.np, block_table.block_size
+                    )
+                )
+            else:
+                slot_mapping = block_table.slot_mapping.cpu
+            block_table.slot_mapping.gpu = slot_mapping.to(self.device)
 
     def _execute_mm_encoder(self, scheduler_output: "SchedulerOutput") -> None:
         """Encode uncached multimodal inputs into the on-device encoder cache.
@@ -8659,22 +8741,26 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # a device OOM naming a byte count that appears in no log.
         override = self.vllm_config.cache_config.num_gpu_blocks_override
         if override is not None:
-            usable = sum(group_params.max_num_blocks_per_req) * self.max_num_reqs
-            if override > usable:
+            addressable = (
+                sum(group_params.max_num_blocks_per_req) * self.max_num_reqs
+            )
+            maximum_useful_pool = addressable + 1  # block zero is reserved/null
+            if override > maximum_useful_pool:
                 logger.warning(
                     "num_gpu_blocks_override=%d exceeds the %d blocks "
                     "max_num_seqs=%d x max_model_len=%d can address "
-                    "(%s per request across %d groups). The excess is "
+                    "(%s per request across %d groups, plus the reserved "
+                    "null block). The excess is "
                     "allocated on every one of the %d pools and cannot be "
                     "used; %d is the value that fits this configuration.",
                     override,
-                    usable,
+                    maximum_useful_pool,
                     self.max_num_reqs,
                     self.max_model_len,
                     group_params.max_num_blocks_per_req,
                     len(group_params.max_num_blocks_per_req),
                     len(kv_cache_config.kv_cache_tensors),
-                    usable,
+                    maximum_useful_pool,
                 )
 
         # Initialize InputBatch with per-group lists matching the KV cache groups.
@@ -8719,6 +8805,43 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         isolate_shared_tensors = bool(
             getattr(self.model, "requires_independent_kv_cache_tensors", False)
         )
+        compact_tensors = bool(
+            getattr(self.model, "requires_compact_kv_cache_tensors", False)
+        )
+        if compact_tensors:
+            if not isolate_shared_tensors:
+                raise ValueError("compact KV cache requires independent layer tensors")
+            if getattr(
+                self.vllm_config.cache_config, "enable_prefix_caching", False
+            ):
+                raise ValueError(
+                    "compact KV cache does not support prefix caching because "
+                    "inactive cached scheduler blocks are not visible to the worker"
+                )
+            compact_blocks = [
+                1 + self.max_num_reqs * blocks
+                for blocks in group_params.max_num_blocks_per_req
+            ]
+            self._compact_kv_block_mappers = [
+                _CompactKVBlockMapper(blocks - 1, kv_cache_config.num_blocks)
+                for blocks in compact_blocks
+            ]
+            layer_compact_bytes = {
+                layer_name: group.kv_cache_spec.page_size_bytes * compact_blocks[i]
+                for i, group in enumerate(kv_cache_config.kv_cache_groups)
+                for layer_name in group.layer_names
+            }
+            logger.info(
+                "Compact KV cache enabled: physical blocks per group=%s "
+                "(includes reserved null block), %.2f GiB across %d "
+                "independent layer tensors",
+                compact_blocks,
+                sum(layer_compact_bytes.values()) / (1024**3),
+                len(layer_compact_bytes),
+            )
+        else:
+            self._compact_kv_block_mappers = None
+            layer_compact_bytes = {}
         for tensor in kv_cache_config.kv_cache_tensors:
             if isolate_shared_tensors:
                 # DeepSeek's compiled functional cache updates return complete
@@ -8727,7 +8850,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 # clobber one another when graph outputs are written back.
                 for layer_name in tensor.shared_by:
                     kv_cache_raw_tensors[layer_name] = torch.zeros(
-                        tensor.size, dtype=torch.int8, device=self.device
+                        layer_compact_bytes.get(layer_name, tensor.size),
+                        dtype=torch.int8,
+                        device=self.device,
                     )
             else:
                 raw_tensor = torch.zeros(

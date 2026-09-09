@@ -858,9 +858,15 @@ class Qwen3_5TextForCausalLM(nn.Module):
     whole-view output clobber preceding state when raw byte pools are shared
     between cache groups
     (docs/model-dev/deepseek-v4-tiny-tp1-neuron-investigation.md).
+
+    The independent tensors use compact per-group backing. The runner remaps
+    scheduler block IDs to those physical pages before the graph sees block
+    tables or slot mappings; otherwise every layer would expose the complete
+    allocator pool in the compiled signature.
     """
 
     requires_independent_kv_cache_tensors = True
+    requires_compact_kv_cache_tensors = True
 
     def __init__(self, config: Qwen3_5TextConfig):
         super().__init__()
