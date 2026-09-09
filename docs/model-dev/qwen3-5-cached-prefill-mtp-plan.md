@@ -190,12 +190,15 @@ throughput optimization and any output difference is a bug.
   not catch, and it let a startup failure through on the first device attempt.
   `serve_mtp_tp4.sh` + `compare_mtp_runs.py` drive the MTP/no-MTP pair.
   TP=8 remains unreachable: this host has one device with 4 cores.
-- [ ] 3.6 Record compile time, peak memory, prefix-cache hits, TTFT,
-  inter-token latency, throughput, MTP acceptance rate -- each with its
-  no-MTP counterpart on the same workload, so the benefit is a measured
-  delta rather than a standalone number. Demonstrate reduced repeated-prefix
-  computation and an MTP throughput benefit on a documented representative
-  workload.
+- [!] 3.6 Record compile time, peak memory, TTFT, inter-token latency,
+  throughput and MTP acceptance rate against a no-MTP counterpart.
+  **Blocked on device, not written.** The harness exists and is smoke-tested
+  (`run_mtp_benchmark.sh` drives both runs, `compare_mtp_runs.py` reports the
+  deltas and exits non-zero if the greedy token streams differ), but no
+  numbers have been produced: the *target's* decode graph fails to extract
+  under the speculative shape. See `qwen3-5-mtp-device-bringup.md` for how
+  far it gets and the narrowed suspects. Prefix-cache hits are moot -- prefix
+  caching is refused (1.3).
 - [x] 3.7 Run the existing Qwen state/cache/parity tests. Update serving
   examples and the stale known-issues document with measured support and
   remaining restrictions. EAGLE3 regressions are explicitly not run.
@@ -217,7 +220,8 @@ Reviewable commits, in order:
 2. [ ] aligned prefix state
 3. [x] MTP model and loading
 4. [ ] verification and state commit
-5. [ ] combined serving validation
+5. [!] combined serving validation -- blocked on the device decode graph;
+   see `qwen3-5-mtp-device-bringup.md`
 
 Defaults and interpretations:
 
@@ -280,6 +284,16 @@ Entries appended as work lands; newest last.
   code seams; findings above.
 - 2026-09-09: scope narrowed on request -- EAGLE3 dropped entirely,
   validation restated as MTP vs no-MTP comparison.
+- 2026-09-09: took MTP to hardware at TP=1 and TP=4. Four failures, three
+  fixed: another tenant holding the single device's cores (reads as a driver
+  fault), a meta-tensor copy in the draft loader (which a CPU-built gate
+  could not catch, so the gate now builds on meta), and the state capture
+  adding *explicit graph outputs* where this backend expects mutated inputs
+  (silent worker death; fixed by moving to bound scratch buffers, which is
+  what the plan asked for in the first place). The remaining blocker is the
+  **target's** decode graph at `1+K` tokens per request -- the draft's decode
+  graph is never even reached -- so it is the hybrid target's multi-token
+  recurrence, not anything MTP-specific. Benchmark not produced.
 - 2026-09-09: prefix caching **refused at startup** on request. Looking for
   the reason to write down turned up a correctness bug rather than a missing
   optimization: the two layer kinds disagree about how much history a prefix
