@@ -76,6 +76,8 @@ BLOCKS=${BLOCKS-}
 # EVENT_FILTER_NC=0 keeps this to one core's events.
 PROFILE=${PROFILE:-0}
 PROFILE_DIR=${PROFILE_DIR:-/mnt/s3/fs2/data/qwen38-decode-profile/nrt}
+PROFILE_DEVICE=${PROFILE_DEVICE:-1}
+PROFILE_SYSTEM=${PROFILE_SYSTEM:-1}
 ODS=${ODS:-0}
 
 export PATH="$VENV/bin:$PATH"
@@ -89,8 +91,8 @@ if [ "$PROFILE" = "2" ]; then
   mkdir -p "$PROFILE_DIR"
   export NEURON_RT_INSPECT_ENABLE=1
   export NEURON_RT_INSPECT_OUTPUT_DIR="$PROFILE_DIR"
-  export NEURON_RT_INSPECT_DEVICE_PROFILE=1
-  export NEURON_RT_INSPECT_SYSTEM_PROFILE=1
+  export NEURON_RT_INSPECT_DEVICE_PROFILE="$PROFILE_DEVICE"
+  export NEURON_RT_INSPECT_SYSTEM_PROFILE="$PROFILE_SYSTEM"
   export NEURON_RT_INSPECT_CPU_UTIL=1
   # Do NOT set NEURON_RT_INSPECT_EVENT_FILTER_NC. Each TP worker is a separate
   # process with exactly one visible NeuronCore, and the filter is expressed in
