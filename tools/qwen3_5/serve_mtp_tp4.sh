@@ -65,7 +65,15 @@ export VLLM_NEURON_ENABLE_QWEN3_5=1
 
 # An isolated compile cache per configuration, so a cold-start measurement is
 # actually cold and the MTP run does not silently reuse the no-MTP NEFFs.
-export NEURON_COMPILE_CACHE_URL=${NEURON_COMPILE_CACHE_URL:-/mnt/s3/fs2/data/qwen35-mtp/cache-${TAG}}
+# Not the variable the backend reads. The compile cache location comes from
+# `envs.get_neuron_compile_cache_dir()`, i.e. VLLM_CACHE_ROOT, defaulting to
+# ~/.cache/vllm/neuron/compile_cache -- which is shared across runs and keyed
+# by graph hash, so repeat configurations already hit it. Setting this per-TAG
+# created 23 empty directories and looked convincingly like a per-run cache
+# that was never populated; it simply does nothing. Left set, and named
+# honestly, because unsetting it silently would invite the same wrong
+# inference next time.
+export NEURON_COMPILE_CACHE_URL_UNUSED=${NEURON_COMPILE_CACHE_URL_UNUSED:-/mnt/s3/fs2/data/qwen35-mtp/cache-${TAG}}
 
 # KEEP_ARTIFACTS=1 retains the StableHLO module the compiler was given.
 #
@@ -95,7 +103,7 @@ if [[ "$MODEL" == *FP8* ]]; then
   export NEURON_CC_FLAGS="--internal-hlo2tensorizer-options=--experimental-unsafe-fp8e4m3fn-as-fp8e4m3${NEURON_CC_FLAGS:+ $NEURON_CC_FLAGS}"
 fi
 
-mkdir -p "$(dirname "$LOG")" "$NEURON_COMPILE_CACHE_URL"
+mkdir -p "$(dirname "$LOG")"
 echo "model=$MODEL repo=$REPO tp=$TP pp=1 K=$SPEC_TOKENS port=$PORT -> $LOG"
 
 # CPU sampling for the target. The draft samples greedily either way
