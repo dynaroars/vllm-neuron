@@ -602,3 +602,86 @@ def test_the_expected_layer_index_is_accepted():
         config, start_layer_idx=config.num_hidden_layers
     )
     assert model.layer_idx == config.num_hidden_layers
+
+
+# ---------------------------------------------------------------------------
+# Static shapes in the accepted-token extraction
+# ---------------------------------------------------------------------------
+
+
+def test_extraction_takes_the_column_count_as_an_int_not_a_shape():
+    """The signature is the fix, so the signature is what is pinned.
+
+    Reading ``raw_sampled_token_ids.shape[1]`` *inside* the traced helper made
+    Dynamo generalize that dimension across the prefill (``[bs, 1]``) and
+    steady-state (``[bs, K+1]``) shapes. The comparison against ``vocab_size``
+    then lowered to ``mhlo.dynamic_broadcast_in_dim -> tensor<1x?xi32>``, and
+    HLO has no dynamic shapes, so neuronx-cc rejected the entire module with
+    ``[NCC_EMOD023] Not all StableHLO ops are supported in HLO`` -- naming no
+    op and no location.
+    """
+    import inspect
+
+    from vllm_neuron.model.qwen3_5.mtp import extract_accepted_tokens
+
+    params = list(inspect.signature(extract_accepted_tokens).parameters)
+    assert "columns" in params, (
+        "the column count must be passed in, not read from a tensor shape"
+    )
+    # Check the code, not the prose: the docstring explains the shape read it
+    # exists to avoid, so a naive text search finds its own explanation.
+    import ast
+    import textwrap
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(extract_accepted_tokens)))
+    func = tree.body[0]
+    body = func.body[1:] if ast.get_docstring(func) else func.body
+    code = "\n".join(ast.unparse(node) for node in body)
+    assert "raw_sampled_token_ids.shape" not in code, (
+        "reading the shape inside the traced helper is what broke lowering"
+    )
+
+
+def test_the_mtp_module_does_not_import_the_eagle_model():
+    """No functional dependency on the EAGLE path.
+
+    Both helpers used to be imported from ``llama3/eagle3_model.py``, and one
+    of them carried the dynamic-shape bug above. They are restated here, so
+    this module now depends on nothing EAGLE.
+    """
+    import vllm_neuron.model.qwen3_5.mtp as mtp
+
+    source = pathlib.Path(mtp.__file__).read_text()
+    assert "eagle3_model" not in source
+    assert "llama3" not in source
+
+
+@pytest.mark.parametrize("columns", [1, 3])
+def test_extraction_matches_the_behaviour_it_replaced(columns):
+    """Same answers as the EAGLE helper, on the shapes each case uses.
+
+    Diffed against that implementation directly rather than against
+    hand-computed expectations, so the port is checked rather than described.
+    """
+    from vllm_neuron.model.qwen3_5.mtp import extract_accepted_tokens as ours
+
+    eagle = pytest.importorskip(
+        "vllm_neuron.model.llama3.eagle3_model"
+    ).extract_accepted_tokens
+
+    torch.manual_seed(5)
+    vocab, k = 64, 2
+    tokens = 6
+    for _ in range(4):
+        input_ids = torch.randint(0, vocab, (tokens,), dtype=torch.int32)
+        positions = torch.tensor([tokens - 1], dtype=torch.long)
+        raw = torch.randint(0, vocab, (1, columns), dtype=torch.int32)
+        if columns > 1:
+            # Mark a rejection, which is the case the correction exists for.
+            raw[0, -1] = -1
+        mine = ours(
+            input_ids.clone(), positions.clone(), raw.clone(), vocab, k, columns
+        )
+        theirs = eagle(input_ids.clone(), positions.clone(), raw.clone(), vocab, k)
+        for a, b in zip(mine, theirs):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)

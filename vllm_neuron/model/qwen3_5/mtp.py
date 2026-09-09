@@ -49,14 +49,6 @@ from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.weight_loader import set_weight_loader, sharding_weight_loader
 
-# ``extract_accepted_tokens`` and ``compute_slot_mapping`` are pure tensor
-# functions with nothing Llama- or EAGLE-specific in them: the first resolves
-# the bonus token and the rejection correction from the sampler's raw output,
-# the second turns positions into cache slots through a block table. Imported
-# rather than restated -- both encode subtleties (the all-invalid row guard,
-# the inactive-block sentinel) that a second copy would drift from. Nothing in
-# the EAGLE path is modified to make this work.
-from ..llama3.eagle3_model import compute_slot_mapping, extract_accepted_tokens
 from .attention import Qwen3_5RMSNorm, Qwen3_5RotaryEmbedding
 from .config import FULL_ATTENTION, Qwen3_5TextConfig
 from .model import Qwen3_5DecoderLayer, attention_layer_name
@@ -82,6 +74,96 @@ TEXT_PREFIX = "model.language_model"
 
 #: Checkpoint prefix for the predictor's own weights.
 MTP_PREFIX = "mtp"
+
+
+def extract_accepted_tokens(
+    input_ids: torch.Tensor,
+    sampling_positions: torch.Tensor,
+    raw_sampled_token_ids: torch.Tensor,
+    vocab_size: int,
+    num_speculative_tokens: int,
+    columns: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Resolve the bonus token and the rejection correction, at static shapes.
+
+    Mirrors the EAGLE helper this replaces, with one difference that is the
+    entire reason it exists: **``columns`` is a Python int**, supplied by the
+    caller, instead of being read as ``raw_sampled_token_ids.shape[1]``.
+
+    That read is what broke lowering. The sampler's raw output is ``[bs, 1]``
+    after a prefill and ``[bs, K+1]`` in steady state, and branching on the
+    shape makes Dynamo generalize the dimension across the two. The comparison
+    on the next line then emits a dynamically-shaped broadcast --
+
+        mhlo.dynamic_broadcast_in_dim ... -> tensor<1x?xi32>
+
+    -- and HLO has no dynamic shapes, so neuronx-cc rejects the whole module
+    with ``[NCC_EMOD023] Not all StableHLO ops are supported in HLO`` and no
+    indication of where it came from. Both graphs that need this are compiled
+    per bucket, so the column count *is* a constant at every call site; it
+    simply has to be passed rather than inferred.
+
+    Args:
+        input_ids: the draft's shifted token ids ``[T]``.
+        sampling_positions: each request's last-token index ``[bs]``.
+        raw_sampled_token_ids: the sampler's output, ``[bs, columns]``.
+        vocab_size: used to reject out-of-range ids, as the sampler's
+            placeholder for a rejected token is ``-1``.
+        num_speculative_tokens: ``K``, for the rejection correction.
+        columns: ``raw_sampled_token_ids.shape[1]`` as a Python int. One after
+            a prefill (nothing was speculated), ``K+1`` in steady state.
+
+    Returns ``(patched_input_ids, adjusted_sampling_positions, bonus_tokens)``.
+    """
+    valid_mask = (raw_sampled_token_ids != -1) & (raw_sampled_token_ids < vocab_size)
+    valid_count = valid_mask.sum(dim=1)  # [bs]
+    last_valid_idx = torch.clamp(valid_count - 1, min=0)  # [bs]
+    bonus_token_ids = (
+        raw_sampled_token_ids.gather(1, last_valid_idx.unsqueeze(1).to(torch.long))
+        .squeeze(1)
+        .to(torch.int32)
+    )
+    # A row with nothing valid would otherwise gather garbage.
+    bonus_token_ids = torch.where(
+        valid_count > 0, bonus_token_ids, torch.zeros_like(bonus_token_ids)
+    )
+
+    # Only a steady-state step has drafts to have rejected. `columns` decides
+    # that, and it is a constant, so this is an ordinary compile-time branch
+    # rather than a question about a tensor.
+    if columns > 1:
+        num_rejected = torch.clamp(
+            num_speculative_tokens + 1 - valid_count, min=0
+        )
+        sampling_positions = torch.clamp(
+            sampling_positions - num_rejected.to(sampling_positions.dtype), min=0
+        )
+
+    input_ids = input_ids.scatter(
+        0, sampling_positions.to(torch.long), bonus_token_ids
+    )
+    return input_ids, sampling_positions, bonus_token_ids
+
+
+def compute_slot_mapping(
+    positions: torch.Tensor,
+    block_table_tensor: torch.Tensor,
+    block_size: int,
+) -> torch.Tensor:
+    """Cache slot per position: ``block_id * block_size + position % block_size``.
+
+    Restated here rather than imported from the EAGLE model, so this module
+    has no dependency on that path. The inactive-block sentinel matters: a
+    gathered block id of ``-1`` is the allocator's "no block", and it must
+    propagate as ``PAD_SLOT_ID`` (-1) rather than index backwards from the end
+    of the cache.
+    """
+    block_numbers = positions // block_size
+    block_ids = block_table_tensor.gather(
+        dim=1, index=block_numbers.view(-1, 1)
+    ).view(-1)
+    slot = block_ids * block_size + (positions % block_size)
+    return torch.where(block_ids < 0, torch.full_like(slot, -1), slot)
 
 
 def mtp_layer_index(config: Qwen3_5TextConfig) -> int:
@@ -606,12 +688,21 @@ class Qwen3_5MTPForCausalLM(nn.Module):
         # Both are computed on device so nothing crosses to the host between
         # the target's graph and this one.
         if raw_sampled_token_ids is not None:
+            # `columns` is read here, in Python, and handed over as an int --
+            # never read inside the traced helper. Reading a shape *there*
+            # makes Dynamo generalize the dimension across the prefill
+            # (`[bs, 1]`) and steady-state (`[bs, K+1]`) shapes, and the
+            # comparison against `vocab_size` then lowers to a
+            # dynamically-shaped broadcast that HLO cannot represent. See
+            # `extract_accepted_tokens`.
+            columns = int(raw_sampled_token_ids.shape[1])
             input_ids, sampling_positions, bonus_token_ids = extract_accepted_tokens(
                 input_ids,
                 sampling_positions,
                 raw_sampled_token_ids,
                 self.config.vocab_size,
                 self.num_speculative_tokens,
+                columns,
             )
         else:
             bonus_token_ids = None
