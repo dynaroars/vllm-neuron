@@ -101,11 +101,14 @@ def extract_accepted_tokens(
     ``[NCC_EMOD023] Not all StableHLO ops are supported in HLO``, naming no op
     and no location.
 
-    Passing the extents in as Python ints is not on its own enough: the
-    *tensor* is still symbolic however the caller describes it. The reshape to
-    ``(rows, columns)`` is what pins it, and it is sound because both graphs
-    that use this are compiled per bucket -- the shape genuinely is constant
-    at each call site, it was only Dynamo generalizing across two of them.
+    Neither passing the extents as ints nor reshaping inside the graph fixes
+    that, and both were tried. The symbolic dimension lives on the compiled
+    function's **input signature** -- the diagnostic reads
+    ``mhlo.dynamic_reshape (tensor<1x?xi32>, ...) -> tensor<1x?xi32>``, so the
+    reshape had nothing static to produce. It has to be specialized *before*
+    the compiled call, which ``MTPProposer.propose`` now does with
+    ``torch._dynamo.mark_static``; this function only needs the extents for
+    the compile-time branch below.
 
     Args:
         input_ids: the draft's shifted token ids ``[T]``.
@@ -114,15 +117,15 @@ def extract_accepted_tokens(
         vocab_size: used to reject out-of-range ids, as the sampler's
             placeholder for a rejected token is ``-1``.
         num_speculative_tokens: ``K``, for the rejection correction.
-        rows: the batch size, as a Python int.
+        rows: the batch size, as a Python int. Unused, and kept so a caller
+            that has both extents cannot pass them in the wrong order.
         columns: the sampler's column count, as a Python int. One after a
-            prefill (nothing was speculated), ``K+1`` in steady state.
+            prefill (nothing was speculated), ``K+1`` in steady state. Only
+            the compile-time branch below reads it.
 
     Returns ``(patched_input_ids, adjusted_sampling_positions, bonus_tokens)``.
     """
-    # Static extents, restated. Everything below depends on this line.
-    raw = raw_sampled_token_ids.reshape(rows, columns)
-
+    raw = raw_sampled_token_ids
     valid_mask = (raw != -1) & (raw < vocab_size)
     valid_count = valid_mask.sum(dim=1)  # [bs]
     last_valid_idx = torch.clamp(valid_count - 1, min=0)  # [bs]

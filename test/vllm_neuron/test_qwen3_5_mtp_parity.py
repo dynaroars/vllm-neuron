@@ -609,43 +609,56 @@ def test_the_expected_layer_index_is_accepted():
 # ---------------------------------------------------------------------------
 
 
-def test_extraction_takes_the_column_count_as_an_int_not_a_shape():
-    """The signature is the fix, so the signature is what is pinned.
+def test_the_sampler_output_shape_is_specialized_before_the_compiled_call():
+    """Where the fix has to live, and it is not inside the graph.
 
-    Reading ``raw_sampled_token_ids.shape[1]`` *inside* the traced helper made
-    Dynamo generalize that dimension across the prefill (``[bs, 1]``) and
-    steady-state (``[bs, K+1]``) shapes. The comparison against ``vocab_size``
-    then lowered to ``mhlo.dynamic_broadcast_in_dim -> tensor<1x?xi32>``, and
-    HLO has no dynamic shapes, so neuronx-cc rejected the entire module with
-    ``[NCC_EMOD023] Not all StableHLO ops are supported in HLO`` -- naming no
-    op and no location.
+    ``raw_sampled_token_ids`` is ``[bs, 1]`` after a prefill and ``[bs, K+1]``
+    in steady state. Dynamo's automatic dynamic shapes see both and mark the
+    dimension symbolic, after which the draft's graph cannot be lowered: HLO
+    has no dynamic shapes, so neuronx-cc rejects the module with
+    ``[NCC_EMOD023] Not all StableHLO ops are supported in HLO`` -- naming
+    neither op nor location.
+
+    Two in-graph attempts failed before this one, and the diagnostic said why
+    each time: passing the extents as Python ints left the tensor symbolic
+    (``dynamic_broadcast_in_dim -> tensor<1x?xi32>``), and reshaping to those
+    extents had nothing static to produce, because the symbolic dimension is
+    on the compiled function's *input signature*
+    (``dynamic_reshape (tensor<1x?xi32>) -> tensor<1x?xi32>``). So it is
+    marked on the host, on the tensor about to be handed over.
     """
     import inspect
+
+    from vllm_neuron.vllm.spec_decode.mtp import MTPProposer
+
+    source = inspect.getsource(MTPProposer.propose)
+    assert "mark_static(raw_sampled_token_ids, 1)" in source, (
+        "the sampler-output column dimension must be specialized before the "
+        "compiled call; nothing inside the graph can undo a symbolic input"
+    )
+    # And it must happen before the model is invoked, or it specializes
+    # nothing.
+    assert source.index("mark_static") < source.index("stacked_tokens, drafts_only")
+
+
+def test_the_extraction_helper_does_not_read_the_incoming_shape():
+    """It takes the extents; it must not re-derive them from the tensor."""
+    import ast
+    import inspect
+    import textwrap
 
     from vllm_neuron.model.qwen3_5.mtp import extract_accepted_tokens
 
     params = list(inspect.signature(extract_accepted_tokens).parameters)
-    assert "columns" in params and "rows" in params, (
-        "both extents must be passed in, so the tensor can be reshaped back "
-        "to a static shape"
-    )
-    # Check the code, not the prose: the docstring explains the shape read it
-    # exists to avoid, so a naive text search finds its own explanation.
-    import ast
-    import textwrap
+    assert "columns" in params and "rows" in params
 
+    # Check the code, not the prose: the docstring explains the shape reads it
+    # exists to avoid, so a naive text search finds its own explanation.
     tree = ast.parse(textwrap.dedent(inspect.getsource(extract_accepted_tokens)))
     func = tree.body[0]
     body = func.body[1:] if ast.get_docstring(func) else func.body
     code = "\n".join(ast.unparse(node) for node in body)
-    # The reshape to the passed-in extents is the actual mechanism: passing
-    # the ints alone left the tensor symbolic and still failed to lower.
-    assert "reshape(rows, columns)" in code, (
-        "the sampler output must be reshaped to the static extents"
-    )
-    assert "raw_sampled_token_ids.shape" not in code, (
-        "the traced helper must not depend on the incoming shape"
-    )
+    assert "raw_sampled_token_ids.shape" not in code
 
 
 def test_the_mtp_module_does_not_import_the_eagle_model():

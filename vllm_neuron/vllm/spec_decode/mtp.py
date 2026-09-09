@@ -378,6 +378,27 @@ class MTPProposer:
         else:
             input_ids = target_token_ids.clone()
 
+        # Specialize the sampler-output shape before the compiled call.
+        #
+        # `raw_sampled_token_ids` is `[bs, 1]` after a prefill and
+        # `[bs, K+1]` in steady state. Dynamo's automatic dynamic shapes see
+        # both, mark that dimension symbolic, and then the draft's graph
+        # cannot be lowered -- HLO has no dynamic shapes, so neuronx-cc
+        # rejects the module with `[NCC_EMOD023] Not all StableHLO ops are
+        # supported in HLO`, naming neither op nor location. (Recover the
+        # location with `tools/qwen3_5/name_lowering_failure.sh`.)
+        #
+        # It has to be marked *here*, on the tensor about to be passed in:
+        # the symbolic extent ends up on the compiled function's input
+        # signature, so nothing inside the graph -- passing the extents as
+        # ints, reshaping to them -- can make it static again. Both were
+        # tried first.
+        #
+        # Specializing is free in practice. The runner already compiles the
+        # prefill and decode buckets separately, so the two shapes never
+        # coexist in one graph; this only stops Dynamo unifying them.
+        torch._dynamo.mark_static(raw_sampled_token_ids, 1)
+
         input_ids = input_ids.to(target_device)
         target_positions = target_positions.to(target_device)
         target_hidden_states = target_hidden_states.to(target_device)
