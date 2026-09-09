@@ -1,0 +1,14 @@
+{
+  "period": "1s",
+  "neuron_runtimes": [
+    {
+      "tag_filter": ".*",
+      "metrics": [
+        {"type": "neuroncore_counters"},
+        {"type": "execution_stats"},
+        {"type": "memory_used"}
+      ]
+    }
+  ],
+  "system_metrics": []
+}

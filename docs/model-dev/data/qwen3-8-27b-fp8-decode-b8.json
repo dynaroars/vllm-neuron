@@ -1,0 +1,20 @@
+[
+  {
+    "input_tokens_per_request": 512,
+    "output_tokens_per_request": 64,
+    "client_concurrency": 8,
+    "requests": 8,
+    "duration_s": 78.77347596999607,
+    "input_tokens_per_s": 51.997197655212275,
+    "output_tokens_per_s": 6.499649706901534,
+    "total_tokens_per_s": 58.496847362113805,
+    "requests_per_s": 0.10155702667033648,
+    "ttft_p50_s": 13.5119304365071,
+    "ttft_p95_s": 22.953813353508302,
+    "e2e_p50_s": 78.73832202500489,
+    "tpot_mean_ms": 1035.3799094305102,
+    "failed_requests": 0,
+    "inter_token_p50_ms": 868.2375429925742,
+    "inter_token_p95_ms": 871.0894851727062
+  }
+]
