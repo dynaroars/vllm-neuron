@@ -969,6 +969,41 @@ class Qwen3_5TextForCausalLM(nn.Module):
         """
         self.return_target_hidden_states = enabled
 
+    # -- speculative state -------------------------------------------------
+
+    def enable_speculative_state_capture(self, enabled: bool = True) -> None:
+        """Ask every recurrent layer to retain per-prefix state.
+
+        Switched on only for a speculative method, because the capture costs
+        ``T x H x Dk x Dv`` per request per GatedDeltaNet layer and ordinary
+        decode has one candidate token and nothing to choose between.
+        """
+        for _, layer in self.model.owned_layers():
+            if layer.is_linear:
+                layer.linear_attn.enable_prefix_state_capture(enabled)
+
+    def commit_speculative_state(self, accepted_lengths) -> bool:
+        """Roll every recurrent layer back to the accepted prefix.
+
+        Must run after the rejection sampler and *before* the next forward or
+        any prefix-cache publication: until it does, every GatedDeltaNet layer
+        holds the state for the full candidate window, including the tokens
+        that were rejected.
+
+        Unlike the paged KV cache -- where a rejected token's slot is simply
+        overwritten and hidden by the causal mask until then -- a recurrence
+        has already folded each candidate into the state the next step resumes
+        from. Skipping this produces no error and no visible corruption: it
+        continues decoding from a state conditioned on rejected tokens.
+        """
+        committed = False
+        for _, layer in self.model.owned_layers():
+            if layer.is_linear:
+                committed |= layer.linear_attn.commit_verified_state(
+                    accepted_lengths
+                )
+        return committed
+
     def _install_norm_loaders(self):
         """Attach the ``+1`` fold to exactly the HF ``Qwen3_5RMSNorm`` weights."""
         for name, param in self.named_parameters():

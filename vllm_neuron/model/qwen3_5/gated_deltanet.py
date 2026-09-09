@@ -37,6 +37,8 @@ Python-int-length slice, which is what nine consecutive DeepSeek-V4 Dynamo
 blockers were all made of.
 """
 
+from dataclasses import dataclass
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -60,6 +62,7 @@ from .weight_loaders import (
 # uses for its own oracle. Re-exported because this module is the layer's
 # public face.
 from .nki_gdn import (
+    _trailing_window,
     can_use_chunk_scan_kernel,
     causal_conv1d,
     causal_conv1d_with_state,
@@ -290,12 +293,26 @@ def recurrent_gated_delta_rule(
     beta: torch.Tensor,
     initial_state: torch.Tensor | None = None,
     use_qk_l2norm: bool = True,
+    return_all_states: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-step recurrence, used for decode. Inputs ``[B, T, H, D]``.
 
     For ``T == 1`` this is one step and the Python loop below has one iteration,
     so it costs nothing under tracing. It is written generally only so the
     oracle can validate multi-token decode against the chunked path.
+
+    With ``return_all_states`` the third return value is ``[B, T, H, Dk, Dv]``
+    holding the state after each *prefix* of the input -- entry ``t`` is the
+    state once tokens ``0..t`` have been consumed. Speculative verification
+    needs exactly that: it runs ``K+1`` candidate tokens through the
+    recurrence before knowing how many will be accepted, and the state it must
+    keep is the one matching the accepted prefix rather than the last.
+
+    The loop already computes each of those states; the only cost is keeping
+    them. There is no cheaper formulation -- the recurrence is not invertible,
+    so a state cannot be walked back from the final one, and recomputing from
+    the pre-step state would mean a second pass over the projections and the
+    convolution as well.
     """
     initial_dtype = query.dtype
     if use_qk_l2norm:
@@ -320,6 +337,8 @@ def recurrent_gated_delta_rule(
         batch, heads, seq_len, v_dim, dtype=value.dtype, device=value.device
     )
 
+    prefix_states = [] if return_all_states else None
+
     for t in range(seq_len):
         q_t, k_t, v_t = query[:, :, t], key[:, :, t], value[:, :, t]
         g_t = g[:, :, t].exp().unsqueeze(-1).unsqueeze(-1)
@@ -330,13 +349,46 @@ def recurrent_gated_delta_rule(
         delta = (v_t - kv_mem) * beta_t
         state = state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
         core_out[:, :, t] = (state * q_t.unsqueeze(-1)).sum(dim=-2)
+        if prefix_states is not None:
+            prefix_states.append(state)
 
-    return core_out.transpose(1, 2).contiguous().to(initial_dtype), state
+    output = core_out.transpose(1, 2).contiguous().to(initial_dtype)
+    if prefix_states is not None:
+        # [B, T, H, Dk, Dv]; entry t is the state after tokens 0..t.
+        return output, state, torch.stack(prefix_states, dim=1)
+    return output, state
 
 
 # ===========================================================================
 # Module
 # ===========================================================================
+
+
+@dataclass
+class _PrefixStates:
+    """Everything needed to pick the state matching an accepted prefix.
+
+    Two states have to be reselected after speculative verification and they
+    are reselected differently, which is why this is a pair and not one tensor:
+
+    * ``conv_window`` is the ``[state | tokens]`` buffer the convolution ran
+      over, ``[B, C, (kernel-1) + T]``. The conv state after *n* tokens is the
+      ``kernel-1`` columns at offset *n*, so **every** candidate is a slice of
+      this one buffer and nothing is duplicated;
+    * ``recurrent_states`` is ``[B, T, H, Dk, Dv]``, one accumulator per
+      prefix. These genuinely have to be kept: the delta rule is not
+      invertible, so a shorter prefix's state cannot be recovered from a
+      longer one's.
+
+    ``num_candidates`` is ``T``, the number of positions verified in the step
+    that produced this -- ``K+1`` for ``K`` drafts. Accepted lengths are
+    clamped to it, since a verdict longer than the step is a bug in the caller
+    rather than something to index with.
+    """
+
+    conv_window: torch.Tensor | None
+    recurrent_states: torch.Tensor | None
+    num_candidates: int
 
 
 class Qwen3_5GatedDeltaNet(nn.Module):
@@ -447,6 +499,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # request, not by token: [num_requests, ...].
         self.conv_state_cache = None
         self.recurrent_state_cache = None
+
+        # Speculative verification. Off unless a speculative method that needs
+        # it switches it on, because capturing per-prefix recurrent states
+        # costs real memory (T x H x Dk x Dv per request, per layer) and
+        # ordinary decoding has exactly one candidate to choose from.
+        self.capture_prefix_states = False
+        #: ``(state_index, _PrefixStates)`` from the most recent verification
+        #: forward, or None. Holds the state rows alongside the states so the
+        #: commit writes to the slots this step wrote, not to whatever the
+        #: batch looks like by the time the verdict arrives.
+        self._pending_verification = None
 
     def _install_weight_loaders(self):
         """Attach the per-rank shard transforms.
@@ -580,6 +643,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         recurrent_state: torch.Tensor | None = None,
         use_recurrent: bool = False,
         valid_len: torch.Tensor | None = None,
+        capture_prefix_states: bool = False,
     ):
         """Args:
             hidden_states: ``[B, T, hidden]``.
@@ -589,9 +653,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             valid_len: ``[B]`` count of leading real tokens per row, or None
                 when the caller guarantees every row is real. See
                 ``mask_padding`` for why a recurrent layer cannot ignore this.
+            capture_prefix_states: retain the state after every prefix of the
+                input, so a caller that does not yet know how many tokens will
+                be accepted can select afterwards. Only meaningful on the
+                recurrent (decode) path, which is the one speculative
+                verification uses.
 
         Returns:
-            ``(output, new_conv_state, new_recurrent_state)``.
+            ``(output, new_conv_state, new_recurrent_state)``, and with
+            ``capture_prefix_states`` a fourth element: a
+            :class:`_PrefixStates` holding what the commit needs.
         """
         batch, seq_len, _ = hidden_states.shape
 
@@ -605,14 +676,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 dtype=mixed.dtype,
                 device=mixed.device,
             )
-        mixed, new_conv_state = causal_conv1d_with_state(
+        conv_result = causal_conv1d_with_state(
             mixed,
             conv_state,
             self.conv1d.weight.squeeze(1),
             None,
             "silu",
             valid_len=valid_len,
+            return_window=capture_prefix_states,
         )
+        if capture_prefix_states:
+            mixed, new_conv_state, conv_window = conv_result
+        else:
+            mixed, new_conv_state = conv_result
+            conv_window = None
 
         mixed = mixed.transpose(1, 2)  # [B, T, conv_dim]
         query, key, value = self.split_mixed_qkv(mixed)
@@ -633,10 +710,24 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # available, and the torch chunk rule otherwise -- the latter stays the
         # oracle the kernel is diffed against, never a silent second
         # implementation.
+        prefix_recurrent_states = None
         if use_recurrent:
-            core_out, new_recurrent_state = recurrent_gated_delta_rule(
-                query, key, value, g=g, beta=beta, initial_state=recurrent_state
-            )
+            if capture_prefix_states:
+                core_out, new_recurrent_state, prefix_recurrent_states = (
+                    recurrent_gated_delta_rule(
+                        query,
+                        key,
+                        value,
+                        g=g,
+                        beta=beta,
+                        initial_state=recurrent_state,
+                        return_all_states=True,
+                    )
+                )
+            else:
+                core_out, new_recurrent_state = recurrent_gated_delta_rule(
+                    query, key, value, g=g, beta=beta, initial_state=recurrent_state
+                )
         elif can_use_chunk_scan_kernel(query, self.chunk_size):
             core_out, new_recurrent_state = chunk_gated_delta_rule_nki(
                 query,
@@ -664,7 +755,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         core_out = self.norm(core_out, z, sum_squares=sum_squares, dim_size=dim_size)
         core_out = core_out.reshape(batch, seq_len, -1)
 
-        return self.out_proj(core_out), new_conv_state, new_recurrent_state
+        output = self.out_proj(core_out)
+        if capture_prefix_states:
+            return (
+                output,
+                new_conv_state,
+                new_recurrent_state,
+                _PrefixStates(
+                    conv_window=conv_window,
+                    recurrent_states=prefix_recurrent_states,
+                    num_candidates=seq_len,
+                ),
+            )
+        return output, new_conv_state, new_recurrent_state
 
     # ------------------------------------------------------------------
     # Paged entry point
@@ -686,6 +789,102 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # Restore the allocator's reserved null page for dummy batch rows;
         # live requests never own page 0. Other invalid indices still fail.
         return torch.where(index == -1, 0, index)
+
+    # ------------------------------------------------------------------
+    # Speculative verification
+    # ------------------------------------------------------------------
+
+    def enable_prefix_state_capture(self, enabled: bool = True) -> None:
+        """Retain per-prefix state on multi-token decode steps."""
+        self.capture_prefix_states = enabled
+        if not enabled:
+            self._pending_verification = None
+
+    def commit_verified_state(self, accepted_lengths: torch.Tensor) -> bool:
+        """Roll the state back to the accepted prefix of the last step.
+
+        ``accepted_lengths`` is ``[B]``, the number of the step's candidate
+        tokens each request kept, in the batch order the *verification forward*
+        used. One is the minimum: rejection sampling always keeps at least the
+        correction token, so a length of zero would mean the step consumed
+        nothing and is treated as one.
+
+        Returns whether anything was committed, so a caller can tell "no
+        speculation ran" from "speculation ran and needed no rollback".
+
+        Why this exists at all. Full attention needs no equivalent: a rejected
+        token's KV sits at a slot that the next step simply overwrites, and
+        until then the causal mask hides it. A recurrence has no mask -- every
+        candidate token it walks over has already folded itself into the state
+        the *next* step resumes from. Verifying ``K+1`` tokens and accepting
+        two therefore leaves the recurrent layers ``K-1`` tokens ahead of the
+        truth, and nothing downstream can detect it: decoding continues from a
+        state conditioned on tokens the model rejected, producing fluent output
+        that diverges from what ordinary decoding would have produced.
+
+        This is the reason the runner's state-update hook could be a documented
+        no-op while only paged models were served, and the reason it cannot be
+        one now.
+        """
+        pending = self._pending_verification
+        if pending is None:
+            return False
+        index, prefix_states = pending
+        # Consumed once. A second commit against the same capture would be
+        # applied to a state that had already been rolled back.
+        self._pending_verification = None
+
+        if prefix_states.recurrent_states is None:
+            return False
+
+        accepted = accepted_lengths.reshape(-1).to(
+            device=index.device, dtype=torch.long
+        )
+        rows = index.shape[0]
+        if accepted.shape[0] > rows:
+            raise ValueError(
+                f"layer {self.layer_idx}: got {accepted.shape[0]} accepted "
+                f"lengths for {rows} state rows; the verdict must be in the "
+                "same batch order as the verification forward"
+            )
+        if accepted.shape[0] < rows:
+            # The caller knows about real requests; the forward also ran
+            # batch-padding rows. Those keep the full-acceptance state that
+            # was already written -- they address the allocator's reserved
+            # null page and nothing reads them -- so pad rather than making
+            # every caller reconstruct the padded width.
+            accepted = torch.cat(
+                [
+                    accepted,
+                    torch.full(
+                        (rows - accepted.shape[0],),
+                        prefix_states.num_candidates,
+                        dtype=torch.long,
+                        device=accepted.device,
+                    ),
+                ]
+            )
+        accepted = accepted.clamp(min=1, max=prefix_states.num_candidates)
+
+        # -- recurrent: pick each row's prefix state, [B, H, Dk, Dv].
+        picked = prefix_states.recurrent_states[
+            torch.arange(accepted.shape[0], device=accepted.device), accepted - 1
+        ]
+        self.recurrent_state_cache.index_copy_(
+            0, index, picked.to(self.recurrent_state_cache.dtype)
+        )
+
+        # -- conv: the window ending at each row's last accepted token. The
+        # same tensor-offset gather the padding case uses, for the same
+        # reason: the offset is data and must not reach a shape.
+        if prefix_states.conv_window is not None and self.conv_kernel_size > 1:
+            conv = _trailing_window(
+                prefix_states.conv_window, self.conv_kernel_size - 1, accepted
+            )
+            self.conv_state_cache.index_copy_(
+                0, index, conv.to(self.conv_state_cache.dtype)
+            )
+        return True
 
     def valid_len(self, meta, rows_per_request: int) -> torch.Tensor:
         """``[B]`` real-token count per request row, defaulting to all real.
@@ -764,14 +963,39 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 -1, *([1] * (recurrent_state.dim() - 1))
             )
 
-        output, new_conv_state, new_recurrent_state = self.forward(
+        # Speculative verification runs K+1 candidate tokens through the
+        # recurrence before the rejection sampler has ruled on any of them, so
+        # the state this forward should leave behind is not yet known. Capture
+        # every prefix's state and let ``commit_verified_state`` choose once
+        # the verdict arrives. Only on the recurrent path, and only when a
+        # step actually carries more than one token: single-token decode has
+        # exactly one candidate and nothing to choose between.
+        capture = (
+            self.capture_prefix_states and is_decode and x.shape[1] > 1
+        )
+
+        result = self.forward(
             x,
             conv_state=conv_state,
             recurrent_state=recurrent_state,
             use_recurrent=is_decode,
             valid_len=valid_len,
+            capture_prefix_states=capture,
         )
+        if capture:
+            output, new_conv_state, new_recurrent_state, prefix_states = result
+            # Retained per layer, keyed by the state rows this step wrote, so
+            # the commit reaches the same slots even if the batch is
+            # reordered before it runs.
+            self._pending_verification = (index, prefix_states)
+        else:
+            output, new_conv_state, new_recurrent_state = result
+            self._pending_verification = None
 
+        # Written optimistically -- the full-acceptance state -- exactly as
+        # before. A step whose drafts are all accepted then needs no commit at
+        # all, and a step that never gets one behaves as it did before this
+        # existed rather than leaving the cache unwritten.
         self.conv_state_cache.index_copy_(
             0, index, new_conv_state.to(self.conv_state_cache.dtype)
         )

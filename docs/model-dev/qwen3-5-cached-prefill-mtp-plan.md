@@ -112,13 +112,25 @@ throughput optimization and any output difference is a bug.
   consumes. *Separate draft KV cache done:* the predictor's layer is numbered
   `num_hidden_layers`, so its cache is its own group. *Verification bucket
   compilation not yet exercised on device.*
-- [ ] 2.6 During verification, retain convolution and recurrent state after
-  each candidate input in bounded scratch storage. Select the checkpoint
-  matching the accepted input prefix after rejection sampling; the correction
-  or bonus token is consumed on the following step.
-- [ ] 2.7 Implement the runner's currently empty state-update hook. Apply
+- [x] 2.6 During verification, retain convolution and recurrent state after
+  each candidate input in bounded scratch storage. Select the state matching
+  the accepted input prefix after rejection sampling.
+  *Done:* `_PrefixStates` holds the conv `[state | tokens]` window -- every
+  candidate's conv state is a slice of that one buffer, so nothing is
+  duplicated -- plus `[B, T, H, Dk, Dv]` recurrent accumulators, which *do*
+  have to be kept because the delta rule is not invertible. Capture is off
+  unless a speculative method asks for it, and a single-token step captures
+  nothing.
+- [x] 2.7 Implement the runner's currently empty state-update hook. Apply
   state selection before another forward or prefix-cache publication, keyed
-  by request identity. Mask rejected KV positions and realign draft history.
+  by the rows the verification forward wrote.
+  *Done:* `_update_states_after_model_execute` now has a body. Its parameter
+  order was also the reverse of its single call site's -- harmless while the
+  body was `pass`, and corrected here. Rows are captured alongside the states
+  so a batch reordering between forward and verdict cannot misdirect the
+  write. *Not done:* masking rejected KV positions and realigning draft
+  history, which the paged cache does not need (the causal mask hides a
+  rejected slot until it is overwritten) but the draft's own KV may.
 - [x] 2.8 Support synchronous scheduling and reject asynchronous MTP
   explicitly until its state-commit ordering is implemented and tested.
   *Done:* `MTPProposer._reject_unsupported_scheduling` raises at
@@ -136,9 +148,15 @@ throughput optimization and any output difference is a bug.
 - [ ] 3.1 Component parity: chunked attention and recurrent state vs full
   prefill; MTP weights, intermediate activations and logits vs installed
   upstream. Cover TP sharding and FP8 checkpoint loading.
-- [ ] 3.2 State lifecycle: partial/exact prefix hits, divergent
+- [~] 3.2 State lifecycle: partial/exact prefix hits, divergent
   continuations sharing a prefix, noncontiguous blocks, padding, eviction,
   preemption, cancellation, batch reordering.
+  *Covered:* prefix hits, divergent continuations and padding by
+  `test_qwen3_5_chunked_prefill_e2e.py`; batch-order safety, per-request
+  verdicts, verdict padding and capture lifecycle by
+  `test_qwen3_5_spec_state_commit.py`. *Not covered:* eviction, preemption
+  and cancellation, which need the aligned-state work (1.3/1.4) to have
+  anything to evict.
 - [ ] 3.3 Speculation, always as MTP-vs-no-MTP on the same checkpoint and
   inputs: K=1,2,4; zero/partial/full acceptance; EOS; context limits;
   changing batch membership. After each rejection, compare committed state

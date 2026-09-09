@@ -175,6 +175,12 @@ PERMITTED_BRANCH_SUBJECTS = (
     "%",
     "is_decode",
     "world_size",
+    # Speculative per-prefix state capture. Structural, not data: it is a
+    # config flag AND the schedule AND a *shape* (`x.shape[1] > 1`), none of
+    # which is a tensor value. The distinction this test protects is exactly
+    # that one -- a branch on `cached_seq_len`'s contents is a Dynamo blocker,
+    # a branch on how many tokens a step carries is a compile-time constant.
+    "capture",
 )
 
 

@@ -100,6 +100,7 @@ def causal_conv1d_with_state(
     bias: torch.Tensor | None = None,
     activation: str | None = "silu",
     valid_len: torch.Tensor | None = None,
+    return_window: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Causal depthwise conv over ``[state | tokens]``.
 
@@ -115,9 +116,15 @@ def causal_conv1d_with_state(
             output is computed for every column either way, because a padded
             column's output is discarded downstream and computing it costs
             nothing, whereas skipping it would need a data-dependent shape.
+        return_window: also return ``extended``, the ``[state | tokens]``
+            buffer the conv ran over. Speculative verification needs it: the
+            conv state after *n* tokens is ``extended[..., n : n + width]``,
+            so every candidate prefix's state is a slice of this one tensor
+            and none of them has to be stored separately.
 
     Returns:
-        ``(output, new_conv_state)`` with output covering the new tokens only.
+        ``(output, new_conv_state)``, or ``(output, new_conv_state, extended)``
+        when ``return_window``. Output covers the new tokens only.
     """
     if bias is not None:
         raise ValueError("Qwen3.5's Gated DeltaNet conv1d has no bias")
@@ -165,6 +172,8 @@ def causal_conv1d_with_state(
         if kernel > 1
         else conv_state
     )
+    if return_window:
+        return out.to(hidden_states.dtype), new_state, extended
     return out.to(hidden_states.dtype), new_state
 
 

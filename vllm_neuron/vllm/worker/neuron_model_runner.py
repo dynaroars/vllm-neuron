@@ -1449,6 +1449,20 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 self.spec_capabilities.method,
             )
 
+            # A hybrid target additionally has to be able to undo a
+            # verification step's recurrent state. Optional: a purely paged
+            # target has nothing to undo, because the causal mask hides a
+            # rejected token's KV until the slot is overwritten.
+            capture = getattr(
+                self.model, "enable_speculative_state_capture", None
+            )
+            if capture is not None:
+                capture(True)
+                logger.info(
+                    "Target will retain per-prefix recurrent state so "
+                    "rejected candidates can be rolled back"
+                )
+
         self._target_tensor_capture = None
         self._draft_tensor_capture = None
         self._vision_tensor_capture = None
@@ -8406,16 +8420,87 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
     def _update_states_after_model_execute(
         self,
-        scheduler_output: "SchedulerOutput",
-        sampled_token_ids: list[list[int]],
+        sampled_token_ids: list[list[int]] | torch.Tensor,
+        scheduler_output: "SchedulerOutput | None" = None,
     ) -> None:
-        """Update the cached states after model execution.
+        """Roll a hybrid model's recurrent state back to the accepted prefix.
 
-        On GPU this handles MTP/EAGLE for hybrid models (linear attention
-        state shifting). Neuron does not support hybrid models yet, so this
-        is a no-op.
+        This was a documented no-op -- "Neuron does not support hybrid models
+        yet" -- and its parameter order was the reverse of the single call
+        site's. Both were harmless while the body was ``pass``; the order is
+        corrected here rather than at the call site, because
+        ``sampled_token_ids`` is what this actually needs and
+        ``scheduler_output`` is unused.
+
+        What it has to do, and why nothing else can. Speculative verification
+        runs ``K+1`` candidate tokens through the target in one forward, before
+        the rejection sampler has ruled on any of them. For the paged KV cache
+        that is fine: a rejected token's key and value sit in a slot the next
+        step overwrites, and the causal mask hides them until it does. A
+        recurrence has no mask. Every candidate token it walked over has
+        already folded itself into the state that the next step resumes from,
+        so accepting two of five leaves every GatedDeltaNet layer three tokens
+        ahead of the truth.
+
+        Nothing downstream detects that. Decoding continues from a state
+        conditioned on tokens the model rejected and produces fluent output
+        that silently diverges from what ordinary decoding would have given --
+        which is exactly why the MTP-versus-no-MTP comparison is the acceptance
+        criterion for this work.
+
+        Ordering: this runs after the sampler and before the next forward or
+        any prefix-cache publication. Accepted lengths are positional, in the
+        batch order the verification forward used -- ``_update_states`` runs at
+        the top of the step, so that order is stable through it.
         """
-        pass
+        commit = getattr(self.model, "commit_speculative_state", None)
+        if commit is None or self.drafter is None:
+            # Either the model carries no recurrent state, or no speculation
+            # ran. Both are the ordinary case and neither needs a rollback.
+            return
+
+        accepted_lengths = self._accepted_lengths(sampled_token_ids)
+        if accepted_lengths is None:
+            return
+
+        committed = commit(accepted_lengths)
+        if committed:
+            logger.debug(
+                "Committed recurrent state for accepted lengths %s",
+                accepted_lengths.tolist(),
+            )
+
+    @staticmethod
+    def _accepted_lengths(
+        sampled_token_ids: list[list[int]] | torch.Tensor,
+    ) -> torch.Tensor | None:
+        """How many of each request's candidate tokens survived the sampler.
+
+        The sampler's per-request output *is* the accepted run: rejected
+        entries are dropped (host path) or marked ``-1`` (device path), so the
+        count of surviving tokens is the length of the accepted prefix. One is
+        the floor -- rejection sampling always keeps the correction token.
+
+        Returns None when there is nothing to act on, which keeps the caller
+        free of shape special cases.
+        """
+        if isinstance(sampled_token_ids, torch.Tensor):
+            if sampled_token_ids.numel() == 0:
+                return None
+            if sampled_token_ids.dim() == 1:
+                # One token per request: nothing was speculated.
+                return None
+            valid = sampled_token_ids >= 0
+            return valid.sum(dim=1).clamp(min=1).to(torch.long).cpu()
+
+        if not sampled_token_ids:
+            return None
+        lengths = [max(len(tokens), 1) for tokens in sampled_token_ids]
+        if max(lengths) <= 1:
+            # Every request produced a single token, so no candidate window
+            # was verified and there is no prefix to choose.
+            return None
+        return torch.tensor(lengths, dtype=torch.long)
 
     def _update_batch_state_with_samples(
         self,
