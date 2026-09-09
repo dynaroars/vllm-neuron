@@ -140,12 +140,32 @@ fi
 # graph. serve_27b_fp8_tp4.sh carries the same override for the same reason.
 BLOCKS=${BLOCKS:-16}
 
+# Context length, and the block pool that has to cover it. Overridable
+# together because they are not independent: the full-attention block size is
+# padded to 2048 to match the Mamba page bytes, so a request needs
+# ``max_model_len / 2048`` blocks, and `_gather_cache` reads every block the
+# table can address -- so the pool sizes the decode graph. 16 blocks covers
+# the 2048 default; 16K needs 8x that plus the allocator's null page.
+#
+# 2048 is a floor, not a ceiling: the vision_attention_block_size synthesized
+# above rejects any *smaller* bucket, and every released checkpoint carries a
+# vision_config, so a text-only run cannot go below it. Above it is fine.
+#
+# Note that raising MAX_MODEL_LEN while MAX_BATCHED_TOKENS stays at 2048 turns
+# chunked prefill on (`max_num_batched_tokens < max_model_len` is what fills
+# `kv_segment_size_buckets`), which selects the cached-prefill attention path.
+# Deliberate -- the alternative is a prefill bucket the size of the context --
+# but it means long-context runs are not comparing only one variable against
+# the 2048 runs.
+MAX_MODEL_LEN=${MAX_MODEL_LEN:-2048}
+MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-2048}
+
 exec vllm serve "$MODEL" \
   -tp "$TP" \
   --port "$PORT" \
-  --max-model-len 2048 \
+  --max-model-len "$MAX_MODEL_LEN" \
   --max-num-seqs 1 \
-  --max-num-batched-tokens 2048 \
+  --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
   --block-size 32 \
   --num-gpu-blocks-override "$BLOCKS" \
   --gpu-memory-utilization 0.6 \
