@@ -5159,6 +5159,34 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 device=device,
             )
 
+            # Also the *non*-speculative decode shape: one token per request.
+            #
+            # The first decode step after a prefill has no drafts to verify
+            # yet, so the runner schedules one token per request and hands the
+            # proposer a `[bs, 1]` sampler output instead of `[bs, K+1]`. That
+            # is a third shape combination, and the two above do not cover it.
+            #
+            # It only matters for a method whose draft graph is specialized
+            # per shape rather than compiled once with dynamic extents. MTP is:
+            # a symbolic extent cannot be lowered to HLO at all, so its
+            # proposer marks the shapes static -- and then an uncovered shape
+            # is a hard failure at the first request,
+            # "Detected recompile when torch.compile stance is
+            # 'fail_on_recompile'", rather than a silent recompile.
+            if not self.spec_capabilities.uses_aux_hidden_states:
+                nonspec_metadata = self._build_warmup_attention_metadata(
+                    num_tokens=batch_size,
+                    num_reqs=batch_size,
+                    ctx_bucket=ctx_bucket,
+                    device=device,
+                )
+                self.drafter.graph_extract(
+                    num_tokens=batch_size,
+                    num_reqs=batch_size,
+                    attn_metadata=nonspec_metadata,
+                    device=device,
+                )
+
     def warmup_decode(
         self,
         batch_size: int,
@@ -5285,6 +5313,22 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 num_reqs=batch_size,
                 attn_metadata=draft_attn_metadata,
             )
+
+            # The non-speculative decode shape too -- see the matching note in
+            # extract_decode_graphs. The first decode after a prefill carries
+            # one token per request and a `[bs, 1]` sampler output, and for a
+            # shape-specialized draft an unwarmed shape fails the first
+            # request outright.
+            if not self.spec_capabilities.uses_aux_hidden_states:
+                self.drafter.warmup(
+                    num_tokens=batch_size,
+                    num_reqs=batch_size,
+                    attn_metadata=self._build_warmup_attention_metadata(
+                        num_tokens=batch_size,
+                        num_reqs=batch_size,
+                        ctx_bucket=ctx_bucket,
+                    ),
+                )
 
     # ------------------------------------------------------------------------
     # MODEL EXECUTION
