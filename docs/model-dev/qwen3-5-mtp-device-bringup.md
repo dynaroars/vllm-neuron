@@ -1215484,3 +1215484,20 @@ keeps the optimization, which is where its measured win actually is. The gate
 is pinned by `test/unit/vllm/worker/test_compact_spec_interlock.py`, because
 it is a few lines inside a 9,000-line `initialize_kv_cache` and is exactly
 the sort of thing a future merge drops.
+
+**The interlock has not been confirmed on device.** Six attempts were made;
+five were killed by the host running low on memory during compilation and one
+was broken by editing the serve script while a run was executing it (bash
+reads a script incrementally, so an in-flight invocation is corrupted by the
+edit -- do not touch the tooling while it is in use). What is verified is the
+code path and the five unit tests. What is not verified is that the warning
+fires and the served tokens return to matching the baseline, which is the
+one-command check below:
+
+    bash tools/qwen3_5/serve_mtp_tp4.sh 8300 1     # expect the warning
+    # then compare token_ids against bench-base-out512/run
+
+The expectation is well grounded rather than merely hoped for: with compact
+disabled the allocation is exactly the pre-merge one, and MTP under that
+allocation was measured bit-identical to the baseline at 512/512 tokens on
+both requests. But it is an expectation, not a measurement.
