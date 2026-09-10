@@ -36,12 +36,23 @@ echo "master=$MASTER port=$PORT logdir=$LOGDIR"
 rank=1
 for host in "${FOLLOWERS[@]}"; do
   echo "starting rank $rank on $host"
-  ssh "${SSH_OPTS[@]}" "$host" \
+  # -f -n: ssh backgrounds itself once the remote stage is launched. Without
+  # them the session can sit waiting on the detached process's channel and
+  # never return, which stalls the whole bring-up after the first follower.
+  # `timeout` bounds the connect, and the process check below -- not ssh's
+  # exit status -- is what says the stage actually started.
+  timeout 60 ssh -f -n "${SSH_OPTS[@]}" "$host" \
     "mkdir -p '$LOGDIR' && LOG='$LOGDIR/node$rank.log' setsid nohup \
-     '$SCRIPT' $rank $MASTER $PORT > '$LOGDIR/launch$rank.out' 2>&1 < /dev/null &" \
-    || { echo "  FAILED to start rank $rank on $host"; exit 1; }
-  rank=$((rank + 1))
+     '$SCRIPT' $rank $MASTER $PORT > '$LOGDIR/launch$rank.out' 2>&1 < /dev/null &"
   sleep 20
+  started=$(timeout 30 ssh -n "${SSH_OPTS[@]}" "$host" \
+    'pgrep -c -f "[v]llm serve"' 2>/dev/null)
+  if [ "${started:-0}" = 0 ]; then
+    echo "  FAILED to start rank $rank on $host (see $LOGDIR/launch$rank.out)"
+    exit 1
+  fi
+  echo "  rank $rank up"
+  rank=$((rank + 1))
 done
 
 echo "starting rank 0 (API server) locally"
