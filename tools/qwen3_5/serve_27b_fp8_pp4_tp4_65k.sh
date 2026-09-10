@@ -1,27 +1,22 @@
 #!/bin/bash
-# Experimental reproduction for Qwen3.8-27B FP8 at PP=4 x TP=4 with a
-# 65,536-token window and eight scheduler slots. Run once on each of four
-# trn2.3xlarge hosts:
+# Serve Qwen3.8-27B FP8 at PP=4 x TP=4 with a 65,536-token window and eight
+# scheduler slots. Run once on each of four trn2.3xlarge hosts:
 #
 #   ./serve_27b_fp8_pp4_tp4_65k.sh NODE_RANK MASTER_IP [PORT]
 #
 # Rank 0 exposes the OpenAI API. Ranks 1-3 are headless pipeline stages.
+# launch_pp4_cluster.sh does all four from one host; stop_pp4_cluster.sh
+# tears them down.
 #
-# A 2026-09-10 device run loaded and served a 65,000-token request, but an
-# eight-simultaneous-request numerical A/B failed: several concurrent outputs
-# diverged from the same requests run serially. The cause was found -- the
-# compact KV cache recycled a physical page as soon as its block left the
-# input batch, which is exactly what happens to a temporarily unscheduled
-# request whose cache is still live -- and is fixed in the runner's block
-# ownership tracking. That fix is host-verified only. Until the concurrency
-# gate has been run against this deployment and passes,
+# The eight-request numerical failure this configuration carried until
+# 2026-09-10 is fixed (compact KV cache pages were recycled while a
+# temporarily unscheduled request was still using them). Every concurrent
+# greedy continuation now matches its serial control. Re-run that gate after
+# any change to the cache, scheduler or sampling path:
 #
-#   python tools/qwen3_5/concurrent_token_equality.py --port 8400 \
-#       --prompt-tokens 1024 --requests 8 --tokens 64 --concurrency 1,2,4,8
+#   tools/qwen3_5/run_concurrency_acceptance.sh 8400 /tmp/gate
 #
-# this configuration stays a reproduction and profiling recipe, not a
-# production deployment. See
-# docs/model-dev/qwen3-8-27b-fp8-65k-b8-serving-2026-09-10.md.
+# See docs/model-dev/qwen3-8-27b-fp8-65k-b8-serving-2026-09-10.md.
 set -euo pipefail
 
 NODE_RANK=${1:?usage: $0 NODE_RANK MASTER_IP [PORT]}
