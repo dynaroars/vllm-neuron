@@ -32,6 +32,19 @@ MODEL=${MODEL:-/mnt/s3/fs2/weights/Qwen3.8-27B-FP8}
 REPO=${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 VENV=${VENV:-/home/ubuntu/.venv-torch-neuronx-dev}
 GMU=${GMU:-0.35}
+
+# OpenAI tool calling. Without these two flags the server rejects
+# `tool_choice: auto` outright ("requires --enable-auto-tool-choice and
+# --tool-call-parser to be set"), which reads to a client as the model not
+# supporting tools at all. This checkpoint's chat template emits Qwen3-Coder
+# XML (`<tool_call><function=name><parameter=x>`), not hermes JSON, so the
+# parser has to match the template or every call comes back as plain text.
+TOOL_PARSER=${TOOL_PARSER:-qwen3_xml}
+# The model emits its thinking trace before the answer, and with no reasoning
+# parser that text is returned inside `content` (ending in `</think>`).
+# Setting this moves it to its own field -- left off by default because it
+# changes the response shape that existing clients parse.
+REASONING_PARSER=${REASONING_PARSER:-}
 LOG=${LOG:-/mnt/s3/fs2/data/qwen38-pp4-tp4-65k-b8/node${NODE_RANK}.log}
 
 # For this model the unified GDN page covers 800 tokens. Each request needs
@@ -77,7 +90,20 @@ ARGS=(
   --additional-config "$NEURON_CONFIG"
 )
 [ -n "$BLOCKS" ] && ARGS+=(--num-gpu-blocks-override "$BLOCKS")
-[ "$NODE_RANK" -eq 0 ] && ARGS+=(--host 0.0.0.0 --port "$PORT") || ARGS+=(--headless)
+if [ "$NODE_RANK" -eq 0 ]; then
+  ARGS+=(--host 0.0.0.0 --port "$PORT")
+  # API-surface flags belong to the rank that serves the API; the headless
+  # stages reject them. Written as plain ifs: under `set -e` a trailing
+  # `[ -n "$X" ] && ...` whose test fails would take the script down with it.
+  if [ -n "$TOOL_PARSER" ]; then
+    ARGS+=(--enable-auto-tool-choice --tool-call-parser "$TOOL_PARSER")
+  fi
+  if [ -n "$REASONING_PARSER" ]; then
+    ARGS+=(--reasoning-parser "$REASONING_PARSER")
+  fi
+else
+  ARGS+=(--headless)
+fi
 
 mkdir -p "$(dirname "$LOG")"
 echo "node=$NODE_RANK/$NNODES master=$MASTER_IP pp=$PP tp=$TP ctx=$CTX seqs=$SEQS blocks=${BLOCKS:-auto} -> $LOG"
