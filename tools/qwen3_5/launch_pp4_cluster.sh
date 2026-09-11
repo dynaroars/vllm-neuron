@@ -33,6 +33,21 @@ mkdir -p "$LOGDIR"
 echo "repo=$REPO"
 echo "master=$MASTER port=$PORT logdir=$LOGDIR"
 
+# Every stage must serve the SAME configuration: the pipeline stages have to
+# agree on context length, slot count and block pool or they build mismatched
+# graphs. Rank 0 inherits these from this shell, so anything overridden here
+# has to be forwarded over ssh explicitly -- `CTX=16384 launch_pp4_cluster.sh`
+# otherwise starts one 16K leader and three 65K followers, and you find out
+# forty minutes into a cold compile.
+FORWARD_VARS=(MODEL CTX SEQS BLOCKS GMU TOOL_PARSER REASONING_PARSER VENV)
+FORWARDED=""
+for var in "${FORWARD_VARS[@]}"; do
+  if [ -n "${!var:-}" ]; then
+    FORWARDED+="$var=$(printf %q "${!var}") "
+  fi
+done
+[ -n "$FORWARDED" ] && echo "forwarding to every stage: $FORWARDED"
+
 rank=1
 for host in "${FOLLOWERS[@]}"; do
   echo "starting rank $rank on $host"
@@ -42,7 +57,7 @@ for host in "${FOLLOWERS[@]}"; do
   # `timeout` bounds the connect, and the process check below -- not ssh's
   # exit status -- is what says the stage actually started.
   timeout 60 ssh -f -n "${SSH_OPTS[@]}" "$host" \
-    "mkdir -p '$LOGDIR' && LOG='$LOGDIR/node$rank.log' setsid nohup \
+    "mkdir -p '$LOGDIR' && $FORWARDED LOG='$LOGDIR/node$rank.log' setsid nohup \
      '$SCRIPT' $rank $MASTER $PORT > '$LOGDIR/launch$rank.out' 2>&1 < /dev/null &"
   sleep 20
   started=$(timeout 30 ssh -n "${SSH_OPTS[@]}" "$host" \
@@ -58,6 +73,22 @@ done
 echo "starting rank 0 (API server) locally"
 LOG="$LOGDIR/node0.log" setsid nohup \
   "$SCRIPT" 0 "$MASTER" "$PORT" > "$LOGDIR/launch0.out" 2>&1 < /dev/null &
+
+sleep 10
+# Each stage logs its own ctx/seqs/blocks on its first line. They must agree:
+# mismatched stages compile mismatched graphs and fail late, or worse, serve.
+echo
+echo "configuration per stage:"
+CONFIGS=$(for r in 0 1 2 3; do
+  head -1 "$LOGDIR/launch$r.out" 2>/dev/null |
+    grep -o "ctx=[0-9]* seqs=[0-9]* blocks=[0-9a-z]*"
+done)
+echo "$CONFIGS" | sed 's/^/  /'
+if [ "$(echo "$CONFIGS" | sort -u | wc -l)" != 1 ]; then
+  echo "MISMATCH: the stages do not agree. Stop them (stop_pp4_cluster.sh)" >&2
+  echo "and check that every override reached the followers." >&2
+  exit 1
+fi
 
 echo
 echo "all four stages started. Readiness:"
