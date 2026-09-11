@@ -23,9 +23,12 @@ pytest.importorskip("vllm")
 
 from vllm.v1.sample.metadata import SamplingMetadata  # noqa: E402
 
+from vllm.v1.sample.sampler import Sampler  # noqa: E402
+
 from vllm_neuron.vllm.worker.neuron_model_runner import (  # noqa: E402
     _SAMPLING_METADATA_TENSOR_FIELDS,
     NeuronModelRunner,
+    _pin_sampler_to_host,
 )
 
 CPU = torch.device("cpu")
@@ -44,9 +47,12 @@ class _Runner:
 
     _sampling_metadata_on = NeuronModelRunner._sampling_metadata_on
     _generators_on = NeuronModelRunner._generators_on
+    _logits_for_host_sampler = NeuronModelRunner._logits_for_host_sampler
 
     def __init__(self, req_ids=(), seeds=()):
-        self.input_batch = type("_IB", (), {"req_ids": list(req_ids)})()
+        self.input_batch = type(
+            "_IB", (), {"req_ids": list(req_ids), "num_reqs": len(req_ids)}
+        )()
         self.requests = {
             req_id: _ReqState(seed) for req_id, seed in zip(req_ids, seeds)
         }
@@ -173,6 +179,68 @@ def test_generators_are_dropped_when_the_request_leaves():
     runner._sampling_metadata_on(metadata, OTHER)
     assert "A" not in runner._sampling_generators
     assert "B" in runner._sampling_generators
+
+
+def test_decode_padding_rows_are_dropped_before_sampling():
+    """Decode logits are padded to the num_seqs bucket; metadata is not.
+
+    vLLM's top-k/top-p path asserts the two agree. Greedy hides it because
+    argmax is per-row and the junk tokens from padding rows are ignored
+    downstream.
+    """
+    runner = _Runner(req_ids=["A"], seeds=[None])
+    padded = torch.zeros(8, 32)  # bucket of 8, one real request
+    assert runner._logits_for_host_sampler(padded).shape == (1, 32)
+
+
+def test_unpadded_logits_are_passed_through_untouched():
+    runner = _Runner(req_ids=["A", "B"], seeds=[None, None])
+    exact = torch.zeros(2, 32)
+    assert runner._logits_for_host_sampler(exact) is exact
+
+
+def test_a_one_dimensional_sampled_tensor_is_left_alone():
+    """On-device sampling hands back token IDs, not logits."""
+    runner = _Runner(req_ids=["A"], seeds=[None])
+    sampled = torch.zeros(8)
+    assert runner._logits_for_host_sampler(sampled) is sampled
+
+
+@pytest.mark.parametrize("batch", [1, 8])
+def test_pinned_sampler_filters_a_full_batch_on_the_host(batch):
+    """vLLM dispatches top-k/top-p on the platform, not on tensor location.
+
+    On this backend the logits are CPU tensors but the platform is Neuron, so
+    from eight rows up vLLM reaches for its Triton kernel and raises
+    "num_compute_units is not implemented". Under eight rows it quietly takes
+    another path, which is why a single-request smoke test says nothing about
+    a full batch.
+    """
+    logits = torch.randn(batch, 512, dtype=torch.float32)
+    k = torch.full((batch,), 20, dtype=torch.int32)
+    p = torch.full((batch,), 0.95, dtype=torch.float32)
+
+    sampler = _pin_sampler_to_host(Sampler())
+    sampled, _ = sampler.topk_topp_sampler(logits.clone(), {}, k, p)
+
+    assert sampled.shape == (batch,)
+    assert int(sampled.min()) >= 0 and int(sampled.max()) < 512
+    # Every sampled token must come from its own row's top-k.
+    for row in range(batch):
+        top20 = torch.topk(logits[row], 20).indices.tolist()
+        assert int(sampled[row]) in top20
+
+
+def test_pinning_is_what_makes_the_full_batch_work():
+    logits = torch.randn(8, 512, dtype=torch.float32)
+    k = torch.full((8,), 20, dtype=torch.int32)
+    p = torch.full((8,), 0.95, dtype=torch.float32)
+    try:
+        Sampler().topk_topp_sampler(logits.clone(), {}, k, p)
+    except NotImplementedError:
+        pass  # the failure this pinning exists for
+    else:
+        pytest.skip("this platform's default top-k/top-p path already runs here")
 
 
 def test_generators_already_on_the_device_are_left_alone():

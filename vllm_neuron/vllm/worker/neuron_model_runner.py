@@ -111,6 +111,45 @@ NULL_BLOCK_ID = 0
 PAD_SLOT_ID = -1
 
 
+def _pin_sampler_to_host(sampler: Sampler) -> Sampler:
+    """Make vLLM's top-k/top-p filtering run on the host.
+
+    ``apply_top_k_top_p`` dispatches on the *platform*, not on where the
+    tensors actually are. The Neuron platform is not "cpu", so for any batch
+    of eight or more rows vLLM reaches for its Triton kernel and dies with
+    ``num_compute_units is not implemented for the current platform`` -- even
+    though the logits it is handed are ordinary CPU tensors, because this
+    backend samples on the host. Under eight rows it silently takes a
+    different code path, so the failure only appears once the batch fills up.
+
+    Pin the host implementation instead, with ``allow_cpu_sync`` since a
+    host-side sync costs nothing here. Semantics are vLLM's own: this only
+    removes the accelerator dispatch.
+    """
+    from vllm.v1.sample.ops.topk_topp_sampler import (
+        apply_top_k_top_p_pytorch,
+        random_sample,
+    )
+
+    topk_topp = sampler.topk_topp_sampler
+
+    def forward_host(logits, generators, k, p):
+        logits = apply_top_k_top_p_pytorch(logits, k, p, allow_cpu_sync=True)
+        logits_to_return = None
+        if topk_topp.logprobs_mode == "processed_logits":
+            logits_to_return = logits
+        elif topk_topp.logprobs_mode == "processed_logprobs":
+            logits_to_return = logits.log_softmax(dim=-1, dtype=torch.float32)
+        probs = logits.softmax(dim=-1, dtype=torch.float32)
+        return (
+            random_sample(probs, generators, topk_topp.use_fp64_gumbel),
+            logits_to_return,
+        )
+
+    topk_topp.forward = forward_host
+    return sampler
+
+
 class _CompactKVBlockMapper:
     """Stable scheduler-block to compact physical-block mapping for one group.
 
@@ -1121,6 +1160,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             vllm_config.model_config, "logprobs_mode", "raw_logprobs"
         )
         self.sampler = Sampler(logprobs_mode=logprobs_mode)
+        if not self.on_device_sampling:
+            # This sampler is handed CPU logits, so its top-k/top-p filtering
+            # must not dispatch to an accelerator kernel. See
+            # _pin_sampler_to_host.
+            _pin_sampler_to_host(self.sampler)
 
         # Cache numpy arange for efficient tensor operations
         self.arange_np = np.arange(
@@ -8602,6 +8646,24 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             row if include else None for row, include in zip(cpu_rows, finished_mask)
         ]
 
+    def _logits_for_host_sampler(self, logits: torch.Tensor) -> torch.Tensor:
+        """Drop batch-padding rows before host-side sampling.
+
+        Decode logits are padded out to the ``num_seqs`` bucket, while
+        ``sampling_metadata`` only ever covers the real requests. vLLM's
+        sampler requires the two to agree -- its top-k/top-p path asserts
+        ``k.shape[0] == logits.shape[0]`` -- so the padding rows have to go.
+
+        Greedy sampling hides this as well: ``argmax`` is per-row and happily
+        produces a junk token for each padding row, which the caller then
+        ignores because it indexes sampled tokens by request. Only the
+        top-k/top-p path compares the two shapes.
+        """
+        num_reqs = self.input_batch.num_reqs
+        if logits.dim() > 1 and logits.shape[0] > num_reqs:
+            return logits[:num_reqs]
+        return logits
+
     def _sampling_metadata_on(
         self, sampling_metadata: SamplingMetadata, device: torch.device
     ) -> SamplingMetadata:
@@ -8709,10 +8771,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if spec_decode_metadata is None:
             if not self.on_device_sampling:
                 logger.info("Using vLLM Sampler")
+                logits = self._logits_for_host_sampler(model_output_tensor)
                 sampler_output = self.sampler(
-                    logits=model_output_tensor,
+                    logits=logits,
                     sampling_metadata=self._sampling_metadata_on(
-                        sampling_metadata, model_output_tensor.device
+                        sampling_metadata, logits.device
                     ),
                 )
             else:
@@ -8723,7 +8786,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     self._on_device_logits is not None
                     and (sampling_metadata.max_num_logprobs or 0) > 0
                 ):
-                    logits_cpu = self._on_device_logits.to("cpu")
+                    logits_cpu = self._logits_for_host_sampler(
+                        self._on_device_logits.to("cpu")
+                    )
                     logprobs_output = self.sampler(
                         logits=logits_cpu,
                         sampling_metadata=self._sampling_metadata_on(
