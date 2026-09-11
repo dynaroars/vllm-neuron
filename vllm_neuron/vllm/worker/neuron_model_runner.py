@@ -7,6 +7,7 @@ ModelRunnerOutput with proper request tracking, output reordering, and persisten
 state management.
 """
 
+import dataclasses
 import heapq
 import logging
 import math
@@ -50,6 +51,7 @@ from vllm.v1.outputs import (
     SamplerOutput,
     make_empty_encoder_model_runner_output,
 )
+from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 from vllm.v1.utils import record_function_or_nullcontext
@@ -358,6 +360,23 @@ class _CompactKVBlockOwnership:
                 f"got {len(block_ids)}"
             )
         return list(block_ids)
+
+
+# Every device-resident tensor field of vLLM's SamplingMetadata. The CPU
+# sampler reads all of them, so each one has to follow the logits to the host.
+# Pinned by test_sampling_metadata_device.py: if an upstream bump adds a tensor
+# field that is missing here, that test fails rather than the server dying on
+# the first request that happens to use it.
+_SAMPLING_METADATA_TENSOR_FIELDS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "prompt_token_ids",
+    "frequency_penalties",
+    "presence_penalties",
+    "repetition_penalties",
+    "allowed_token_ids_mask",
+)
 
 
 def _remap_null_block_to_sentinel(block_table: torch.Tensor) -> torch.Tensor:
@@ -1024,6 +1043,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         self.input_batch = None
         self._compact_kv_block_mappers: list[_CompactKVBlockMapper] | None = None
         self._compact_kv_ownership: _CompactKVBlockOwnership | None = None
+        # Per-request RNGs for host-side sampling, keyed by request ID. See
+        # _generators_on: a generator cannot be moved between devices, and
+        # rebuilding one per step would repeat the same token forever.
+        self._sampling_generators: dict[str, torch.Generator] = {}
         self._kv_snapshot_enabled: bool = False
         self._block_table_snapshot: list[torch.Tensor] | None = None
         self._encoder_cache_snapshot_enabled: bool = False
@@ -8579,6 +8602,81 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             row if include else None for row, include in zip(cpu_rows, finished_mask)
         ]
 
+    def _sampling_metadata_on(
+        self, sampling_metadata: SamplingMetadata, device: torch.device
+    ) -> SamplingMetadata:
+        """Return sampling metadata whose tensors live on ``device``.
+
+        ``InputBatch`` is built with the Neuron device, so it builds
+        ``temperature``/``top_p``/``top_k`` and the penalty tensors there. With
+        on-device sampling disabled the logits come back to the host and vLLM's
+        CPU ``Sampler`` runs, so those tensors meet CPU logits and torch raises
+        "Expected all tensors to be on the same device". It is invisible to
+        every greedy test because the sampler skips temperature, top-p/top-k
+        and penalties entirely when the batch is all-greedy: the first request
+        with ``temperature > 0`` -- the OpenAI default, so a request that
+        merely omits the field -- is the one that hits it.
+
+        Returns the argument unchanged when nothing has to move, so the greedy
+        path keeps its current cost.
+        """
+        moved = {
+            name: value.to(device)
+            for name in _SAMPLING_METADATA_TENSOR_FIELDS
+            if isinstance(value := getattr(sampling_metadata, name, None), torch.Tensor)
+            and value.device != device
+        }
+        generators = self._generators_on(sampling_metadata.generators, device)
+        if generators is not sampling_metadata.generators:
+            moved["generators"] = generators
+        if not moved:
+            return sampling_metadata
+        return dataclasses.replace(sampling_metadata, **moved)
+
+    def _generators_on(
+        self, generators: dict[int, torch.Generator], device: torch.device
+    ) -> dict[int, torch.Generator]:
+        """Per-request RNGs on ``device``, seeded as the request asked.
+
+        A ``torch.Generator`` cannot be moved, so a seeded request needs a
+        second one on the sampling device. They are cached per request rather
+        than rebuilt per step: a fresh generator would restart the sequence
+        every step and silently repeat tokens.
+        """
+        if not generators or all(g.device == device for g in generators.values()):
+            return generators
+
+        req_ids = self.input_batch.req_ids
+        rebuilt: dict[int, torch.Generator] = {}
+        for index, generator in generators.items():
+            if generator.device == device:
+                rebuilt[index] = generator
+                continue
+            req_id = req_ids[index] if index < len(req_ids) else None
+            cached = self._sampling_generators.get(req_id)
+            if cached is None:
+                seed = None
+                req_state = self.requests.get(req_id)
+                if req_state is not None and req_state.sampling_params is not None:
+                    seed = req_state.sampling_params.seed
+                if seed is None:
+                    raise ValueError(
+                        f"request {req_id} has a seeded generator on "
+                        f"{generator.device} but no seed in its sampling "
+                        "params, so it cannot be reproduced on "
+                        f"{device} for host-side sampling"
+                    )
+                cached = torch.Generator(device=device)
+                cached.manual_seed(seed)
+                self._sampling_generators[req_id] = cached
+            rebuilt[index] = cached
+
+        # Drop the generators of requests the runner no longer caches.
+        for req_id in tuple(self._sampling_generators):
+            if req_id not in self.requests:
+                del self._sampling_generators[req_id]
+        return rebuilt
+
     def _sample(
         self,
         model_output_tensor: torch.Tensor,
@@ -8613,7 +8711,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 logger.info("Using vLLM Sampler")
                 sampler_output = self.sampler(
                     logits=model_output_tensor,
-                    sampling_metadata=sampling_metadata,
+                    sampling_metadata=self._sampling_metadata_on(
+                        sampling_metadata, model_output_tensor.device
+                    ),
                 )
             else:
                 output_token_ids = [[x] for x in model_output_tensor.tolist()]
@@ -8626,7 +8726,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     logits_cpu = self._on_device_logits.to("cpu")
                     logprobs_output = self.sampler(
                         logits=logits_cpu,
-                        sampling_metadata=sampling_metadata,
+                        sampling_metadata=self._sampling_metadata_on(
+                            sampling_metadata, logits_cpu.device
+                        ),
                     )
                     logprobs = logprobs_output.logprobs_tensors
                 sampler_output = SamplerOutput(output_token_ids, logprobs)
@@ -8655,6 +8757,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             bonus_logits = model_output_tensor[
                 spec_decode_metadata.bonus_logits_indices.cpu()
             ]
+            sampling_metadata = self._sampling_metadata_on(
+                sampling_metadata, bonus_logits.device
+            )
             sampler_output = self.sampler(
                 logits=bonus_logits,
                 sampling_metadata=sampling_metadata,
