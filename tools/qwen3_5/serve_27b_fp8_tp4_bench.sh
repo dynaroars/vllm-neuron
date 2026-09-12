@@ -40,11 +40,20 @@ echo "model=$MODEL repo=$REPO tp=4 pp=1 port=$PORT -> $LOG"
 # a ladder of five, and every extra NEFF competes for the same HBM the weights
 # and the KV pool already hold -- which is how a 27B at TP=4 fails to *load*
 # its smallest graph with NRT_RESOURCE rather than failing to compile.
+# SEQS_BUCKETS is the decode batch ladder. It defaults to a single bucket of 8
+# because that is what a throughput sweep needs -- but note what a single
+# bucket costs a *latency* measurement: with only an 8 bucket, one in-flight
+# request is padded to 8 rows and pays the batch-8 decode cost. Measured
+# 2026-09-12 on this server: 814.8 ms per token at concurrency 1 against
+# 818.1 ms at concurrency 8 -- indistinguishable, because both ran the same
+# graph, and wrong by ~4x against the real batch-1 cost. To measure batch 1
+# honestly it needs its own bucket: SEQS_BUCKETS='[1,8]'.
+SEQS_BUCKETS=${SEQS_BUCKETS:-'[8]'}
 NEURON_CONFIG='{"neuron_config":{
   "quantization":"fp8",
   "on_device_sampling_config":null,
   "num_batched_tokens_buckets":[4096],
-  "num_seqs_buckets":[8]
+  "num_seqs_buckets":'"$SEQS_BUCKETS"'
 }}'
 
 # 72 blocks. Do NOT compute this as max_num_seqs x max_model_len / block_size:
