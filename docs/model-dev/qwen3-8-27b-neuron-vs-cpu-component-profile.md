@@ -137,6 +137,19 @@ If a workload were somehow dominated by the vocabulary head, Trainium would be
 worth roughly 8x here, not 250x. It isn't dominated by it — at 5.34 ms out of
 a ~231 ms production step, this is ~2% of decode.
 
+## What this does not separate
+
+**The MLP is not measured on its own.** Every "layer" figure here is a
+complete decoder layer -- mixer *and* MLP -- because the probe harness builds
+production `Qwen3_5DecoderLayer` objects and has no standalone MLP probe. The
+MLP is the larger share of each layer's weights, so a good part of both the
+257x and the 833x is MLP cost, and the two layer types share it. What the
+comparison does isolate cleanly is the *difference* between a GDN layer and an
+attention layer, since their MLPs are identical.
+
+Splitting it would need a new probe variant; `NF.mlp` already has the CPU
+dequantize path that would make it run, so nothing blocks it but the work.
+
 ## Extrapolating to the whole model
 
 The 27B is 64 layers: 48 GDN and 16 full attention
