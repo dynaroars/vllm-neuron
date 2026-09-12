@@ -141,7 +141,8 @@ class LayerProbe(nn.Module):
 
     def __init__(self, cfg: Qwen3_5TextConfig, layer_ids: list[int], context: int,
                  *, embedding: bool = False, head: bool = False,
-                 batch: int = 1, capacity_rows: int = 8):
+                 batch: int = 1, capacity_rows: int = 8,
+                 reduce_output: bool = False):
         super().__init__()
         self.cfg = cfg
         self.layer_ids = layer_ids
@@ -157,6 +158,10 @@ class LayerProbe(nn.Module):
             raise ValueError(f"batch {batch} exceeds capacity {capacity_rows}")
         self.has_embedding = embedding
         self.has_head = head
+        #: Reduce the logits to one value per row before returning them, so a
+        #: head probe measures the head rather than the cost of moving its
+        #: output back through the executor. See ``forward``.
+        self.reduce_output = reduce_output
         policy = resolve_sharding(cfg, _world())
         tp = resolve_tp_context()
 
@@ -309,6 +314,20 @@ class LayerProbe(nn.Module):
             hidden = self.model.norm(hidden)
             hidden = torch.index_select(hidden, dim=0, index=sampling_positions)
             hidden = self.lm_head(hidden)
+            if self.reduce_output:
+                # The logits are [batch, 248320] and every rank returns its
+                # own copy, so collecting them ships ~32 MB through the
+                # executor's pipes at batch 8 against 4 MB at batch 1. Measured
+                # 2026-09-12: that alone made the head probe read 45.7 ms at
+                # batch 8 against 9.0 ms at batch 1 -- 9.7x for 8x the rows on
+                # an operation whose weights take under a millisecond to
+                # stream. The probe was timing its own IPC.
+                #
+                # amax over the vocabulary is the reduction to use. It is what
+                # greedy sampling does, it returns [batch], and -- unlike a
+                # sum, which the compiler can rewrite as x @ W.sum(0) -- it
+                # cannot be satisfied without computing every logit.
+                hidden = hidden.amax(dim=-1)
         return hidden
 
 
@@ -328,6 +347,7 @@ def load_probe():
         head=_OPTS["probe"] in ("head-tail", "decoder-head"),
         batch=_OPTS.get("batch", 1),
         capacity_rows=_OPTS.get("capacity_rows", 8),
+        reduce_output=_OPTS.get("reduce_output", False),
     )
     model.load_real_weights(_OPTS["checkpoint"])
     model.eval()
@@ -504,6 +524,14 @@ def main() -> int:
         "--profile-ops",
         action="store_true",
         help="Also capture a torch operator profile of one timed step.",
+    )
+    ap.add_argument(
+        "--reduce-output",
+        action="store_true",
+        help="Head probes only: return one value per row (amax over the "
+        "vocabulary) instead of the full logits. Without this the probe also "
+        "times shipping ~32 MB of logits back through the executor at batch "
+        "8, which dwarfs the head itself.",
     )
     ap.add_argument("--checkpoint", default=CHECKPOINT)
     ap.add_argument("--output", type=Path)
