@@ -669,6 +669,50 @@ def _can_use_qkv_kernel(
     return True
 
 
+
+def _dequantize_qkv_for_reference(
+    hidden: Tensor,
+    qkv_weights: Tensor,
+    quantization_type: QuantizationType,
+    qkv_w_scale: Tensor | None,
+) -> tuple[Tensor, Tensor]:
+    """Reconstruct bf16 QKV operands from quantized ones for the torch path.
+
+    Shares ``NF.mlp``'s helpers rather than restating the packing rules, so
+    the two references cannot drift apart. The MX modes store weights in a
+    pre-tiled swizzle this 2D dequant does not describe, so they are refused
+    rather than silently mis-unpacked.
+    """
+    from vllm_neuron.functional.mlp import (
+        _FP8_INPUT_DTYPES,
+        _row_weight_scale,
+        is_packed_row_input,
+        unpack_row_scale,
+    )
+
+    if quantization_type in (
+        QuantizationType.MX,
+        QuantizationType.STATIC_MX,
+        QuantizationType.ROW_MX,
+    ):
+        raise NotImplementedError(
+            "QKV Projection torch fallback cannot reconstruct MX-packed "
+            f"weights (quantization_type={quantization_type!r}); its swizzled "
+            "tile layout is not the 2D per-output-channel convention this "
+            "reference undoes."
+        )
+
+    if is_packed_row_input(hidden, quantization_type):
+        codes, scale = unpack_row_scale(hidden)
+        hidden = (codes.float() * scale).to(torch.bfloat16)
+
+    scale = _row_weight_scale(qkv_w_scale)
+    if scale is not None and qkv_weights.dtype in _FP8_INPUT_DTYPES:
+        # ``[contraction, out]`` against one multiplier per output channel.
+        qkv_weights = (qkv_weights.float() * scale).to(torch.bfloat16)
+    return hidden, qkv_weights
+
+
 def qkv_proj(
     hidden: Tensor,
     qkv_weights: Tensor,
@@ -990,8 +1034,21 @@ def qkv_proj(
         return result
     else:
         if quantization_type != QuantizationType.NONE:
-            raise NotImplementedError(
-                "QKV Projection torch fallback currently does not support quantization"
+            # CPU / simulator reference. There is no fp8 matmul on CPU, so the
+            # only faithful reference is the dequantized one -- exactly what
+            # ``NF.mlp`` does, with the same scale convention (one fp32
+            # multiplier per output channel, optionally pre-broadcast across
+            # 128 partitions; a ROW-packed activation carries a per-token
+            # multiplier in a trailing 4 bytes). Reaching the unquantized
+            # fallback below with fp8 operands instead would either raise a
+            # dtype mismatch or, worse, compute on raw fp8 codes with the
+            # scales dropped.
+            #
+            # This is a *reference*, not a fast path: it materializes bf16
+            # weights, so it costs the memory and bandwidth the quantization
+            # was there to avoid. It runs only where the kernel cannot.
+            hidden, qkv_weights = _dequantize_qkv_for_reference(
+                hidden, qkv_weights, quantization_type, qkv_w_scale
             )
 
         # In-kernel block KV cache write path: defer to upstream
