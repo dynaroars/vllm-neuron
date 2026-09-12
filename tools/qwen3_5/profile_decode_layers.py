@@ -140,11 +140,21 @@ class LayerProbe(nn.Module):
     """One or more consecutive production decoder layers."""
 
     def __init__(self, cfg: Qwen3_5TextConfig, layer_ids: list[int], context: int,
-                 *, embedding: bool = False, head: bool = False):
+                 *, embedding: bool = False, head: bool = False,
+                 batch: int = 1, capacity_rows: int = 8):
         super().__init__()
         self.cfg = cfg
         self.layer_ids = layer_ids
         self.context = context
+        # ``batch`` is how many rows are *active*; ``capacity_rows`` is how many
+        # the caches are sized for. Keeping capacity fixed while batch varies is
+        # the whole point: it holds KV pool size, block count and state-cache
+        # shape identical across a batch-1/batch-8 pair, so a difference in cost
+        # cannot be a difference in cache capacity.
+        self.batch = batch
+        self.capacity_rows = capacity_rows
+        if batch > capacity_rows:
+            raise ValueError(f"batch {batch} exceeds capacity {capacity_rows}")
         self.has_embedding = embedding
         self.has_head = head
         policy = resolve_sharding(cfg, _world())
@@ -210,20 +220,21 @@ class LayerProbe(nn.Module):
                     norm_plus_one_loader() if needs_plus_one_fold(name) else plain_loader(),
                 )
 
-        blocks = (context + BLOCK_SIZE - 1) // BLOCK_SIZE
+        self.blocks_per_seq = (context + BLOCK_SIZE - 1) // BLOCK_SIZE
+        blocks = self.blocks_per_seq * capacity_rows
         dev = DEVICE
         for i in layer_ids:
             layer = self.model.layers[str(i)]
             if layer.is_linear:
                 layer.linear_attn.conv_state_cache = torch.zeros(
-                    1,
+                    capacity_rows,
                     policy.conv_dim_per_rank,
                     cfg.linear_conv_kernel_dim - 1,
                     dtype=cfg.state_dtype,
                     device=dev,
                 )
                 layer.linear_attn.recurrent_state_cache = torch.zeros(
-                    1,
+                    capacity_rows,
                     policy.v_heads_per_rank,
                     cfg.linear_key_head_dim,
                     policy.v_dim_per_rank,
@@ -260,23 +271,27 @@ class LayerProbe(nn.Module):
             # by the serving runner and introduce a Dynamo graph break.
             hidden = self.model.embed_tokens(input_ids, scatter_tokens=False, rank=None)
         pos_emb = self.rotary(positions, device=hidden.device, dtype=hidden.dtype)
-        blocks = (self.context + BLOCK_SIZE - 1) // BLOCK_SIZE
+        bps = self.blocks_per_seq
+        # Row b owns blocks [b*bps, (b+1)*bps). The pool is allocated for
+        # ``capacity_rows`` regardless of how many rows are active, so the
+        # table is a view of the same pool in both the batch-1 and batch-8 run.
         attention_meta = {
             "block_table_tensor": torch.arange(
-                blocks, dtype=torch.int32, device=hidden.device
-            ).view(1, -1),
+                self.batch * bps, dtype=torch.int32, device=hidden.device
+            ).view(self.batch, bps),
             "slot_mapping": slot_mapping,
             "max_query_len": 1,
             "block_size": BLOCK_SIZE,
-            "max_blocks_per_seq": blocks,
-            "decode_token_threshold": 1,
+            "max_blocks_per_seq": bps,
+            "decode_token_threshold": self.batch,
             "cached_seq_len": cached_seq_len,
             "kv_segment_size": 0,
         }
         state_meta = {
-            "block_table_tensor": torch.zeros(
-                1, 1, dtype=torch.int32, device=hidden.device
-            ),
+            # One state slot per active row, addressed by column 0.
+            "block_table_tensor": torch.arange(
+                self.batch, dtype=torch.int32, device=hidden.device
+            ).view(self.batch, 1),
             "cached_seq_len": cached_seq_len,
         }
         metadata = {}
@@ -311,6 +326,8 @@ def load_probe():
         cfg, ids, _OPTS["context"],
         embedding=_OPTS["probe"] == "head-tail",
         head=_OPTS["probe"] in ("head-tail", "decoder-head"),
+        batch=_OPTS.get("batch", 1),
+        capacity_rows=_OPTS.get("capacity_rows", 8),
     )
     model.load_real_weights(_OPTS["checkpoint"])
     model.eval()
@@ -321,14 +338,19 @@ def load_probe():
     return torch.compile(model, backend="neuron", fullgraph=True, dynamic=False)
 
 
-def inputs(context: int, seed: int = 7):
+def inputs(context: int, batch: int = 1, seed: int = 7):
     gen = torch.Generator().manual_seed(seed)
-    hidden = torch.randn(1, 5120, dtype=torch.bfloat16, generator=gen)
-    positions = torch.tensor([context - 1], dtype=torch.int32)
-    slot = torch.tensor([context - 1], dtype=torch.int64)
-    cached = torch.tensor([[context - 1]], dtype=torch.int32)
-    input_ids = torch.tensor([17], dtype=torch.int32)
-    sampling_positions = torch.tensor([0], dtype=torch.int32)
+    hidden = torch.randn(batch, 5120, dtype=torch.bfloat16, generator=gen)
+    positions = torch.full((batch,), context - 1, dtype=torch.int32)
+    bps = (context + BLOCK_SIZE - 1) // BLOCK_SIZE
+    # Each row writes into its own block range, as the serving allocator would.
+    slot = torch.tensor(
+        [b * bps * BLOCK_SIZE + (context - 1) for b in range(batch)],
+        dtype=torch.int64,
+    )
+    cached = torch.full((batch, 1), context - 1, dtype=torch.int32)
+    input_ids = torch.full((batch,), 17, dtype=torch.int32)
+    sampling_positions = torch.arange(batch, dtype=torch.int32)
     return input_ids, hidden, positions, slot, cached, sampling_positions
 
 
@@ -368,7 +390,7 @@ def _run_neuron(args):
         from vllm_neuron.utils.executor import _worker_pool
         _worker_pool.shutdown_all()
         raise
-    call = inputs(args.context)
+    call = inputs(args.context, args.batch)
 
     def step():
         executor.dispatch(*call)
@@ -401,7 +423,7 @@ def _run_cpu(args):
         os.environ.setdefault("MASTER_PORT", "29591")
         dist.init_process_group(backend="gloo", rank=0, world_size=1)
     model = load_probe()
-    call = tuple(t.to(DEVICE) for t in inputs(args.context))
+    call = tuple(t.to(DEVICE) for t in inputs(args.context, args.batch))
     with torch.inference_mode():
         records, value = _timed(lambda: model(*call), args.warmup, args.steps)
         if args.profile_ops:
@@ -450,6 +472,21 @@ def main() -> int:
         "cpu: TP=1 in this process, eager, torch fallback kernels.",
     )
     ap.add_argument(
+        "--batch",
+        type=int,
+        default=1,
+        help="Active decode rows. Caches are still sized for --capacity-rows, "
+        "so a batch-1/batch-8 pair differs only in active rows.",
+    )
+    ap.add_argument(
+        "--capacity-rows",
+        type=int,
+        default=8,
+        help="Rows the KV pool and GDN state caches are sized for. Hold this "
+        "fixed across a batch sweep or the comparison confounds batch with "
+        "cache capacity.",
+    )
+    ap.add_argument(
         "--quantization",
         choices=("fp8", "none"),
         default="fp8",
@@ -473,8 +510,6 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=8)
     ap.add_argument("--steps", type=int, default=32)
     args = ap.parse_args()
-    if args.probe == "gdn" and args.context != 32768 and args.backend == "neuron":
-        ap.error("GDN state shape is context-independent; profile it once at 32768")
     if args.probe in ("stack", "decoder", "decoder-head") and args.layers % 4:
         ap.error("stack probes must end on a complete 3-GDN/1-attention block")
 
@@ -509,8 +544,9 @@ def main() -> int:
             "head-tail": [],
             "decoder-head": list(range(args.layers)),
         }[args.probe],
-        "input_rows": 1,
-        "lm_head_rows": 1 if args.probe in ("head-tail", "decoder-head") else 0,
+        "input_rows": args.batch,
+        "capacity_rows": args.capacity_rows,
+        "lm_head_rows": args.batch if args.probe in ("head-tail", "decoder-head") else 0,
         "vocab_size": 248320,
         "tp": 1 if args.backend == "cpu" else 4,
         "quantization": args.quantization,
@@ -518,7 +554,7 @@ def main() -> int:
         # A CPU probe's cost depends on how many cores torch was allowed to
         # use, so record it rather than leaving the reader to guess.
         "cpu_threads": torch.get_num_threads() if args.backend == "cpu" else None,
-        "batch": 1,
+        "batch": args.batch,
         "warmup": args.warmup,
         "steps": args.steps,
         "mean_ms": statistics.mean(lats),
