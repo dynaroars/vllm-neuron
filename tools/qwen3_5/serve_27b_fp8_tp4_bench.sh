@@ -49,10 +49,25 @@ echo "model=$MODEL repo=$REPO tp=4 pp=1 port=$PORT -> $LOG"
 # graph, and wrong by ~4x against the real batch-1 cost. To measure batch 1
 # honestly it needs its own bucket: SEQS_BUCKETS='[1,8]'.
 SEQS_BUCKETS=${SEQS_BUCKETS:-'[8]'}
+
+# TOKENS_BUCKETS is the prefill ladder, and it has the same shape of trap as
+# SEQS_BUCKETS: a prompt is padded up to the smallest bucket that fits, and
+# then the graph computes the whole bucket. With a single 4096 bucket every
+# prompt costs a 4096-token prefill no matter how short it is. Measured
+# 2026-09-12: TTFT for a 1024-token prompt was 2.75 s in every run, to three
+# decimals, across four separate servers -- invariant because the work is
+# invariant. That is 372 effective tok/s for the prompt against ~1489 tok/s
+# for the tokens actually computed.
+#
+# Each extra bucket is another NEFF competing for the same HBM as the weights
+# and the KV pool, which is the reason the default is a single bucket. Add the
+# small one when short prompts matter and there is headroom.
+TOKENS_BUCKETS=${TOKENS_BUCKETS:-'[4096]'}
+MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-4096}
 NEURON_CONFIG='{"neuron_config":{
   "quantization":"fp8",
   "on_device_sampling_config":null,
-  "num_batched_tokens_buckets":[4096],
+  "num_batched_tokens_buckets":'"$TOKENS_BUCKETS"',
   "num_seqs_buckets":'"$SEQS_BUCKETS"'
 }}'
 
@@ -77,7 +92,7 @@ exec vllm serve "$MODEL" \
   --port "$PORT" \
   --max-model-len 4096 \
   --max-num-seqs 8 \
-  --max-num-batched-tokens 4096 \
+  --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
   --block-size 32 \
   --num-gpu-blocks-override 72 \
   --gpu-memory-utilization 0.5 \
