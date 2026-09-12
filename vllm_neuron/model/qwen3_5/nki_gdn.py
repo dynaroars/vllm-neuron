@@ -93,6 +93,42 @@ def _torch_causal_conv1d(extended, weight, activation):
     return out
 
 
+def _decode_causal_conv1d(extended, weight, activation):
+    """Width-1 causal conv as a contiguous multiply-reduce.
+
+    At decode ``extended`` is exactly ``[B, C, kernel]`` and a no-padding
+    convolution over it produces a single output column, so the convolution
+    degenerates to ``out[b, c] = sum_k extended[b, c, k] * weight[c, k]``.
+
+    This exists for a measured reason. Handing that shape to the nkilib
+    depthwise conv kernel is what makes GDN decode scale badly with batch: with
+    an output width of 1 the kernel's inner loop stores ``q_tile_size == 1``
+    element per ``(batch, channel)`` pair, so it issues one DMA descriptor per
+    pair. Profiled at batch 8 on trn2 (2026-09-12), that is ~207k instructions
+    and 14.85 ms in ``depthwise_conv1d.py`` against 1.84 ms at batch 1 -- an
+    8.07x scaling for 8x the rows, with 92% of all DMA packets 8 bytes or
+    smaller and average transfer size collapsing to 1.7 KB. The bytes are not
+    the problem; the descriptor count is.
+
+    The output layout already permits one transfer -- the kernel's own offset
+    is ``batch_idx * C * Q + c_global * Q + q_start``, which at ``Q == 1`` is
+    ``batch_idx * C + c_global``, i.e. contiguous across channels and then
+    across rows. It is the tiling, not the layout, that fragments it. Expressed
+    as a multiply-reduce the whole ``[B, C, kernel]`` window is one dense
+    elementwise op over contiguous memory.
+
+    The reduction runs in fp32 because the kernel it replaces accumulates in
+    fp32 PSUM; doing it in bf16 would be a second, quieter behaviour change on
+    top of the intended one.
+    """
+    out = (extended.float() * weight.float()).sum(dim=-1, keepdim=True)
+    if activation == "silu":
+        out = F.silu(out)
+    elif activation is not None:
+        raise ValueError(f"Unsupported conv activation {activation!r}")
+    return out
+
+
 def causal_conv1d_with_state(
     hidden_states: torch.Tensor,
     conv_state: torch.Tensor,
@@ -137,7 +173,14 @@ def causal_conv1d_with_state(
     # casts the result back to it on return.
     extended = torch.cat([conv_state.to(hidden_states.dtype), hidden_states], dim=-1)
 
-    if _can_use_conv_kernel(hidden_states, channels):
+    if extended.shape[-1] == kernel:
+        # Decode: one new token, so the window is exactly the filter width and
+        # the convolution has a single output column. Branching on a *static*
+        # shape, not on tensor data, so this picks a path at trace time and
+        # introduces no data-dependent control flow. See the docstring for why
+        # the kernel is the wrong tool at this shape.
+        out = _decode_causal_conv1d(extended, weight, activation)
+    elif _can_use_conv_kernel(hidden_states, channels):
         # nkilib wants [N, C, 1, W] and [C, 1, 1, S]; the state supplies the
         # left context, so no padding is requested.
         #

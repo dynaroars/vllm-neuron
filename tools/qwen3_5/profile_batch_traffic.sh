@@ -26,6 +26,18 @@ export NEURON_RT_INSPECT_ENABLE=1
 export NEURON_RT_INSPECT_DEVICE_PROFILE=1
 export NEURON_RT_INSPECT_OUTPUT_DIR="$OUT/inspect"
 
+# Source attribution has to be baked into the NEFF at *compile* time -- adding
+# it at capture time is too late, and the Instruction table then comes back
+# with bir_debug_info_source_location NULL on every row, which is
+# indistinguishable from "no hotspot" until you notice every row is NULL.
+# DEBUG=0 skips them: they change the compiled artefact, so a latency number
+# taken with them set is not the latency number the sweep reports.
+if [ "${DEBUG:-1}" = "1" ]; then
+  export XLA_IR_DEBUG=1
+  export XLA_HLO_DEBUG=1
+  export NEURON_FRAMEWORK_DEBUG=1
+fi
+
 rm -rf "$OUT"
 mkdir -p "$OUT/inspect"
 
