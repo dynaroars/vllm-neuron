@@ -126,12 +126,13 @@ def _rank() -> int:
     return dist.get_rank() if dist.is_initialized() else 0
 
 
-def _config(checkpoint: str) -> Qwen3_5TextConfig:
+def _config(checkpoint: str, quantization: str | None = "fp8") -> Qwen3_5TextConfig:
     raw = json.loads(Path(checkpoint, "config.json").read_text())
     hf = PretrainedConfig.from_dict(raw)
-    nc = NeuronConfig(quantization="fp8", on_device_sampling_config=None)
+    nc = NeuronConfig(quantization=quantization, on_device_sampling_config=None)
     cfg = Qwen3_5TextConfig.from_configs(hf, nc)
-    cfg.quant_spec = read_quantization_spec(hf)
+    if quantization == "fp8":
+        cfg.quant_spec = read_quantization_spec(hf)
     return cfg
 
 
@@ -237,12 +238,13 @@ class LayerProbe(nn.Module):
     def load_real_weights(self, checkpoint: str) -> None:
         mappings = text_weight_mappings(self.cfg)
         mappings = {n: mappings[n] for n, _ in self.named_parameters() if n in mappings}
-        # Derived ROW scales read the same checkpoint tensors as their weights.
-        for name, _ in self.named_parameters():
-            if name.endswith("_weight_scale"):
-                base = name[: -len("_scale")]
-                mappings[name] = mappings[base]
-        mappings = adapt_for_block_fp8_checkpoint(self, mappings)
+        if _OPTS.get("quantization", "fp8") == "fp8":
+            # Derived ROW scales read the same checkpoint tensors as their weights.
+            for name, _ in self.named_parameters():
+                if name.endswith("_weight_scale"):
+                    base = name[: -len("_scale")]
+                    mappings[name] = mappings[base]
+            mappings = adapt_for_block_fp8_checkpoint(self, mappings)
         result = SafetensorsCheckpoint(checkpoint, None).load_sharded_pipelined(
             _rank(), _world(), self, mappings, DEVICE
         )
@@ -296,7 +298,7 @@ class LayerProbe(nn.Module):
 
 
 def load_probe():
-    cfg = _config(_OPTS["checkpoint"])
+    cfg = _config(_OPTS["checkpoint"], _OPTS.get("quantization", "fp8"))
     ids = {
         "gdn": [0],
         "attention": [3],
@@ -402,7 +404,27 @@ def _run_cpu(args):
     call = tuple(t.to(DEVICE) for t in inputs(args.context))
     with torch.inference_mode():
         records, value = _timed(lambda: model(*call), args.warmup, args.steps)
+        if args.profile_ops:
+            _dump_op_profile(model, call, args)
     return records, [value], 0.0
+
+
+def _dump_op_profile(model, call, args) -> None:
+    """Print the operators one warmed step spends its time in.
+
+    Self CPU time, not total: a breakdown that double-counts parents tells you
+    nothing about where the seconds went.
+    """
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.CPU], record_shapes=False) as prof:
+        model(*call)
+    print(
+        prof.key_averages().table(
+            sort_by="self_cpu_time_total", row_limit=18
+        ),
+        flush=True,
+    )
 
 
 def main() -> int:
@@ -412,7 +434,13 @@ def main() -> int:
         choices=("gdn", "attention", "stack", "decoder", "head-tail", "decoder-head"),
         required=True,
     )
-    ap.add_argument("--context", type=int, choices=(2048, 32768), required=True)
+    ap.add_argument(
+        "--context",
+        type=int,
+        required=True,
+        help="Compiled/attended window in tokens. The device backend needs a "
+        "warmed bucket; CPU accepts any value.",
+    )
     ap.add_argument("--layers", type=int, choices=(4, 8, 16, 32, 64), default=4)
     ap.add_argument(
         "--backend",
@@ -421,15 +449,39 @@ def main() -> int:
         help="neuron: TP=4 across 4 NeuronCores, compiled. "
         "cpu: TP=1 in this process, eager, torch fallback kernels.",
     )
+    ap.add_argument(
+        "--quantization",
+        choices=("fp8", "none"),
+        default="fp8",
+        help="fp8 reads the block-FP8 checkpoint. none reads a BF16 "
+        "checkpoint and does no runtime dequantization -- the regime a CPU "
+        "serving stack (e.g. transformers) actually runs in.",
+    )
+    ap.add_argument(
+        "--threads",
+        type=int,
+        help="torch CPU threads. Defaults to torch's own choice (physical "
+        "cores); a CPU serving baseline may well use more.",
+    )
+    ap.add_argument(
+        "--profile-ops",
+        action="store_true",
+        help="Also capture a torch operator profile of one timed step.",
+    )
     ap.add_argument("--checkpoint", default=CHECKPOINT)
     ap.add_argument("--output", type=Path)
     ap.add_argument("--warmup", type=int, default=8)
     ap.add_argument("--steps", type=int, default=32)
     args = ap.parse_args()
-    if args.probe == "gdn" and args.context != 32768:
+    if args.probe == "gdn" and args.context != 32768 and args.backend == "neuron":
         ap.error("GDN state shape is context-independent; profile it once at 32768")
     if args.probe in ("stack", "decoder", "decoder-head") and args.layers % 4:
         ap.error("stack probes must end on a complete 3-GDN/1-attention block")
+
+    if args.quantization == "none":
+        args.quantization = None
+    if args.threads:
+        torch.set_num_threads(args.threads)
 
     global _OPTS
     _OPTS = vars(args).copy()
@@ -461,6 +513,8 @@ def main() -> int:
         "lm_head_rows": 1 if args.probe in ("head-tail", "decoder-head") else 0,
         "vocab_size": 248320,
         "tp": 1 if args.backend == "cpu" else 4,
+        "quantization": args.quantization,
+        "checkpoint": args.checkpoint,
         # A CPU probe's cost depends on how many cores torch was allowed to
         # use, so record it rather than leaving the reader to guess.
         "cpu_threads": torch.get_num_threads() if args.backend == "cpu" else None,

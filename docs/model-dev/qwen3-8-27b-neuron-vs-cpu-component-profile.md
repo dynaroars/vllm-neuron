@@ -4,10 +4,23 @@ Measured 2026-09-12 on one `trn2.3xlarge` (4 NeuronCores; Intel Xeon Platinum
 8488C, 12 logical cores, torch using 6 threads). Raw data under
 `/mnt/s3/fs2/data/qwen38-layer-probes/`.
 
-**Headline: per decoder layer, Neuron beats this host's CPU by ~257x (GDN) and
-~833x (full attention). The gap is far wider than the raw probe numbers
-suggest, because the single-layer device probes are dominated by a fixed ~3.5
-ms per-call overhead that has nothing to do with the layer.**
+> **RETRACTED, 2026-09-12, same day.** The speedup figures below compare
+> Neuron against *this repository's CPU fallback path*, not against a
+> competent CPU implementation, and the difference is enormous: ~92% of the
+> CPU probe's time is runtime FP8 dequantization that a real CPU stack does
+> once at load. A transformers baseline on this same host decodes this model
+> at 1327 ms/token, **31x faster** than this document's 41.1 s/token
+> extrapolation. Every ratio here is therefore an upper bound on a fallback,
+> not a measurement of the hardware gap. See
+> `qwen3-8-27b-cpu-fallback-vs-cpu-serving.md` for the reconciliation and the
+> corrected figures. The *methodological* finding below -- that single-layer
+> device probes are half fixed overhead and must be fitted across depths --
+> stands unchanged.
+
+**Headline: per decoder layer, Neuron beats this host's CPU *fallback path* by
+~257x (GDN) and ~833x (full attention). The gap is far wider than the raw
+probe numbers suggest, because the single-layer device probes are dominated by
+a fixed ~3.5 ms per-call overhead that has nothing to do with the layer.**
 
 ## What is being compared
 
