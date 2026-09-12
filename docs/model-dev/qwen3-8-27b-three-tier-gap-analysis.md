@@ -299,8 +299,17 @@ of the four TP ranks is a pair of physical cores with separate SBUFs:
 
 The MLP **partitions**: each physical core reads half of a 66.85 MB weight set.
 The GDN projections **replicate**: each core reads all 58.07 MB. The recurrent
-state partitions too. The projections are the only replicated weight set in the
-layer, and the MLP is the proof that partitioning is achievable here.
+state partitions too.
+
+**Partitioning is not a property of using an FP8 kernel.** In the attention
+layer, which uses nkilib projections throughout, `output_projection_cte` moves
+15.73 MB for 7.86 M per-rank parameters -- exactly 2x, replicated -- while the
+MLP moves 66.84 MB for 66.85 M, partitioned. What distinguishes them is the
+dimension available to split: the MLP's intermediate dimension splits across
+the pair with no collective (SwiGLU is elementwise and the down-projection
+reduces anyway), whereas splitting `o_proj`'s contraction dimension would need
+a reduction across the pair, which the kernel declines to pay. So the
+achievable saving differs per projection by its parallelism, not by its kernel.
 
 So two independent factors multiply, and both are addressable:
 
@@ -322,12 +331,30 @@ unexplained. (The budget counts weights only, so its closeness to the measured
 total is partly luck -- KV, state and head traffic are not in it. The
 *discrimination* between the three rows is the robust part.)
 
-**Payoff, stated as a bound.** Partitioning and preserving FP8 would cut the
-weight budget by **4.17 GB per rank per step, 41%**. It does not follow that
-the step gets 41% faster: whole-graph MBU is 33.7%, so the step is not purely
-bandwidth-bound, and a traffic reduction converts to latency at less than one
-for one. Numerical validation of FP8 through these projections is also
-outstanding.
+**Payoff, per projection, stated as a bound.** `in_proj_qkv` and `in_proj_z`
+are column-parallel, so their output dimension splits across the pair for free
+and both factors are available. `out_proj` is row-parallel -- the same shape as
+the `o_proj` that already declines to partition -- so realistically only the
+precision factor applies to it:
+
+| per GDN layer per rank | today (bf16, replicated) | fp8 + partition where free |
+|---|---:|---:|
+| `in_proj_qkv` | 52.4 MB | 13.1 MB |
+| `in_proj_z` | 31.4 MB | 7.9 MB |
+| `out_proj` | 31.4 MB | 15.7 MB |
+| `in_proj_a`/`b` (not quantized) | 0.5 MB | 0.5 MB |
+| **total** | **115.7 MB** | **37.2 MB** |
+
+That is **~79 MB per layer, 3.79 GB per rank per step across 48 layers** -- not
+the 4.17 GB a uniform 4x would suggest, because `out_proj` cannot take the
+partitioning factor without adding a pair-local reduction.
+
+It does not follow that the step gets proportionally faster: whole-graph MBU is
+33.7%, so the step is not purely bandwidth-bound, and a traffic reduction
+converts to latency at less than one for one. Numerical validation of FP8
+through these projections is also outstanding, and this repo has already
+shipped one silently wrong FP8 ROW projection (122% off at width 3072, compiling
+cleanly), so a numeric gate comes before any performance claim.
 
 One control is missing and worth stating: the batch-1 GDN profile predates the
 conv fix, so the b1/b8 contrast is not perfectly matched. A post-fix batch-1
@@ -450,7 +477,9 @@ figures (50%, 39%, 33.7%) need none of that and are the solid ones.
 
 **Next, in order:**
 
-1. Partition the GDN projections across the LNC pair and keep FP8 -- the
+1. Keep FP8 through the GDN projections, and partition `in_proj_qkv` and
+   `in_proj_z` across the LNC pair (both column-parallel, so the split is
+   free). ~79 MB per layer, 3.79 GB per rank per step -- the
    largest measured, mechanically understood waste in the step.
 2. Trace the transposes to their consumers by dataflow.
 3. Re-run the layer probe with serving's pool capacity to close the batch-1
