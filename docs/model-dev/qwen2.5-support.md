@@ -200,7 +200,33 @@ MODEL=/path/to/Qwen2.5-7B-Instruct tools/qwen2/serve_qwen25_bf16.sh 4 8300
 ```
 
 Defaults to a 4,096-token context and one scheduler slot; `CTX`, `SEQS`,
-`BLOCK_SIZE`, `BLOCKS` and `GMU` are environment overrides. The KV block pool
+`BLOCK_SIZE`, `BLOCKS` and `GMU` are environment overrides.
+
+### Repetition penalty crashes the server
+
+The recipe passes `--generation-config vllm`, and it must. Most Qwen2.5
+checkpoints set `repetition_penalty` in `generation_config.json` (1.05 on
+Qwen2.5-7B-Instruct, 1.1 on Kimina-Autoformalizer-7B), and on the OpenAI server
+path vLLM adopts that as the per-request default. Penalties are broken on this
+backend: `apply_repetition_penalties_torch` in `vllm/_custom_ops.py` evaluates
+
+```python
+torch.where(prompt_mask | output_mask, repetition_penalties, 1.0)
+```
+
+with the masks on CPU and the logits on `neuron`, raising *"Expected all tensors
+to be on the same device ... neuron:0 and cpu"*. That kills the engine core,
+which takes the whole server down — on the **first** request, not just that one.
+
+`--generation-config vllm` avoids it by ignoring the checkpoint's sampling
+defaults, at the cost of not honouring the model author's intended temperature
+and top-p. A client that explicitly sends `repetition_penalty`,
+`presence_penalty` or `frequency_penalty` still crashes the server. The device
+placement bug is in shared sampling code, not in the Qwen2 model.
+
+Note this does **not** affect offline `LLM.generate` with an explicitly
+constructed `SamplingParams`, which is why the accuracy runs above never hit
+it. The KV block pool
 is sized to what the configuration can actually address rather than to free
 HBM — an oversized pool is not free, because decode cost tracks the pool size
 rather than its occupancy.

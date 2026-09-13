@@ -75,8 +75,21 @@ NEURON_CONFIG=$(cat <<EOF
 EOF
 )
 
+# --generation-config vllm ignores the checkpoint's generation_config.json.
+# Most Qwen2.5 checkpoints set repetition_penalty there (1.1 on
+# Kimina-Autoformalizer-7B, 1.05 on Qwen2.5-7B-Instruct), and vLLM adopts it as
+# the per-request default on the OpenAI server path. Repetition penalty is
+# currently broken on this backend: vllm/_custom_ops.py's
+# apply_repetition_penalties_torch does
+#   torch.where(prompt_mask | output_mask, repetition_penalties, 1.0)
+# with the masks on CPU and the logits on neuron, which raises
+#   "Expected all tensors to be on the same device ... neuron:0 and cpu"
+# and kills the engine core -- taking the whole server down with it, on the
+# first request. Until that is fixed, serve with vLLM's own defaults and do not
+# pass repetition_penalty / presence_penalty / frequency_penalty per request.
 exec vllm serve "$MODEL" \
   -tp "$TP" \
+  --generation-config vllm \
   --port "$PORT" \
   --max-model-len "$CTX" \
   --max-num-seqs "$SEQS" \
