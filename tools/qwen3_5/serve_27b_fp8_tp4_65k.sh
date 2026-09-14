@@ -45,6 +45,17 @@ LOG=${LOG:-/mnt/s3/fs2/data/qwen38-tp4-pp1-65k/serve.log}
 # Set BLOCKS="" to re-probe on any config change rather than trusting this.
 CTX=${CTX:-65536}
 SEQS=${SEQS:-1}
+# vLLM leaves --host unset by default, which binds loopback only. Serving a
+# remote client (this model is usually reached from another host) needs an
+# explicit bind address.
+HOST=${HOST:-0.0.0.0}
+# OpenAI tool calling. Without both flags the server rejects
+# `tool_choice: auto` with a 400. The parser must match the chat template:
+# this checkpoint emits Qwen3-Coder XML, not hermes JSON.
+TOOL_PARSER=${TOOL_PARSER:-qwen3_xml}
+# Moves the thinking trace out of `content`; off by default because it
+# changes the response shape clients parse.
+REASONING_PARSER=${REASONING_PARSER:-}
 # Size the reservation to what weights + KV ACTUALLY use, not generously.
 # gpu-memory-utilization reserves, and the decode NEFF loads into what is
 # left, so every reserved-but-unused GiB is taken directly from the graph.
@@ -152,6 +163,7 @@ fi
 ARGS=(
   "$MODEL"
   -tp 4
+  --host "$HOST"
   --port "$PORT"
   --max-model-len "$CTX"
   --max-num-seqs "$SEQS"
@@ -166,5 +178,11 @@ ARGS=(
 )
 [ -n "$BLOCKS" ] && ARGS+=(--num-gpu-blocks-override "$BLOCKS")
 [ "$PROFILE" = "1" ] && ARGS+=(--profiler-config '{"profiler":"cuda"}')
+if [ -n "$TOOL_PARSER" ]; then
+  ARGS+=(--enable-auto-tool-choice --tool-call-parser "$TOOL_PARSER")
+fi
+if [ -n "$REASONING_PARSER" ]; then
+  ARGS+=(--reasoning-parser "$REASONING_PARSER")
+fi
 
 exec vllm serve "${ARGS[@]}" 2>&1 | tee "$LOG"
