@@ -202,34 +202,30 @@ MODEL=/path/to/Qwen2.5-7B-Instruct tools/qwen2/serve_qwen25_bf16.sh 4 8300
 Defaults to a 4,096-token context and one scheduler slot; `CTX`, `SEQS`,
 `BLOCK_SIZE`, `BLOCKS` and `GMU` are environment overrides.
 
-### Repetition penalty crashes the server
+### Sampling penalties (resolved)
 
-The recipe passes `--generation-config vllm`, and it must. Most Qwen2.5
-checkpoints set `repetition_penalty` in `generation_config.json` (1.05 on
-Qwen2.5-7B-Instruct, 1.1 on Kimina-Autoformalizer-7B), and on the OpenAI server
-path vLLM adopts that as the per-request default. Penalties are broken on this
-backend: `apply_repetition_penalties_torch` in `vllm/_custom_ops.py` evaluates
+Before the `qwen3.5-on-0.24` sampling fixes were merged, any request carrying a
+penalty crashed the *engine core* — taking the whole server down, not just that
+request — with *"Expected all tensors to be on the same device ... neuron:0 and
+cpu"* out of `apply_repetition_penalties_torch`. It fired by default, because
+most Qwen2.5 checkpoints set `repetition_penalty` in `generation_config.json`
+(1.05 on Qwen2.5-7B-Instruct, 1.1 on Kimina-Autoformalizer-7B) and vLLM adopts
+that as the per-request default on the OpenAI server path.
 
-```python
-torch.where(prompt_mask | output_mask, repetition_penalties, 1.0)
-```
+Fixed by `17a0fe8`, which moves every device-resident `SamplingMetadata` tensor
+— `repetition_penalties`, `presence_penalties`, `frequency_penalties`,
+`prompt_token_ids`, `temperature`, `top_p`, `top_k` — onto the sampling device,
+with `test/vllm_neuron/test_sampling_metadata_device.py` pinning the field list
+against upstream additions.
 
-with the masks on CPU and the logits on `neuron`, raising *"Expected all tensors
-to be on the same device ... neuron:0 and cpu"*. That kills the engine core,
-which takes the whole server down — on the **first** request, not just that one.
+The serve recipe therefore needs no `--generation-config` override: the
+checkpoint's own sampling defaults apply. Verified on device at TP=4 after the
+merge — a request with `repetition_penalty`, `presence_penalty` and
+`frequency_penalty` all set returns normally, as does one with no sampling
+parameters at all, and seeded non-greedy sampling reproduces.
 
-`--generation-config vllm` avoids it by ignoring the checkpoint's sampling
-defaults, at the cost of not honouring the model author's intended temperature
-and top-p. A client that explicitly sends `repetition_penalty`,
-`presence_penalty` or `frequency_penalty` still crashes the server. The device
-placement bug is in shared sampling code, not in the Qwen2 model.
-
-Note this does **not** affect offline `LLM.generate` with an explicitly
-constructed `SamplingParams`, which is why the accuracy runs above never hit
-it. The KV block pool
-is sized to what the configuration can actually address rather than to free
-HBM — an oversized pool is not free, because decode cost tracks the pool size
-rather than its occupancy.
+Note this never affected offline `LLM.generate` with an explicitly constructed
+`SamplingParams`, which is why the accuracy runs did not hit it.
 
 ## Accuracy gate
 
