@@ -35,6 +35,7 @@ from vllm_neuron.utils.weight_loader import (
     fused_qkv_weight_loader,
     set_weight_loader,
     sharding_weight_loader,
+    tied_lm_head_source,
 )
 
 import vllm_neuron.nn as neuron_nn
@@ -1010,15 +1011,12 @@ class Qwen3ForCausalLM(nn.Module):
 
         # Embedding and LM head
         mappings["model.embed_tokens.weight"] = "model.embed_tokens.weight"
-        # <-- MODEL-SPECIFIC: the 32B dense checkpoint ships a separate
-        # lm_head, but the smaller Qwen3 dense checkpoints (0.6B/1.7B/4B) tie
-        # it to the embedding and carry no lm_head tensor at all. Mapping the
-        # absent key would leave lm_head at its uninitialized values, since
-        # the load below is not strict.
-        if self.config.tie_word_embeddings:
-            mappings["lm_head.weight"] = "model.embed_tokens.weight"
-        else:
-            mappings["lm_head.weight"] = "lm_head.weight"
+        # <-- MODEL-SPECIFIC: the 32B ships a separate lm_head; the smaller
+        # dense checkpoints (0.6B/1.7B/4B) tie it to the embedding. Same
+        # decision Qwen3.5 makes, so it is made in one place.
+        mappings["lm_head.weight"] = tied_lm_head_source(
+            self.config.tie_word_embeddings, "model.embed_tokens.weight"
+        )
         mappings["model.norm.weight"] = "model.norm.weight"
 
         for layer_id in range(len(self.model.layers)):

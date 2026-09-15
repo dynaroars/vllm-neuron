@@ -27,7 +27,10 @@ named in the mapping, so it is skipped without needing a filter.
 
 import torch
 
-from vllm_neuron.utils.weight_loader import SafetensorsWeightLoader
+from vllm_neuron.utils.weight_loader import (
+    SafetensorsWeightLoader,
+    tied_lm_head_source,
+)
 
 from .config import Qwen3_5TextConfig
 from .parallel import Qwen3_5ShardingPolicy
@@ -289,18 +292,11 @@ def text_weight_mappings(config: Qwen3_5TextConfig) -> dict:
     ``model.visual.*`` is never referenced, so the vision tower is skipped by
     omission rather than by a filter that could drift.
     """
-    # A tied checkpoint ships no lm_head tensor: the output projection *is* the
-    # embedding. Qwen3.5-0.8B is tied (tie_word_embeddings=true, no lm_head.*
-    # key); Qwen3.8-27B is not (tie_word_embeddings=false, lm_head.weight
-    # present). Reading the embedding key into lm_head loads the same values
-    # rather than aliasing the parameter, which keeps the two tensors
-    # independent for the alias-output rewrite -- the sharing that caused
-    # DeepSeek-V4's state clobbering is exactly what this avoids. Both shard
-    # the vocabulary on dim 0, so the per-rank slice is identical.
-    lm_head_key = (
-        f"{TEXT_PREFIX}.embed_tokens.weight"
-        if config.tie_word_embeddings
-        else "lm_head.weight"
+    # Qwen3.5-0.8B is tied (no lm_head.* key); Qwen3.8-27B is not. The rule,
+    # and why this loads the embedding's values rather than aliasing the
+    # parameter, live in tied_lm_head_source.
+    lm_head_key = tied_lm_head_source(
+        config.tie_word_embeddings, f"{TEXT_PREFIX}.embed_tokens.weight"
     )
     mappings = {
         "model.embed_tokens.weight": f"{TEXT_PREFIX}.embed_tokens.weight",
