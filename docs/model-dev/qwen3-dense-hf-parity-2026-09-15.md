@@ -1,7 +1,8 @@
 # Qwen3 dense: token parity against HuggingFace (2026-09-15)
 
 Checkpoint `Qwen/Qwen3-0.6B` (dense, 28 layers, 16Q/8KV, head_dim 128,
-`tie_word_embeddings: true`), bf16, greedy, TP=1, `VLLM_NEURON_CPU_MODE=1`.
+`tie_word_embeddings: true`), bf16, greedy, TP=1. Run both in CPU mode and on
+device (`trn2.3xlarge` `ip-10-0-2-18`, compiled NKI kernels, LNC=2).
 Reproduce with `tools/qwen3/parity_vs_hf.py`.
 
 ## Result
@@ -9,10 +10,18 @@ Reproduce with `tools/qwen3/parity_vs_hf.py`.
 | comparison | agreement |
 | --- | --- |
 | HF full-sequence vs HF per-prefix (**noise floor**) | 148/150 (98.67%) |
-| HF per-prefix vs vllm-neuron (**under test**) | 148/150 (98.67%) |
+| HF per-prefix vs vllm-neuron, CPU mode | 148/150 (98.67%) |
+| HF per-prefix vs vllm-neuron, **on device** | 148/150 (98.67%) |
 
 The implementation agrees with the reference exactly as often as the reference
-agrees with itself. There is no measurable functional difference.
+agrees with itself, and the compiled kernels agree exactly as well as the torch
+path does. There is no measurable functional difference.
+
+The device's two disagreements are not the same two as CPU mode's, which is
+itself the point: at position 115 the device picks what HF's *full-sequence*
+pass picks and CPU mode picks what HF's *per-prefix* pass picks -- a position
+where the reference cannot agree with itself. The other (position 149) has a
+top-2 gap of exactly one bf16 ULP.
 
 ## Why the reference is HuggingFace, not vLLM's CPU engine
 
@@ -44,10 +53,16 @@ Exercised: weight loading and key mapping, QK-norm placement, RoPE, the paged
 KV cache read/write path, prefill, and greedy on-device sampling, through the
 real `vllm.LLM()` engine.
 
-Not exercised: the device. All four Neuron cores of this `trn2.3xlarge` were
-held by another vLLM server throughout, so CPU mode was used. CPU mode runs
-the model's torch path rather than the compiled NKI kernels, so this is a
-check of the model's wiring, not of the kernels. A device run is still owed.
+Exercised on device as well: the compiled NKI kernels, via a second host
+(`ip-10-0-2-18`) whose device was idle -- this host's four cores were held by
+another vLLM server throughout. Device and CPU mode give the same agreement
+rate against the same reference.
+
+Not exercised: TP > 1, and any bucket geometry other than the 256/512 prefill
+buckets used here. Free-running generation on device diverged earlier than CPU
+mode did (prompt 2, token 2: `'\n\n'` vs `'\n'`) -- that pair is also one bf16
+ULP apart, which is why free-running is reported here only as an illustration
+and never as the metric.
 
 ## Tied lm_head: a correction
 
