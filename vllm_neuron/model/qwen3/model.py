@@ -43,6 +43,15 @@ from .config import Qwen3Config
 logger = logging.getLogger(__name__)
 
 
+# Reserved top-level attn_metadata key: forward_decode caches the
+# layer-invariant decode mask here on layer 0 and reuses it, so the graph holds
+# one gen_mask_tkg kernel. Safe because the sole full attn_metadata.items()
+# walk (spec-decode slot correction) is a prologue that runs before any layer
+# writes this key. Assumes one mask geometry across layers, which holds for
+# Qwen3's single full-attention group.
+_DECODE_MASK_CACHE_KEY = "_cached_decode_mask"
+
+
 # =============================================================================
 # Section 1: RMS Normalization
 # <-- MODEL-SPECIFIC: Qwen3 uses standard RMSNorm (no hidden dim padding).
@@ -210,8 +219,13 @@ class Qwen3Attention(nn.Module):
         # KV caches bound externally
         self.k_cache = None
         self.v_cache = None
-        self.k_scale = None
-        self.v_scale = None
+
+        # KV cache quantization scales, set during weight loading. Registered
+        # as non-persistent buffers so they follow the module across .to()
+        # instead of being left behind as loose attributes. The floats mirror
+        # them because tensor.item() in a traced forward causes a graph break.
+        self.register_buffer("k_scale", None, persistent=False)
+        self.register_buffer("v_scale", None, persistent=False)
         self.k_scale_float = 1.0
         self.v_scale_float = 1.0
 
@@ -448,15 +462,22 @@ class Qwen3Attention(nn.Module):
         )
 
         pos_ids = positions.view(1, B * S_decode)
-        attention_mask = NF.gen_attention_decode_mask(
-            pos_ids=pos_ids.to(torch.float32),
-            bs=B,
-            q_head=self.num_attention_heads_per_rank,
-            s_active=S_decode,
-            s_prior=S_ctx,
-            start_pos=None,
-            block_len=block_size,
-        )
+        # The mask depends only on __init__ constants and the per-request
+        # positions, so it is the same on every layer. Build it once on the
+        # first layer and reuse it, keeping one gen_mask_tkg kernel in the
+        # graph instead of one per layer.
+        attention_mask = attn_metadata.get(_DECODE_MASK_CACHE_KEY)
+        if attention_mask is None:
+            attention_mask = NF.gen_attention_decode_mask(
+                pos_ids=pos_ids.to(torch.float32),
+                bs=B,
+                q_head=self.num_attention_heads_per_rank,
+                s_active=S_decode,
+                s_prior=S_ctx,
+                start_pos=None,
+                block_len=block_size,
+            )
+            attn_metadata[_DECODE_MASK_CACHE_KEY] = attention_mask
 
         k_cache = (
             self.k_cache.squeeze(1) if self.k_cache.dim() == 4 and nkh else self.k_cache
@@ -960,6 +981,17 @@ class Qwen3ForCausalLM(nn.Module):
                 raise KeyError(f"KV cache for layer {layer_name} not initialized")
             layer.self_attn.k_cache = kv_caches[layer_name][0]
             layer.self_attn.v_cache = kv_caches[layer_name][1]
+            # A swizzled packed FP8 K cache is one dim larger than V (V is
+            # never packed): [num_blocks, kv_heads, block_size // 2, head_dim,
+            # 2]. Qwen3 attention has no packed read path, so fail here rather
+            # than let prefill and decode interpret the swizzled layout as a
+            # standard 4-D cache and return silently wrong tokens.
+            if layer.self_attn.k_cache.dim() == layer.self_attn.v_cache.dim() + 1:
+                raise NotImplementedError(
+                    f"{layer_name}: a packed FP8 K cache was allocated "
+                    "(fp8_packed_kv=True) but Qwen3 attention does not support "
+                    "packed FP8 KV. Unset fp8_packed_kv."
+                )
 
     # ── Weight Loading ────────────────────────────────────────────────────
 
@@ -978,7 +1010,15 @@ class Qwen3ForCausalLM(nn.Module):
 
         # Embedding and LM head
         mappings["model.embed_tokens.weight"] = "model.embed_tokens.weight"
-        mappings["lm_head.weight"] = "lm_head.weight"
+        # <-- MODEL-SPECIFIC: the 32B dense checkpoint ships a separate
+        # lm_head, but the smaller Qwen3 dense checkpoints (0.6B/1.7B/4B) tie
+        # it to the embedding and carry no lm_head tensor at all. Mapping the
+        # absent key would leave lm_head at its uninitialized values, since
+        # the load below is not strict.
+        if self.config.tie_word_embeddings:
+            mappings["lm_head.weight"] = "model.embed_tokens.weight"
+        else:
+            mappings["lm_head.weight"] = "lm_head.weight"
         mappings["model.norm.weight"] = "model.norm.weight"
 
         for layer_id in range(len(self.model.layers)):
