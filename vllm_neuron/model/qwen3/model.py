@@ -1011,9 +1011,9 @@ class Qwen3ForCausalLM(nn.Module):
 
         # Embedding and LM head
         mappings["model.embed_tokens.weight"] = "model.embed_tokens.weight"
-        # <-- MODEL-SPECIFIC: the 32B ships a separate lm_head; the smaller
-        # dense checkpoints (0.6B/1.7B/4B) tie it to the embedding. Same
-        # decision Qwen3.5 makes, so it is made in one place.
+        # <-- MODEL-SPECIFIC: the 32B is untied; the smaller dense checkpoints
+        # set tie_word_embeddings, and some of them omit lm_head.weight
+        # entirely. Same decision Qwen3.5 makes, so it is made in one place.
         mappings["lm_head.weight"] = tied_lm_head_source(
             self.config.tie_word_embeddings, "model.embed_tokens.weight"
         )

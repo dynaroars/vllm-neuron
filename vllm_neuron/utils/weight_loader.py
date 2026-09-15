@@ -922,11 +922,16 @@ def tied_lm_head_source(
 ) -> str:
     """Return the checkpoint key that ``lm_head.weight`` should load from.
 
-    A tied checkpoint ships no lm_head tensor at all: the output projection
-    *is* the embedding (Qwen3 0.6B/1.7B/4B and Qwen3.5-0.8B are tied;
-    Qwen3-32B and Qwen3.8-27B are not). Loading the model's weights is not
-    strict, so mapping the absent key leaves lm_head at whatever it was
-    initialized to -- the model then runs and emits noise.
+    When a tied checkpoint ships no lm_head tensor, the output projection *is*
+    the embedding, and mapping ``lm_head.weight`` to the absent key makes
+    ``load_sharded_pipelined`` raise "Checkpoint key(s) not found for parameter
+    'lm_head.weight'" -- the model refuses to load rather than loading wrongly.
+
+    Whether the tensor is actually absent varies per checkpoint, not just per
+    tie flag: Qwen3.5-0.8B sets ``tie_word_embeddings`` and omits the key,
+    while Qwen3-0.6B sets it and still ships ``lm_head.weight`` (bit-identical
+    to the embedding, so either source loads the same values). Keying off the
+    flag handles both.
 
     This reads the embedding's values into a separate lm_head parameter rather
     than aliasing the two, which is where the Neuron backend departs from
