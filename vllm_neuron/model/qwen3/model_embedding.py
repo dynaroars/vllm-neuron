@@ -129,6 +129,15 @@ class Qwen3ForEmbedding(nn.Module):
                 raise KeyError(f"KV cache for layer {layer_name} not initialized")
             layer.self_attn.k_cache = kv_caches[layer_name][0]
             layer.self_attn.v_cache = kv_caches[layer_name][1]
+            # Same packed-FP8 refusal as the generative model: Qwen3 attention
+            # cannot read a swizzled 5-D K cache, so say so instead of
+            # misinterpreting it (see Qwen3ForCausalLM.bind_kv_cache).
+            if layer.self_attn.k_cache.dim() == layer.self_attn.v_cache.dim() + 1:
+                raise NotImplementedError(
+                    f"{layer_name}: a packed FP8 K cache was allocated "
+                    "(fp8_packed_kv=True) but Qwen3 attention does not support "
+                    "packed FP8 KV. Unset fp8_packed_kv."
+                )
 
     # ── Weight Loading ────────────────────────────────────────────────────
 

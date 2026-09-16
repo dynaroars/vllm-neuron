@@ -448,6 +448,7 @@ class NeuronPlatform(Platform):
 
         cls._normalize_deepseek_v4_hf_config(model_config)
         cls._validate_deepseek_v4_unsupported_features(vllm_config)
+        cls._validate_qwen3_unsupported_features(vllm_config)
         cls._configure_deepseek_v4_dense_csa_bound(model_config)
 
         # Frontend multimodal patchify runs under vLLM's
@@ -628,6 +629,45 @@ class NeuronPlatform(Platform):
                         f"mm_processor_kwargs) or increase "
                         f"num_vision_tokens_buckets in vision_neuron_config."
                     )
+
+    @classmethod
+    def _validate_qwen3_unsupported_features(cls, vllm_config: "VllmConfig") -> None:
+        """Reject parallelism modes the Qwen3 dense model does not implement.
+
+        Llama implements component data parallelism and decode context
+        parallelism; Qwen3 shards across the tensor-parallel group only. Both
+        knobs are otherwise model-agnostic, so without this the model builds
+        TP-only weights and then reads DP-gathered batches, or reads a cache
+        holding 1/dcp_size of the tokens -- wrong tokens, no error.
+        """
+        model_config = vllm_config.model_config
+        hf_config = getattr(model_config, "hf_config", None)
+        if getattr(hf_config, "model_type", None) != "qwen3":
+            return
+
+        neuron_config = vllm_config.additional_config.get("neuron_config", {})
+        for field in (
+            "attention_dp_size",
+            "embedding_dp_size",
+            "lm_head_dp_size",
+            "mlp_dp_size",
+        ):
+            value = neuron_config.get(field, 1)
+            if value != 1:
+                raise NotImplementedError(
+                    f"Qwen3 does not implement component data parallelism: "
+                    f"{field}={value}. Leave {field} at 1."
+                )
+
+        dcp_size = getattr(
+            vllm_config.parallel_config, "decode_context_parallel_size", 1
+        )
+        if dcp_size and dcp_size > 1:
+            raise NotImplementedError(
+                "Qwen3 does not implement decode context parallelism: its "
+                f"attention reads an unsharded KV cache. Got "
+                f"decode_context_parallel_size={dcp_size}; set it to 1."
+            )
 
     @classmethod
     def _validate_deepseek_v4_unsupported_features(cls, vllm_config: "VllmConfig") -> None:

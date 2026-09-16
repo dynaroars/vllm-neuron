@@ -7,11 +7,14 @@ ModelRunnerOutput with proper request tracking, output reordering, and persisten
 state management.
 """
 
+import dataclasses
+import heapq
 import logging
 import math
 import os
 import threading
 import time
+from collections.abc import Iterable, Sequence
 from copy import copy, deepcopy
 from pathlib import Path
 from typing import Any, NamedTuple, cast
@@ -48,6 +51,7 @@ from vllm.v1.outputs import (
     SamplerOutput,
     make_empty_encoder_model_runner_output,
 )
+from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 from vllm.v1.utils import record_function_or_nullcontext
@@ -107,16 +111,63 @@ NULL_BLOCK_ID = 0
 PAD_SLOT_ID = -1
 
 
+def _pin_sampler_to_host(sampler: Sampler) -> Sampler:
+    """Make vLLM's top-k/top-p filtering run on the host.
+
+    ``apply_top_k_top_p`` dispatches on the *platform*, not on where the
+    tensors actually are. The Neuron platform is not "cpu", so for any batch
+    of eight or more rows vLLM reaches for its Triton kernel and dies with
+    ``num_compute_units is not implemented for the current platform`` -- even
+    though the logits it is handed are ordinary CPU tensors, because this
+    backend samples on the host. Under eight rows it silently takes a
+    different code path, so the failure only appears once the batch fills up.
+
+    Pin the host implementation instead, with ``allow_cpu_sync`` since a
+    host-side sync costs nothing here. Semantics are vLLM's own: this only
+    removes the accelerator dispatch.
+    """
+    from vllm.v1.sample.ops.topk_topp_sampler import (
+        apply_top_k_top_p_pytorch,
+        random_sample,
+    )
+
+    topk_topp = sampler.topk_topp_sampler
+
+    def forward_host(logits, generators, k, p):
+        logits = apply_top_k_top_p_pytorch(logits, k, p, allow_cpu_sync=True)
+        logits_to_return = None
+        if topk_topp.logprobs_mode == "processed_logits":
+            logits_to_return = logits
+        elif topk_topp.logprobs_mode == "processed_logprobs":
+            logits_to_return = logits.log_softmax(dim=-1, dtype=torch.float32)
+        probs = logits.softmax(dim=-1, dtype=torch.float32)
+        return (
+            random_sample(probs, generators, topk_topp.use_fp64_gumbel),
+            logits_to_return,
+        )
+
+    topk_topp.forward = forward_host
+    return sampler
+
+
 class _CompactKVBlockMapper:
     """Stable scheduler-block to compact physical-block mapping for one group.
 
     The scheduler owns a common, potentially much larger block-ID space. A
     hybrid cache group can address only ``max_live_blocks`` of those IDs at
-    once. Keep IDs stable for as long as they occur in the input batch and
-    recycle their compact slots only after they disappear. Block zero remains
-    the reserved/null page in both spaces.
+    once. Mappings are keyed by scheduler block ID and stay put for as long as
+    some live request *owns* that block; only then is the compact slot
+    recycled. Block zero remains the reserved/null page in both spaces.
 
-    Prefix caching retains blocks after they leave the input batch, so this
+    Ownership is deliberately *not* derived from the current input batch: the
+    runner drops temporarily unscheduled requests from the persistent batch
+    while their caches stay live, so releasing on batch disappearance would
+    recycle a paused request's pages under it (see
+    ``_CompactKVBlockOwnership``). ``sync()`` therefore takes the full set of
+    owned blocks, and the ``remap_*`` methods are pure lookups that never
+    mutate the mapping.
+
+    Prefix caching retains blocks that no request reports owning, so this
     mapper is intentionally used only when prefix caching is disabled.
     """
 
@@ -124,51 +175,247 @@ class _CompactKVBlockMapper:
         self.capacity = max_live_blocks + 1
         self.scheduler_num_blocks = scheduler_num_blocks
         self._global_to_local: dict[int, int] = {}
+        # Min-heap so the lowest free compact slot is always taken first: the
+        # assignment order must be identical on every rank.
+        self._free_slots: list[int] = list(range(1, self.capacity))
+        heapq.heapify(self._free_slots)
+        # Dense scheduler-ID -> compact-ID lookup, kept in step with
+        # ``_global_to_local`` so remapping is a vectorized gather.
+        self._lookup = np.zeros(max(scheduler_num_blocks, 1), dtype=np.int64)
 
-    def sync(self, block_table: torch.Tensor) -> None:
-        active = {
-            int(block_id)
-            for block_id in block_table.reshape(-1).tolist()
-            if int(block_id) != NULL_BLOCK_ID
-        }
-        for block_id in tuple(self._global_to_local):
-            if block_id not in active:
-                del self._global_to_local[block_id]
+    @property
+    def mapping(self) -> dict[int, int]:
+        """Read-only copy of the live scheduler-ID -> compact-ID mapping."""
+        return dict(self._global_to_local)
 
-        used = set(self._global_to_local.values())
-        free = iter(sorted(set(range(1, self.capacity)) - used))
-        for block_id in sorted(active - set(self._global_to_local)):
+    def local_block_id(self, block_id: int) -> int:
+        """Compact page currently backing ``block_id`` (0 when unmapped)."""
+        return self._global_to_local.get(int(block_id), NULL_BLOCK_ID)
+
+    def sync(self, owned_blocks: Iterable[int]) -> None:
+        """Retain every owned block's page, recycle only unowned pages.
+
+        Args:
+            owned_blocks: Every scheduler block ID owned by a live request in
+                this cache group, including requests that are temporarily not
+                in the input batch.
+        """
+        live: set[int] = set()
+        for owned_id in owned_blocks:
+            block_id = int(owned_id)
+            if block_id == NULL_BLOCK_ID:
+                continue
             if not 0 < block_id < self.scheduler_num_blocks:
                 raise ValueError(f"scheduler block ID {block_id} is out of range")
-            try:
-                self._global_to_local[block_id] = next(free)
-            except StopIteration as exc:
+            live.add(block_id)
+
+        for block_id in tuple(self._global_to_local):
+            if block_id not in live:
+                heapq.heappush(self._free_slots, self._global_to_local.pop(block_id))
+                self._lookup[block_id] = NULL_BLOCK_ID
+
+        # Sorted so a given live set always produces the same assignment,
+        # independent of dict iteration order, on every rank.
+        for block_id in sorted(live - self._global_to_local.keys()):
+            if not self._free_slots:
                 raise RuntimeError(
-                    f"compact KV cache needs {len(active)} live blocks but has "
+                    f"compact KV cache needs {len(live)} live blocks but has "
                     f"capacity for {self.capacity - 1}"
-                ) from exc
+                )
+            local_id = heapq.heappop(self._free_slots)
+            self._global_to_local[block_id] = local_id
+            self._lookup[block_id] = local_id
 
-    def remap_block_table(self, block_table: torch.Tensor) -> torch.Tensor:
-        self.sync(block_table)
-        result = torch.zeros_like(block_table)
-        for global_id, local_id in self._global_to_local.items():
-            result = torch.where(
-                block_table == global_id,
-                torch.full_like(result, local_id),
-                result,
-            )
-        return result
+    def _gather(self, block_ids: np.ndarray) -> np.ndarray:
+        """Look up compact pages, mapping unknown/out-of-range IDs to null."""
+        valid = (block_ids > NULL_BLOCK_ID) & (block_ids < self.scheduler_num_blocks)
+        out = np.zeros_like(block_ids)
+        out[valid] = self._lookup[block_ids[valid]]
+        return out
 
-    def remap_slot_mapping(self, slots: np.ndarray, block_size: int) -> np.ndarray:
+    def remap_block_table(
+        self,
+        block_table: torch.Tensor,
+        live_row_lengths: Sequence[int] | None = None,
+    ) -> torch.Tensor:
+        """Rewrite a scheduler block table into compact pages.
+
+        Pure lookup: the mapping must already have been ``sync()``ed for this
+        step. Stale entries left behind in padded or shrunken rows resolve to
+        the reserved null page and never define ownership.
+
+        Args:
+            block_table: CPU int tensor ``[num_reqs_padded, max_blocks]``.
+            live_row_lengths: Owned block count per row, for the leading rows
+                that hold live requests. Nonzero IDs inside that region must
+                be mapped; anything unmapped there is a lifecycle bug and is
+                rejected rather than silently redirected to the null page.
+        """
+        source = block_table.numpy()
+        remapped = self._gather(source)
+        if live_row_lengths is not None:
+            for row, length in enumerate(live_row_lengths):
+                if length <= 0 or row >= source.shape[0]:
+                    continue
+                width = min(int(length), source.shape[1])
+                live = source[row, :width]
+                unmapped = live[(live != NULL_BLOCK_ID) & (remapped[row, :width] == 0)]
+                if unmapped.size:
+                    raise ValueError(
+                        "compact KV cache has no page for live scheduler "
+                        f"block(s) {sorted(set(unmapped.tolist()))} in batch row "
+                        f"{row}; block ownership and the block table disagree"
+                    )
+        return torch.from_numpy(remapped.astype(source.dtype, copy=False))
+
+    def remap_slot_mapping(
+        self,
+        slots: np.ndarray,
+        block_size: int,
+        num_valid_tokens: int | None = None,
+    ) -> np.ndarray:
+        """Rewrite scheduler slot indices into compact-page slot indices.
+
+        Pure lookup, as ``remap_block_table``. Padding slots keep pointing at
+        the reserved null page.
+
+        Args:
+            slots: Scheduler slot indices (``block_id * block_size + offset``).
+            block_size: Tokens per block for this group.
+            num_valid_tokens: Length of the leading region that holds real
+                scheduled tokens. Nonzero blocks there must be mapped; entries
+                past it are stale padding and are not validated.
+        """
         block_ids = slots // block_size
         offsets = slots % block_size
-        lookup = np.zeros(self.scheduler_num_blocks, dtype=slots.dtype)
-        for global_id, local_id in self._global_to_local.items():
-            lookup[global_id] = local_id
-        valid = (block_ids > 0) & (block_ids < self.scheduler_num_blocks)
+        local_ids = self._gather(block_ids)
+        if num_valid_tokens:
+            end = min(int(num_valid_tokens), block_ids.shape[0])
+            live_blocks = block_ids[:end]
+            unmapped = live_blocks[
+                (live_blocks != NULL_BLOCK_ID) & (local_ids[:end] == NULL_BLOCK_ID)
+            ]
+            if unmapped.size:
+                raise ValueError(
+                    "compact KV cache has no page for live scheduler block(s) "
+                    f"{sorted(set(unmapped.tolist()))} in the slot mapping; "
+                    "block ownership and the slot mapping disagree"
+                )
         remapped = np.zeros_like(slots)
-        remapped[valid] = lookup[block_ids[valid]] * block_size + offsets[valid]
+        mapped = local_ids != NULL_BLOCK_ID
+        remapped[mapped] = local_ids[mapped] * block_size + offsets[mapped]
         return remapped
+
+
+class _CompactKVBlockOwnership:
+    """Per-request, per-group scheduler-block ownership for the compact cache.
+
+    Ownership follows the *request* lifetime, not input-batch membership: a
+    request the scheduler temporarily does not schedule is dropped from the
+    persistent batch while its KV cache stays live and must keep its pages.
+
+    Lifetimes are driven from scheduler output; the blocks themselves are
+    taken from the runner's own per-request state, which upstream
+    ``_update_states`` already maintains (appending new blocks, replacing on
+    resumption) and which the input-batch block table is built from. One
+    source of truth, so ownership cannot drift from the table it has to agree
+    with.
+
+    * ``release``  -- completion or cancellation ends the lifetime; a
+      resubmission of the same ID is registered afterwards as a new one.
+    * ``preempt``  -- the scheduler took the blocks back, so they must be
+      recyclable even though the runner keeps the cached state (whose block
+      IDs are now stale) for the eventual resumption.
+    * ``resume``   -- that resumption arrived; its state is authoritative
+      again.
+    * ``refresh``  -- adopt every live, non-preempted request's current
+      blocks and drop everything else.
+    """
+
+    def __init__(self, num_groups: int) -> None:
+        self.num_groups = num_groups
+        self._owned: dict[str, list[set[int]]] = {}
+        self._preempted: set[str] = set()
+
+    def release(self, req_id: str) -> None:
+        """End the lifetime; the request's pages become recyclable."""
+        self._owned.pop(req_id, None)
+        self._preempted.discard(req_id)
+
+    def preempt(self, req_id: str) -> None:
+        """Release now, and keep ignoring this request until it resumes."""
+        self._owned.pop(req_id, None)
+        self._preempted.add(req_id)
+
+    def resume(self, req_id: str) -> None:
+        """The request was rescheduled, so its state is authoritative again."""
+        self._preempted.discard(req_id)
+
+    def refresh(self, block_ids_by_req: dict[str, Sequence[Sequence[int]]]) -> None:
+        """Adopt the current allocation of every live request.
+
+        Args:
+            block_ids_by_req: Per-request, per-group scheduler block IDs for
+                every request the runner still caches. Requests absent here
+                have no cached state left and lose their pages; requests
+                marked preempted are skipped until they resume.
+        """
+        self._owned = {
+            req_id: [
+                {int(b) for b in group_blocks if int(b) != NULL_BLOCK_ID}
+                for group_blocks in self._per_group(block_ids)
+            ]
+            for req_id, block_ids in block_ids_by_req.items()
+            if req_id not in self._preempted
+        }
+        self._preempted &= block_ids_by_req.keys()
+
+    def clear(self) -> None:
+        self._owned.clear()
+        self._preempted.clear()
+
+    def live_blocks(self, group_id: int) -> set[int]:
+        """Every scheduler block owned by a live request in this group."""
+        live: set[int] = set()
+        for owned in self._owned.values():
+            live |= owned[group_id]
+        return live
+
+    def block_count(self, req_id: str, group_id: int) -> int:
+        owned = self._owned.get(req_id)
+        return 0 if owned is None else len(owned[group_id])
+
+    def snapshot(self) -> dict[str, list[set[int]]]:
+        """Debug view: request ID -> owned scheduler blocks per group."""
+        return {
+            req_id: [set(group_blocks) for group_blocks in owned]
+            for req_id, owned in self._owned.items()
+        }
+
+    def _per_group(self, block_ids: Sequence[Sequence[int]]) -> list[Sequence[int]]:
+        if len(block_ids) != self.num_groups:
+            raise ValueError(
+                f"expected block IDs for {self.num_groups} KV cache group(s), "
+                f"got {len(block_ids)}"
+            )
+        return list(block_ids)
+
+
+# Every device-resident tensor field of vLLM's SamplingMetadata. The CPU
+# sampler reads all of them, so each one has to follow the logits to the host.
+# Pinned by test_sampling_metadata_device.py: if an upstream bump adds a tensor
+# field that is missing here, that test fails rather than the server dying on
+# the first request that happens to use it.
+_SAMPLING_METADATA_TENSOR_FIELDS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "prompt_token_ids",
+    "frequency_penalties",
+    "presence_penalties",
+    "repetition_penalties",
+    "allowed_token_ids_mask",
+)
 
 
 def _remap_null_block_to_sentinel(block_table: torch.Tensor) -> torch.Tensor:
@@ -834,6 +1081,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # InputBatch is initialized in initialize_kv_cache once KV cache groups are known
         self.input_batch = None
         self._compact_kv_block_mappers: list[_CompactKVBlockMapper] | None = None
+        self._compact_kv_ownership: _CompactKVBlockOwnership | None = None
+        # Per-request RNGs for host-side sampling, keyed by request ID. See
+        # _generators_on: a generator cannot be moved between devices, and
+        # rebuilding one per step would repeat the same token forever.
+        self._sampling_generators: dict[str, torch.Generator] = {}
         self._kv_snapshot_enabled: bool = False
         self._block_table_snapshot: list[torch.Tensor] | None = None
         self._encoder_cache_snapshot_enabled: bool = False
@@ -908,6 +1160,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             vllm_config.model_config, "logprobs_mode", "raw_logprobs"
         )
         self.sampler = Sampler(logprobs_mode=logprobs_mode)
+        if not self.on_device_sampling:
+            # This sampler is handed CPU logits, so its top-k/top-p filtering
+            # must not dispatch to an accelerator kernel. See
+            # _pin_sampler_to_host.
+            _pin_sampler_to_host(self.sampler)
 
         # Cache numpy arange for efficient tensor operations
         self.arange_np = np.arange(
@@ -2330,6 +2587,72 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         return prev_sampled
 
+    def _update_compact_kv_ownership(self, scheduler_output: "SchedulerOutput") -> None:
+        """Track compact-cache block ownership over request lifetimes.
+
+        The persistent input batch is not a lifetime: ``_update_states``
+        deliberately drops requests the scheduler did not schedule this step
+        (temporarily unscheduled or preempted) while their KV caches stay
+        live. Deriving the compact cache's live set from the batch would
+        therefore recycle a paused decode request's physical pages into the
+        next prefill and corrupt it. Lifetimes are instead driven by scheduler
+        output, and each live request's blocks are read from the cached state
+        that the input-batch block table is itself built from.
+
+        Must be called after ``_update_states`` and before block tables or
+        slot mappings are built, on every pipeline stage, so all ranks derive
+        the same mapping.
+        """
+        ownership = self._compact_kv_ownership
+        if ownership is None:
+            return
+
+        # Completion or cancellation ends the lifetime. A resubmitted request
+        # ID is re-adopted by the refresh below, so the two lifetimes stay
+        # separate.
+        for req_id in scheduler_output.finished_req_ids:
+            ownership.release(req_id)
+
+        # Explicit preemption returns the blocks to the scheduler's pool. The
+        # runner keeps the cached state for the eventual resumption, but its
+        # block IDs are stale from here until then.
+        for req_id in getattr(scheduler_output, "preempted_req_ids", None) or ():
+            ownership.preempt(req_id)
+
+        for req_id in scheduler_output.scheduled_cached_reqs.resumed_req_ids:
+            ownership.resume(req_id)
+
+        # Every request the runner still caches owns exactly the blocks its
+        # cached state reports -- the same blocks the input-batch block table
+        # is built from. An abort that never reported a finished ID simply
+        # stops appearing here and loses its pages.
+        ownership.refresh(
+            {req_id: state.block_ids for req_id, state in self.requests.items()}
+        )
+
+    def _sync_compact_kv_mappers(self) -> None:
+        """Point every owned scheduler block at a stable compact page.
+
+        Pages are recycled only for blocks no live request owns any more, so a
+        request's physical page identity is preserved for its whole lifetime,
+        including while it sits out of the input batch.
+        """
+        if self._compact_kv_block_mappers is None:
+            return
+        assert self._compact_kv_ownership is not None
+        for group_id, mapper in enumerate(self._compact_kv_block_mappers):
+            mapper.sync(self._compact_kv_ownership.live_blocks(group_id))
+
+    def _compact_live_row_lengths(self, group_id: int) -> np.ndarray:
+        """Owned block count per live batch row, for remap validation.
+
+        Rows past ``num_reqs`` are batch padding and rows past a request's own
+        block count hold stale IDs from a previous occupant; neither may
+        define ownership, so both are excluded here.
+        """
+        block_table = self.input_batch.block_table.block_tables[group_id]
+        return block_table.num_blocks_per_row[: self.input_batch.num_reqs]
+
     def _save_block_table_to_device(self) -> None:
         """
         To avoid data dependencies that block async execution, we should store the
@@ -2342,7 +2665,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             if self._compact_kv_block_mappers is not None:
                 block_table_cpu = self._compact_kv_block_mappers[
                     group_id
-                ].remap_block_table(block_table_cpu)
+                ].remap_block_table(
+                    block_table_cpu,
+                    live_row_lengths=self._compact_live_row_lengths(group_id),
+                )
             block_table.block_table.gpu = _remap_null_block_to_sentinel(
                 block_table_cpu.to(self.device)
             )
@@ -2354,10 +2680,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 for bt in self.input_batch.block_table.block_tables
             ]
 
-    def _save_slot_mapping_to_device(self) -> None:
+    def _save_slot_mapping_to_device(self, num_valid_tokens: int | None = None) -> None:
         """
         To avoid data dependencies that block async execution, we should store the
         full slot mapping tensor on device instead of updating it in place with commit_slot_mapping
+
+        Args:
+            num_valid_tokens: Leading slot-mapping entries that hold real
+                (or intentionally null-padded) scheduled tokens. Used to check
+                compact-cache ownership without tripping over stale entries
+                left past the end of the step's token region.
         """
         for group_id, block_table in enumerate(
             self.input_batch.block_table.block_tables
@@ -2365,7 +2697,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             if self._compact_kv_block_mappers is not None:
                 slot_mapping = torch.from_numpy(
                     self._compact_kv_block_mappers[group_id].remap_slot_mapping(
-                        block_table.slot_mapping.np, block_table.block_size
+                        block_table.slot_mapping.np,
+                        block_table.block_size,
+                        num_valid_tokens=num_valid_tokens,
                     )
                 )
             else:
@@ -2803,6 +3137,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 padded_num_reqs,
             )
 
+        # Assign compact physical pages before anything reads a block table or
+        # slot mapping. Idempotent, so the async re-prep of the same step gets
+        # the same pages.
+        self._sync_compact_kv_mappers()
+
         # OPTIMIZATION: Start copying the block table to neuron first.
         # This way, we can overlap the copy with the following CPU operations.
         self._save_block_table_to_device()
@@ -2923,6 +3262,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             padded_req_indices = req_indices
             slot_positions = positions_np
 
+        # Slot-mapping buffers are sized by max_num_batched_tokens and keep
+        # stale entries past this step's tokens; only this prefix is fresh.
+        slot_mapping_num_valid = len(slot_positions)
         for block_table in self.input_batch.block_table.block_tables:
             # Hybrid KV manager scales block_size per KV group. We need
             # to always use an interleave size equal to block_size
@@ -2980,14 +3322,21 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
 
         # Apply decode batch padding to slot_mapping if needed
+        pre_pad_num_scheduled_tokens_padded = total_num_scheduled_tokens_padded
         total_num_scheduled_tokens_padded = self._apply_decode_slot_mapping_padding(
             num_reqs,
             padded_num_reqs,
             total_num_scheduled_tokens_padded,
             max_num_scheduled_tokens_padded,
         )
+        if total_num_scheduled_tokens_padded != pre_pad_num_scheduled_tokens_padded:
+            # Decode padding wrote null-block slots up to the bucket size, so
+            # the freshly written prefix extends that far.
+            slot_mapping_num_valid = max(
+                slot_mapping_num_valid, total_num_scheduled_tokens_padded
+            )
 
-        self._save_slot_mapping_to_device()
+        self._save_slot_mapping_to_device(num_valid_tokens=slot_mapping_num_valid)
 
         # Compute cached_seq_len for segmented prefill
         cached_seq_len = self._compute_cached_seq_len()
@@ -5576,6 +5925,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # Update cached states (includes sequence ID management)
         with record_function_or_nullcontext("neuron_model_runner: update_states"):
             self._update_states(scheduler_output)
+
+        # Compact KV cache block ownership follows request lifetimes, not the
+        # persistent batch that _update_states just rebuilt. Must run on every
+        # pipeline stage, before block tables and slot mappings are prepared.
+        self._update_compact_kv_ownership(scheduler_output)
 
         # Register new requests for tensor replacement prompt matching.
         self._register_requests_for_replacement(scheduler_output)
@@ -8292,6 +8646,99 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             row if include else None for row, include in zip(cpu_rows, finished_mask)
         ]
 
+    def _logits_for_host_sampler(self, logits: torch.Tensor) -> torch.Tensor:
+        """Drop batch-padding rows before host-side sampling.
+
+        Decode logits are padded out to the ``num_seqs`` bucket, while
+        ``sampling_metadata`` only ever covers the real requests. vLLM's
+        sampler requires the two to agree -- its top-k/top-p path asserts
+        ``k.shape[0] == logits.shape[0]`` -- so the padding rows have to go.
+
+        Greedy sampling hides this as well: ``argmax`` is per-row and happily
+        produces a junk token for each padding row, which the caller then
+        ignores because it indexes sampled tokens by request. Only the
+        top-k/top-p path compares the two shapes.
+        """
+        num_reqs = self.input_batch.num_reqs
+        if logits.dim() > 1 and logits.shape[0] > num_reqs:
+            return logits[:num_reqs]
+        return logits
+
+    def _sampling_metadata_on(
+        self, sampling_metadata: SamplingMetadata, device: torch.device
+    ) -> SamplingMetadata:
+        """Return sampling metadata whose tensors live on ``device``.
+
+        ``InputBatch`` is built with the Neuron device, so it builds
+        ``temperature``/``top_p``/``top_k`` and the penalty tensors there. With
+        on-device sampling disabled the logits come back to the host and vLLM's
+        CPU ``Sampler`` runs, so those tensors meet CPU logits and torch raises
+        "Expected all tensors to be on the same device". It is invisible to
+        every greedy test because the sampler skips temperature, top-p/top-k
+        and penalties entirely when the batch is all-greedy: the first request
+        with ``temperature > 0`` -- the OpenAI default, so a request that
+        merely omits the field -- is the one that hits it.
+
+        Returns the argument unchanged when nothing has to move, so the greedy
+        path keeps its current cost.
+        """
+        moved = {
+            name: value.to(device)
+            for name in _SAMPLING_METADATA_TENSOR_FIELDS
+            if isinstance(value := getattr(sampling_metadata, name, None), torch.Tensor)
+            and value.device != device
+        }
+        generators = self._generators_on(sampling_metadata.generators, device)
+        if generators is not sampling_metadata.generators:
+            moved["generators"] = generators
+        if not moved:
+            return sampling_metadata
+        return dataclasses.replace(sampling_metadata, **moved)
+
+    def _generators_on(
+        self, generators: dict[int, torch.Generator], device: torch.device
+    ) -> dict[int, torch.Generator]:
+        """Per-request RNGs on ``device``, seeded as the request asked.
+
+        A ``torch.Generator`` cannot be moved, so a seeded request needs a
+        second one on the sampling device. They are cached per request rather
+        than rebuilt per step: a fresh generator would restart the sequence
+        every step and silently repeat tokens.
+        """
+        if not generators or all(g.device == device for g in generators.values()):
+            return generators
+
+        req_ids = self.input_batch.req_ids
+        rebuilt: dict[int, torch.Generator] = {}
+        for index, generator in generators.items():
+            if generator.device == device:
+                rebuilt[index] = generator
+                continue
+            req_id = req_ids[index] if index < len(req_ids) else None
+            cached = self._sampling_generators.get(req_id)
+            if cached is None:
+                seed = None
+                req_state = self.requests.get(req_id)
+                if req_state is not None and req_state.sampling_params is not None:
+                    seed = req_state.sampling_params.seed
+                if seed is None:
+                    raise ValueError(
+                        f"request {req_id} has a seeded generator on "
+                        f"{generator.device} but no seed in its sampling "
+                        "params, so it cannot be reproduced on "
+                        f"{device} for host-side sampling"
+                    )
+                cached = torch.Generator(device=device)
+                cached.manual_seed(seed)
+                self._sampling_generators[req_id] = cached
+            rebuilt[index] = cached
+
+        # Drop the generators of requests the runner no longer caches.
+        for req_id in tuple(self._sampling_generators):
+            if req_id not in self.requests:
+                del self._sampling_generators[req_id]
+        return rebuilt
+
     def _sample(
         self,
         model_output_tensor: torch.Tensor,
@@ -8324,9 +8771,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if spec_decode_metadata is None:
             if not self.on_device_sampling:
                 logger.info("Using vLLM Sampler")
+                logits = self._logits_for_host_sampler(model_output_tensor)
                 sampler_output = self.sampler(
-                    logits=model_output_tensor,
-                    sampling_metadata=sampling_metadata,
+                    logits=logits,
+                    sampling_metadata=self._sampling_metadata_on(
+                        sampling_metadata, logits.device
+                    ),
                 )
             else:
                 output_token_ids = [[x] for x in model_output_tensor.tolist()]
@@ -8336,10 +8786,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     self._on_device_logits is not None
                     and (sampling_metadata.max_num_logprobs or 0) > 0
                 ):
-                    logits_cpu = self._on_device_logits.to("cpu")
+                    logits_cpu = self._logits_for_host_sampler(
+                        self._on_device_logits.to("cpu")
+                    )
                     logprobs_output = self.sampler(
                         logits=logits_cpu,
-                        sampling_metadata=sampling_metadata,
+                        sampling_metadata=self._sampling_metadata_on(
+                            sampling_metadata, logits_cpu.device
+                        ),
                     )
                     logprobs = logprobs_output.logprobs_tensors
                 sampler_output = SamplerOutput(output_token_ids, logprobs)
@@ -8368,6 +8822,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             bonus_logits = model_output_tensor[
                 spec_decode_metadata.bonus_logits_indices.cpu()
             ]
+            sampling_metadata = self._sampling_metadata_on(
+                sampling_metadata, bonus_logits.device
+            )
             sampler_output = self.sampler(
                 logits=bonus_logits,
                 sampling_metadata=sampling_metadata,
@@ -8826,6 +9283,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 _CompactKVBlockMapper(blocks - 1, kv_cache_config.num_blocks)
                 for blocks in compact_blocks
             ]
+            # Block ownership is tracked per request, independently of input
+            # batch membership, so temporarily unscheduled requests keep their
+            # physical pages. See _CompactKVBlockOwnership.
+            self._compact_kv_ownership = _CompactKVBlockOwnership(
+                len(kv_cache_config.kv_cache_groups)
+            )
             layer_compact_bytes = {
                 layer_name: group.kv_cache_spec.page_size_bytes * compact_blocks[i]
                 for i, group in enumerate(kv_cache_config.kv_cache_groups)
@@ -8841,6 +9304,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
         else:
             self._compact_kv_block_mappers = None
+            self._compact_kv_ownership = None
             layer_compact_bytes = {}
         for tensor in kv_cache_config.kv_cache_tensors:
             if isolate_shared_tensors:

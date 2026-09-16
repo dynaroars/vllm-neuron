@@ -915,3 +915,38 @@ def pad_to_shape(tensor: torch.Tensor, target_shape: tuple[int, ...]) -> torch.T
         pad.extend([0, target - actual])
 
     return torch.nn.functional.pad(tensor, pad)
+
+
+def tied_lm_head_source(
+    tie_word_embeddings: bool, embed_tokens_key: str, lm_head_key: str = "lm_head.weight"
+) -> str:
+    """Return the checkpoint key that ``lm_head.weight`` should load from.
+
+    When a tied checkpoint ships no lm_head tensor, the output projection *is*
+    the embedding, and mapping ``lm_head.weight`` to the absent key makes
+    ``load_sharded_pipelined`` raise "Checkpoint key(s) not found for parameter
+    'lm_head.weight'" -- the model refuses to load rather than loading wrongly.
+
+    Whether the tensor is actually absent varies per checkpoint, not just per
+    tie flag: Qwen3.5-0.8B sets ``tie_word_embeddings`` and omits the key,
+    while Qwen3-0.6B sets it and still ships ``lm_head.weight`` (bit-identical
+    to the embedding, so either source loads the same values). Keying off the
+    flag handles both.
+
+    This reads the embedding's values into a separate lm_head parameter rather
+    than aliasing the two, which is where the Neuron backend departs from
+    upstream vLLM (``self.lm_head = self.model.embed_tokens``). Keeping the
+    tensors independent is what the alias-output rewrite needs; sharing one is
+    what caused DeepSeek-V4's state clobbering. Both shard the vocabulary on
+    dim 0, so the per-rank slice is identical either way.
+
+    Args:
+        tie_word_embeddings: The checkpoint's ``tie_word_embeddings`` flag.
+        embed_tokens_key: Checkpoint key of the embedding, which varies by
+            model (a multimodal wrapper prefixes its text decoder).
+        lm_head_key: Checkpoint key of the untied head.
+
+    Returns:
+        The key to map ``lm_head.weight`` to.
+    """
+    return embed_tokens_key if tie_word_embeddings else lm_head_key
