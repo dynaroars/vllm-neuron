@@ -14,7 +14,6 @@ from torch import Tensor
 from torch.distributed import ProcessGroup
 from torch.distributed._functional_collectives import all_gather_tensor
 
-import nki.language as nl
 from nkilib.core.topk.rotational_topk import SupportedTopkMethods
 
 # The rotational kernel + its config factories are VENDORED into vllm-neuron
@@ -364,7 +363,14 @@ def _can_use_nki_topk(tensor: Tensor, k: int, dim: int) -> bool:
     n_rows = 1
     for d in tensor.shape[:-1]:
         n_rows *= d
-    nki_dtype = getattr(nl, torch_to_nki_dtype(tensor.dtype))
+    # Same helper the real run uses (_topk_nki), so the gate dry-runs the config
+    # factories on exactly the dtype the kernel will be built with. The old
+    # getattr(nl, torch_to_nki_dtype(...)) form was left behind when the
+    # torch_neuronx migration replaced that helper: the name was dropped from the
+    # imports but not from this call site, so this line raised NameError under
+    # Dynamo ("failed to find name `torch_to_nki_dtype` in frame's builtins")
+    # for every on-device-sampling top-k trace.
+    nki_dtype = map_torch_dtype_to_external(tensor.dtype)
     return _rotational_topk_config_compiles(n_rows, vocab_size, k, nki_dtype)
 
 
