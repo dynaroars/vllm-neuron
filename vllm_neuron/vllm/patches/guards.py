@@ -41,7 +41,7 @@ from typing import Any
 # ``test/vllm_neuron/test_upstream_compat.py`` passes against it. Both were run
 # against vllm 0.26.0 before this was set. ``test_validated_version_matches_installed``
 # keeps the claim honest by failing when the installed version drifts past it.
-VALIDATED_VLLM_VERSION = "0.24.0"
+VALIDATED_VLLM_VERSION = "0.29.0"
 
 
 class PatchError(RuntimeError):

@@ -41,6 +41,8 @@ No remaining documented divergence: every wrapper this pass touches now
 matches the real architecture exactly, not just approximates it.
 """
 
+from dataclasses import replace
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -86,6 +88,14 @@ def hf_config():
     )
 
 
+def _build_fp32_model(config):
+    # The CPU oracles compare the arithmetic with the FP32 HF reference.
+    device_config = replace(
+        dev.DeepseekV4ModelConfig.from_configs(config), torch_dtype=torch.float32
+    )
+    return dev.DeepseekV4ForCausalLM(device_config, config).eval()
+
+
 @pytest.fixture
 def real_and_dev():
     config = hf_config()
@@ -94,8 +104,7 @@ def real_and_dev():
     with torch.no_grad():
         for p in real.parameters():
             p.uniform_(-0.1, 0.1)
-    device_model = dev.DeepseekV4ForCausalLM.from_configs(config).eval()
-    return config, real, device_model
+    return config, real, _build_fp32_model(config)
 
 
 def test_hyperconnection_wrapper_matches_real_module(real_and_dev):
@@ -528,7 +537,7 @@ def test_attention_matches_real_module_through_paged_cache_io(real_and_dev):
             p.uniform_(-0.1, 0.1)
     real_attn = real.model.layers[0].self_attn
 
-    device_model = dev.DeepseekV4ForCausalLM.from_configs(sliding_config).eval()
+    device_model = _build_fp32_model(sliding_config)
     my_attn = device_model.model.layers[0].attention
     with torch.no_grad():
         my_attn.q_a_proj.weight.copy_(real_attn.q_a_proj.weight)
@@ -641,7 +650,7 @@ def test_attention_matches_real_module_after_swa_eviction_past_one_window(real_a
             p.uniform_(-0.1, 0.1)
     real_attn = real.model.layers[0].self_attn
 
-    device_model = dev.DeepseekV4ForCausalLM.from_configs(sliding_config).eval()
+    device_model = _build_fp32_model(sliding_config)
     my_attn = device_model.model.layers[0].attention
     with torch.no_grad():
         my_attn.q_a_proj.weight.copy_(real_attn.q_a_proj.weight)

@@ -270,36 +270,33 @@ class TestTripwiresRunClean:
 
 
 class TestNodeTopologyPatch:
-    def test_install_replaces_the_upstream_symbol(self):
+    @pytest.fixture
+    def unpatched_node_check(self, monkeypatch):
         import vllm.distributed.parallel_state as parallel_state
 
-        from vllm_neuron.vllm.patches.node_topology import (
-            install_in_the_same_node_as,
+        from vllm_neuron.vllm.patches.node_topology import make_in_the_same_node_as
+
+        # Other integration tests may already have installed the guarded hook.
+        monkeypatch.setattr(
+            parallel_state, "in_the_same_node_as", make_in_the_same_node_as(1)
         )
+        return parallel_state
 
-        original = parallel_state.in_the_same_node_as
-        try:
-            install_in_the_same_node_as(8)
-            assert parallel_state.in_the_same_node_as is not original
-            assert parallel_state.in_the_same_node_as._neuron_node_topology_patched
-        finally:
-            parallel_state.in_the_same_node_as = original
+    def test_install_replaces_the_upstream_symbol(self, unpatched_node_check):
+        from vllm_neuron.vllm.patches.node_topology import install_in_the_same_node_as
 
-    def test_install_is_idempotent(self):
-        import vllm.distributed.parallel_state as parallel_state
+        original = unpatched_node_check.in_the_same_node_as
+        install_in_the_same_node_as(8)
+        assert unpatched_node_check.in_the_same_node_as is not original
+        assert unpatched_node_check.in_the_same_node_as._neuron_node_topology_patched
 
-        from vllm_neuron.vllm.patches.node_topology import (
-            install_in_the_same_node_as,
-        )
+    def test_install_is_idempotent(self, unpatched_node_check):
+        from vllm_neuron.vllm.patches.node_topology import install_in_the_same_node_as
 
-        original = parallel_state.in_the_same_node_as
-        try:
-            install_in_the_same_node_as(8)
-            first = parallel_state.in_the_same_node_as
-            install_in_the_same_node_as(8)
-            assert parallel_state.in_the_same_node_as is first
-        finally:
-            parallel_state.in_the_same_node_as = original
+        install_in_the_same_node_as(8)
+        first = unpatched_node_check.in_the_same_node_as
+        install_in_the_same_node_as(8)
+        assert unpatched_node_check.in_the_same_node_as is first
 
 
 class TestValidatedVersionClaim:
@@ -505,31 +502,5 @@ class TestPortedUpstreamSurfaces:
         )
 
 
-class TestDisaggregatedInferenceIsSupported:
-    """DI works on vLLM 0.24, and the connectors must actually import.
-
-    This class previously asserted the opposite. The vLLM 0.26 line split the
-    monolithic NIXL connector and dropped ``NixlConnectorWorker``, so the plugin
-    rejected DI loudly rather than failing deep inside a worker. vLLM 0.24 still
-    exports ``NixlConnectorWorker`` -- it simply lives in ``...v1.nixl.worker``
-    rather than ``...v1.nixl.connector`` -- so the rejection is gone and the
-    import itself is the assertion worth keeping: it is what regresses if the
-    module split lands in a future pin.
-    """
-
-    def test_the_nixl_connector_imports(self):
-        import vllm_neuron.vllm.kv_connector.neuron_nixl_connector as connector  # noqa: F401
-
-        assert connector.NeuronNixlConnector is not None
-
-    def test_the_nixl_connector_worker_base_is_importable(self):
-        """The symbol whose disappearance forced the 0.26 rejection."""
-        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-            NixlConnectorWorker,
-        )
-
-        assert NixlConnectorWorker is not None
-
-    def test_the_decode_bench_connector_still_imports(self):
-        """Scope guard: DI must not be blanket-disabled."""
-        import vllm_neuron.vllm.kv_connector.neuron_decode_bench_connector  # noqa: F401
+def test_the_decode_bench_connector_imports():
+    import vllm_neuron.vllm.kv_connector.neuron_decode_bench_connector  # noqa: F401

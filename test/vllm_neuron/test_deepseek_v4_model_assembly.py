@@ -9,6 +9,8 @@ I/O for the SWA / compressed-MLA / compressor-carry cache groups. See
 design these tests exercise.
 """
 
+from dataclasses import replace
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -16,6 +18,7 @@ pytest.importorskip("transformers")
 
 from transformers import DeepseekV4Config
 
+from vllm_neuron.model.deepseek_v4.config import DeepseekV4ModelConfig
 from vllm_neuron.model.deepseek_v4.model import (
     DeepseekV4Attention,
     DeepseekV4ForCausalLM,
@@ -300,7 +303,11 @@ def test_batched_forward_is_chunk_invariant_against_single_shot():
     guaranteed bit-identical to a differently-shaped batched call.
     """
     torch.manual_seed(41)
-    model = DeepseekV4ForCausalLM.from_configs(hf_config()).eval()
+    config = hf_config()
+    model_config = replace(
+        DeepseekV4ModelConfig.from_configs(config), torch_dtype=torch.float32
+    )
+    model = DeepseekV4ForCausalLM(model_config, config).eval()
     specs = model.get_kv_spec().layers
     tokens = [1, 7, 3, 11, 2, 9, 4]
 

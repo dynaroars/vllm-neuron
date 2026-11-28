@@ -67,24 +67,34 @@ def _ensure_neuron_platform_resolved() -> None:
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _distributed():
-    """A one-rank gloo world: GPT-OSS reads its TP group at construction."""
-    import os
-
+def _distributed(tmp_path_factory):
+    """Provide the one-rank Gloo and Neuron groups used by the model."""
     import torch.distributed as dist
+    from vllm.distributed.parallel_state import destroy_distributed_environment
 
     from vllm_neuron.parallel.neuron_parallel_state import (
+        destroy_neuron_parallel_state,
         initialize_neuron_parallel_state,
+        is_initialized,
     )
 
     _ensure_neuron_platform_resolved()
-
-    if not dist.is_initialized():
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", "29577")
-        dist.init_process_group("gloo", rank=0, world_size=1)
-        initialize_neuron_parallel_state(tp_global_ranks=[0], local_rank=0)
-    yield
+    owns_world = not dist.is_initialized()
+    owns_neuron_groups = not is_initialized()
+    if owns_world:
+        rendezvous = tmp_path_factory.mktemp("gpt_oss_dist") / "rendezvous"
+        dist.init_process_group(
+            "gloo", init_method=rendezvous.as_uri(), rank=0, world_size=1
+        )
+    try:
+        if owns_neuron_groups:
+            initialize_neuron_parallel_state(tp_global_ranks=[0], local_rank=0)
+        yield
+    finally:
+        if owns_neuron_groups:
+            destroy_neuron_parallel_state()
+        if owns_world:
+            destroy_distributed_environment()
 
 
 @pytest.fixture(autouse=True)
