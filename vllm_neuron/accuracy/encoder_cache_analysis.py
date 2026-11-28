@@ -65,7 +65,7 @@ EncoderCacheComparisonResult = List[EncoderCacheMetrics]
 
 
 def extract_vllm_encoder_cache(llm: "LLM") -> Dict[str, torch.Tensor]:
-    """Extract encoder cache (vision embeddings) from vLLM.
+    """Extract the encoder cache (encoder embeddings) from vLLM.
 
     Calls get_encoder_cache() on rank 0 worker and deserializes the
     tensors. Returns only the entries from the most recent forward pass
@@ -91,8 +91,9 @@ def extract_vllm_encoder_cache(llm: "LLM") -> Dict[str, torch.Tensor]:
     if not results or not results[0]:
         return {}
 
-    # Encoder cache is replicated across TP ranks (vision encoder has no
-    # head sharding), so rank 0 has the complete output.
+    # Each TP rank holds the whole encoder output, because the cache stores
+    # the post-projector embedding, after the encoder's collectives. So rank 0
+    # has the complete output.
     rank0_data = results[0]
     cache = {}
     for mm_hash, data in rank0_data.items():

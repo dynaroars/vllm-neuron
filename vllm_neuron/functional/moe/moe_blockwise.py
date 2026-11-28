@@ -14,8 +14,6 @@ if TYPE_CHECKING:
     from vllm.distributed.parallel_state import GroupCoordinator
 from torch_neuronx.nki_hop import wrap_nki
 from vllm_neuron.utils.neuron_utils import can_run_kernel
-from vllm.distributed.parallel_state import get_world_group
-from vllm_neuron.parallel.neuron_parallel_state import rank_to_col
 
 find_nonzero_indices_jit = nki.jit()(find_nonzero_indices)
 indexed_flatten_jit = nki.jit()(indexed_flatten)
@@ -32,7 +30,6 @@ def build_blockwise_mapping(
     moe_group: "GroupCoordinator",
     tp_degree: int = 1,
     padding_mask: Optional[Tensor] = None,
-    rank: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """
     Build blockwise token-to-expert mapping for the kernel.
@@ -52,19 +49,14 @@ def build_blockwise_mapping(
               independently — no sharding collectives needed.
             Because the same group serves both roles, tp_degree must be passed
             separately to indicate which mode is active.
-        tp_degree: number of ranks that shard each expert's intermediate
-            dimension (tp_degree = world_size / ep_degree). When tp_degree > 1,
-            expert work is column-sharded across ranks and collectives
-            (all_gather, all_reduce) combine partial results. When tp_degree = 1
-            (full EP), each rank processes all its local experts independently
-            with no collectives. Defaults to 1.
+        tp_degree: the degree of intermediate-dimension sharding across ranks
+            for MoE expert computation. When tp_degree > 1 (TP without EP),
+            expert work is sharded across ranks and collectives (all_gather,
+            all_reduce) combine partial results. When tp_degree = 1 (EP enabled
+            or single rank), each rank processes all its local experts
+            independently with no collectives. Defaults to 1.
         padding_mask: [T,] boolean mask where True = real token, False = padding.
             If not specified, all tokens are treated as real.
-        rank: scalar tensor containing the global rank index, used to derive
-            the column shard position (rank % tp_degree) at runtime. Passing
-            rank as a tensor avoids baking it as a constant in the FX graph,
-            which would cause per-rank recompilation. If None, falls back to
-            moe_group.rank_in_group (static, causes unique graphs per rank).
 
     Returns:
         expert_affinities_masked: [T*E_local, 1] flattened affinities for kernel
@@ -138,7 +130,6 @@ def build_blockwise_mapping(
                 chunk_size=chunk_size,
                 f_len=f_len,
                 moe_group=moe_group,
-                rank=rank,
             )
         )
     else:
@@ -151,7 +142,6 @@ def build_blockwise_mapping(
                 total_tokens=total_tokens,
                 tp_degree=tp_degree,
                 moe_group=moe_group,
-                rank=rank,
             )
         )
 
@@ -177,7 +167,6 @@ def _build_blockwise_mapping_kernel(
     chunk_size: int,
     f_len: int,
     moe_group: "GroupCoordinator",
-    rank: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor, int]:
     """
     Build blockwise mapping using find_nonzero_indices and indexed_flatten NKI kernels.
@@ -194,7 +183,6 @@ def _build_blockwise_mapping_kernel(
         chunk_size: chunk size for find_nonzero_indices kernel
         f_len: flatten length for indexed_flatten kernel
         moe_group: GroupCoordinator for MoE collectives
-        rank: optional runtime rank tensor (see build_blockwise_mapping)
 
     Returns:
         token_position_to_id: [N*block_size] mapping from positions to token IDs
@@ -206,42 +194,26 @@ def _build_blockwise_mapping_kernel(
     indexed_flatten_nki = wrap_nki(indexed_flatten_jit)
 
     E_local = num_local_experts
+    # SPMD: read this rank's group position as an on-device tensor (stamped onto the
+    # group) so col_start_id below is a graph INPUT, not a per-rank baked constant — all
+    # tp_degree ranks then share ONE compiled NEFF. Callers stamp via
+    # stamp_spmd_rank_tensors (model runner / executor; tests do the same).
+    rank_tensor = moe_group.rank_in_group_tensor
 
     sharded = tp_degree > 1 and E_local % tp_degree == 0
 
     if sharded:
         E_kernel = E_local // tp_degree
-        if rank is not None:
-            world_size = get_world_group().world_size
-            col_start_id = (
-                (rank_to_col(rank, tp_degree, world_size) * E_kernel)
-                .view(1)
-                .to(dtype=torch.int32, device=device)
-            )
-        else:
-            rank_in_group = moe_group.rank_in_group
-            col_start_id = torch.full(
-                (1,),
-                (rank_in_group % tp_degree) * E_kernel,
-                dtype=torch.int32,
-                device=device,
-            )
-
-        # Step 1: Get token indices per expert using kernel (local shard)
-        indices, tokens_per_expert_local = find_nonzero_indices_nki[2](
-            input_tensor=expert_mask.to(torch.float32),
-            col_start_id=col_start_id,
-            n_cols=E_kernel,
-            chunk_size=chunk_size,
-        )
-
-        # Gather tokens_per_expert across ranks: [E_kernel,] -> [E_local,]
-        tokens_per_expert = moe_group.all_gather(tokens_per_expert_local, dim=0)
+        col_start_id = (rank_tensor.to(torch.int32) * E_kernel).to(torch.int32)
     else:
         E_kernel = E_local
-        # ``torch.tensor([0], device='neuron')`` lowers through an eager
-        # CPU-to-device copy while Dynamo is constructing fake values.  A
-        # device-native factory is traceable and represents the same constant.
+        # Use torch.zeros rather than torch.tensor([0], ...): the two are
+        # semantically identical (length-1 int32 zero on `device`), but
+        # RankConstantCheckPass under NEURON_LIBTORCH_SPMD_STRICT flags any
+        # torch.tensor / torch.full small-int singleton as a suspected baked
+        # rank constant. The [0] here is genuinely rank-invariant (E_local
+        # is the same across ranks in this branch), so torch.zeros keeps the
+        # value while sidestepping the heuristic.
         col_start_id = torch.zeros(1, dtype=torch.int32, device=device)
 
         # Step 1: Get token indices per expert using kernel (all local experts)
@@ -304,6 +276,8 @@ def _build_blockwise_mapping_kernel(
             f_len=f_len,
             output_len=num_blocks * block_size + total_tokens,
             row_offsets=row_offsets.reshape(-1).to(torch.int32),
+            # torch.zeros over torch.tensor([0], ...): see the col_start_id
+            # comment above (RankConstantCheckPass heuristic).
             row_offsets_start=torch.zeros(1, dtype=torch.int32, device=device),
             padding_val=-1,
         )
@@ -327,7 +301,6 @@ def _build_blockwise_mapping_torch(
     total_tokens: int,
     tp_degree: int,
     moe_group: "GroupCoordinator",
-    rank: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor, int]:
     """
     Build blockwise mapping using pure PyTorch operations.
@@ -344,7 +317,6 @@ def _build_blockwise_mapping_torch(
         total_tokens: total number of tokens (T)
         tp_degree: tensor parallelism degree
         moe_group: GroupCoordinator for MoE collectives
-        rank: optional runtime rank tensor (see build_blockwise_mapping)
 
     Returns:
         token_position_to_id: [N*block_size] mapping from positions to token IDs
@@ -353,18 +325,24 @@ def _build_blockwise_mapping_torch(
     """
     device = expert_mask.device
     E_local = num_local_experts
+    # SPMD: this rank's on-device rank tensor (stamped onto the group) so the
+    # expert-column shard is selected by a graph INPUT, not a baked per-rank constant.
+    # Callers stamp via stamp_spmd_rank_tensors (model runner / executor; tests too).
+    rank_tensor = moe_group.rank_in_group_tensor
+
+    def _shard_cols(t, e_shard):
+        """Select this rank's [.., e_shard] expert-column block. index_select on a
+        rank-tensor offset keeps a static width with dynamic values (rank-invariant
+        graph)."""
+        idx = rank_tensor.to(torch.int64) * e_shard + torch.arange(
+            e_shard, device=t.device, dtype=torch.int64
+        )
+        return t.index_select(1, idx)
 
     # Step 1: Get tokens_per_expert — sharded across ranks when possible
     if E_local % tp_degree == 0 and tp_degree > 1:
         E_shard = E_local // tp_degree
-        if rank is not None:
-            world_size = get_world_group().world_size
-            col_start = rank_to_col(rank, tp_degree, world_size) * E_shard
-            expert_mask_shard = torch.narrow(expert_mask, 1, col_start, E_shard)
-        else:
-            col_start_int = moe_group.rank_in_group * E_shard
-            expert_mask_shard = expert_mask[:, col_start_int : col_start_int + E_shard]
-        tokens_per_expert_local = torch.sum(expert_mask_shard, dim=0)
+        tokens_per_expert_local = torch.sum(_shard_cols(expert_mask, E_shard), dim=0)
         tokens_per_expert = moe_group.all_gather(tokens_per_expert_local, dim=0)
     else:
         tokens_per_expert = torch.sum(expert_mask, dim=0)  # [E_local]
@@ -402,19 +380,8 @@ def _build_blockwise_mapping_torch(
     if E_local % tp_degree == 0 and tp_degree > 1:
         # Each rank scatters only its shard of experts into the output
         E_shard = E_local // tp_degree
-        if rank is not None:
-            world_size = get_world_group().world_size
-            col_start = rank_to_col(rank, tp_degree, world_size) * E_shard
-            local_positions = torch.narrow(
-                token_position_by_id_and_expert, 1, col_start, E_shard
-            )
-            local_mask = torch.narrow(expert_mask, 1, col_start, E_shard)
-        else:
-            col_start_int = moe_group.rank_in_group * E_shard
-            local_positions = token_position_by_id_and_expert[
-                :, col_start_int : col_start_int + E_shard
-            ]
-            local_mask = expert_mask[:, col_start_int : col_start_int + E_shard]
+        local_positions = _shard_cols(token_position_by_id_and_expert, E_shard)
+        local_mask = _shard_cols(expert_mask, E_shard)
         local_positions = local_positions.masked_fill(local_mask == 0, 0).to(
             dtype=torch.long
         )

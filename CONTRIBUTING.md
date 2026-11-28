@@ -34,14 +34,42 @@ To send us a pull request, please:
 3. Ensure local tests pass.
 4. Commit to your fork using clear commit messages.
 5. Send us a pull request, answering any default questions in the pull request interface.
-6. Pay attention to any automated CI failures reported in the pull request, and stay involved in the conversation.
+6. Stay involved in the conversation and address any review feedback.
 
 GitHub provides additional document on [forking a repository](https://help.github.com/articles/fork-a-repo/) and
 [creating a pull request](https://help.github.com/articles/creating-a-pull-request/).
 
 
-## Finding contributions to work on
-Looking at the existing issues is a great way to find something to contribute on. As our projects, by default, use the default GitHub issue labels (enhancement/bug/duplicate/help wanted/invalid/question/wontfix), looking at any 'help wanted' issues is a great place to start.
+## Community-contributed models
+The `contrib/` folder is home to models contributed by the community. They are maintained by their contributors and may
+have less testing or performance optimization than the models built into the plugin under `vllm_neuron/model/`.
+Contributing a model to `contrib/` is intentionally lightweight for now, and we plan to make the process more seamless
+over time. Where your change fits depends on what you're adding:
+
+- **A new model architecture not already supported in `vllm_neuron/model/`** — contribute it under
+  [`contrib/`](contrib/README.md). Before you start, check the `contrib/` folder and existing PRs for an implementation
+  of the same architecture to avoid duplicated effort. See [contrib/README.md](contrib/README.md) for the folder
+  structure, required tests, and model-specific guidelines.
+- **An improvement to a model already in `contrib/`** — if you can collaborate with the original contributor, we
+  encourage working together on their implementation and submitting a new PR against the existing `contrib/` folder. If
+  you are not able to collaborate with the original PR author for that model and you are adding specific performance
+  optimizations or features, you can contribute a separate implementation rather than changing the existing one in
+  place. Be specific about what yours adds in the PR description so we can see how it differs from the existing one.
+- **Framework changes needed to support your model architecture** — these can go in the same PR as your model. Note that
+  we may scope the PR based on those changes (for example, ask to split or defer some of them) so we can review and land
+  it in the right increments.
+- **A feature you want to contribute to a model that requires significant framework-level changes and is broadly
+  applicable to other model architectures** — we encourage you to file a GitHub feature request before you contribute,
+  so we can discuss the design together. We may not be able to accept large framework changes as-is, but the feature
+  request helps us find the right path.
+- **A feature or fix for a model already maintained in `vllm_neuron/model/`** — we recommend opening a GitHub issue
+  first. These models have testing criteria that must pass before changes are applied, so aligning early helps make sure
+  your effort isn't wasted.
+
+### Maintaining a contributed model
+Contrib models are community-maintained. If you contribute a model, we encourage you to help maintain it over time —
+testing it against newer versions of the `vllm-neuron` plugin and opening PRs to keep it working as the plugin evolves.
+This keeps your model usable for others.
 
 
 ## Code of Conduct

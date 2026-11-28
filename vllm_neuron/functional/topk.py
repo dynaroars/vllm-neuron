@@ -7,22 +7,23 @@ sharded tensors in a tensor-parallel setting.
 """
 
 import logging
+from enum import Enum
 
 import torch
-import torch.distributed as dist
 from torch import Tensor
 from torch.distributed import ProcessGroup
-from torch.distributed._functional_collectives import all_gather_tensor
+from torch.distributed._functional_collectives import (
+    AsyncCollectiveTensor,
+    all_gather_tensor,
+)
 
-from nkilib.core.topk.rotational_topk import SupportedTopkMethods
 
-# The rotational kernel + its config factories are VENDORED into vllm-neuron
-# (see functional/vendored_kernels/rotational_topk) to use the on-device
-# constant-builder version that compiles on the current image but has not yet
-# landed in the consumed nkilib package. SupportedTopkMethods is still imported
-# from nkilib (byte-identical to upstream; the canonical enum). When the
-# on-device kernel lands in-image, drop the vendored package and import
-# rotational_topk + create_*_config from nkilib.core.topk.rotational_topk again.
+from torch_neuronx.utils import get_platform_target
+
+from nkilib.experimental.topk.gpsimd_topk import (
+    create_gpsimd_topk_config,
+    gpsimd_topk,
+)
 from vllm_neuron.functional.vendored_kernels.rotational_topk import (
     create_rotational_topk_config,
     create_topk_config,
@@ -30,16 +31,12 @@ from vllm_neuron.functional.vendored_kernels.rotational_topk import (
 )
 from torch_neuronx.utils import map_torch_dtype_to_external
 from torch_neuronx.nki_hop import wrap_nki
+from vllm_neuron import envs
+from vllm_neuron.functional.process_groups import group_ranks_tensor
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 logger = logging.getLogger(__name__)
-
-# LNC grid degree passed to the rotational top-k config factories. The feasibility
-# gate (``_rotational_topk_config_compiles``) and the real-run config builder
-# (``_get_rotational_topk_config``) MUST use the same value so the gate evaluates
-# the exact config the real run will build; keep it as one source of truth here.
-# (The kernel forces n_prgs to 1 internally when BxS == 1.)
-_ROTATIONAL_TOPK_NUM_PROGRAMS = 2
 
 
 # Common NKI top-k selection seam.
@@ -48,41 +45,51 @@ _ROTATIONAL_TOPK_NUM_PROGRAMS = 2
 # ``topk()`` dispatcher inside the graph (it is a host dispatcher, not a
 # torch-traceable ``@nki.jit`` kernel, and vllm-neuron also layers its own
 # distributed orchestration on top). Instead we mirror nkilib's method dispatch
-# at this layer: ``_select_topk_method`` picks a ``SupportedTopkMethods`` value,
-# and ``_topk_nki`` HOP-wraps the matching ``@nki.jit`` kernel, reusing nkilib's
-# own ``SupportedTopkMethods`` enum and config factories so the two never drift.
+# at this layer: ``_select_topk_method`` picks a ``TopkMethod`` value, and
+# ``_topk_nki`` HOP-wraps the matching ``@nki.jit`` kernel via ``_TOPK_KERNELS``.
 #
-# Today only ROTATIONAL is selectable. The GpSIMD ``nisa.topk`` path will be
-# added to this SAME seam (``_select_topk_method`` + ``_TOPK_KERNELS``) once its
-# ISA is available in a consumable image; until then it is intentionally absent.
+# The method id is a vllm-neuron-local enum (NOT nkilib's SupportedTopkMethods):
+# GPSIMD has no member in nkilib's enum, and the rotational kernel here is the
+# vendored one.
 
-# method -> @nki.jit kernel registry. Commit 2 adds SupportedTopkMethods.GPSIMD
-# here. Each method's compile-time config is built by its own helper inside
-# _topk_nki (rotational: _get_rotational_topk_config), folded to a constant at
-# trace time.
+
+class TopkMethod(Enum):
+    """vLLM-Neuron-local top-k kernel selector (keys ``_TOPK_KERNELS``)."""
+
+    ROTATIONAL = 0
+    GPSIMD = 1
+
+
+# method -> @nki.jit kernel registry. Each method's compile-time config is built
+# by its own helper inside _topk_nki (rotational: _get_rotational_topk_config;
+# gpsimd: _get_gpsimd_topk_config), folded to a constant at trace time.
 _TOPK_KERNELS = {
-    SupportedTopkMethods.ROTATIONAL: rotational_topk,
+    TopkMethod.ROTATIONAL: rotational_topk,
+    TopkMethod.GPSIMD: gpsimd_topk,
 }
 
 
-def _select_topk_method(
-    tensor: Tensor, k: int, dim: int
-) -> SupportedTopkMethods | None:
+def _select_topk_method(tensor: Tensor, k: int, dim: int) -> TopkMethod | None:
     """Pick the NKI top-k kernel for this (tensor, k, dim), or None for torch.
 
-    Returns the ``SupportedTopkMethods`` member whose kernel can handle the
-    shape, or ``None`` to signal the ``torch.topk`` fallback. This is the single
-    common selection point; commit 2 extends it to prefer GPSIMD where supported
-    and fall back to ROTATIONAL, then to torch.
+    Returns the ``TopkMethod`` whose kernel can handle the shape, or ``None`` to
+    signal the ``torch.topk`` fallback. This is the single common selection point:
+    prefer the faster GpSIMD ``nisa.topk`` kernel where it is supported (gen3,
+    bf16, in its shape envelope), else the rotational kernel, else torch. Each
+    call site branches only on the returned method, so the preference order lives
+    here alone. The kernel is used automatically whenever it can run (following
+    the standard vLLM-Neuron kernel pattern); everything else falls to torch.
 
     Examples:
         >>> import torch
         >>> t = torch.randn(16, 25136, dtype=torch.bfloat16, device="meta")
-        >>> _select_topk_method(t, 256, -1)  # in-envelope -> rotational
-        <SupportedTopkMethods.ROTATIONAL: 2>
+        >>> _select_topk_method(t, 256, -1)  # meta -> can_run_kernel False -> None
+        >>> # on gen3 hw prefers GPSIMD, else ROTATIONAL, else None (torch)
     """
+    if _can_use_gpsimd_topk(tensor, k, dim):
+        return TopkMethod.GPSIMD
     if _can_use_nki_topk(tensor, k, dim):
-        return SupportedTopkMethods.ROTATIONAL
+        return TopkMethod.ROTATIONAL
     return None
 
 
@@ -131,8 +138,8 @@ def topk(
     """
     Performs distributed topk on sharded tensors using 2-step algorithm.
 
-    Uses the rotational NKI top-k kernel automatically wherever it can run
-    (see ``_can_use_nki_topk``), falling back to ``torch.topk`` otherwise.
+    Uses the NKI top-k kernel selected by ``_select_topk_method`` where it can
+    run, falling back to ``torch.topk`` otherwise.
 
     Args:
         tensor: Input tensor to perform topk on.
@@ -171,22 +178,33 @@ def topk(
     else:
         tp_degree = torch.distributed.get_world_size(group=process_group)
 
+    # Normalize negative dims. torch 2.13's functional all_gather_tensor
+    # (_maybe_view_chunk_cat) miscomputes the view shape for negative
+    # gather_dim; dim must move with gather_dim so the `gather_dim == dim`
+    # checks below stay consistent.
+    dim = dim % tensor.dim()
+    gather_dim = gather_dim % tensor.dim()
+
     if tp_degree == 1:
-        if _select_topk_method(tensor, k, dim) is not None:
+        method = _select_topk_method(tensor, k, dim)
+        if method is not None:
             # Use the selected NKI kernel on Neuron
-            return _topk_nki(tensor, k, dim)
+            return _topk_nki(tensor, k, dim, method)
         else:
-            # torch fallback (CPU, kernels disabled, or out of kernel envelope)
+            # torch fallback (CPU, kernels disabled, or out of envelope)
             return _topk_torch(tensor, k, dim)
 
-    # Convert to float32 for kernel accuracy
-    ## TODO: remove after migrating topk to NKIv2 frontend
-    tensor = tensor.to(torch.float32)
+    # Top-k is a pure selection, so it runs in the input dtype: feeding native
+    # bf16 lets the bf16-only GpSIMD kernel be selected (an fp32 upcast would
+    # force the rotational/torch path). The removed unconditional fp32 upcast was
+    # legacy from the deleted NKIv1 kernel; the sampling math's fp32 precision is
+    # now preserved explicitly at the sampler (see functional.sampling.sample).
 
     # Step 1: Local topk on each rank
     local_k = min(k, tensor.shape[gather_dim]) if gather_dim == dim else k
-    if _select_topk_method(tensor, local_k, dim) is not None:
-        local_value, local_index = _topk_nki(tensor, local_k, dim)
+    local_method = _select_topk_method(tensor, local_k, dim)
+    if local_method is not None:
+        local_value, local_index = _topk_nki(tensor, local_k, dim, local_method)
     else:
         local_value, local_index = _topk_torch(tensor, local_k, dim)
 
@@ -206,13 +224,19 @@ def topk(
     global_indices = all_gather_tensor(local_index, gather_dim, group=process_group)
 
     # Step 3: Global topk on gathered results
-    if _select_topk_method(global_values, k, dim) is not None:
-        values, global_max_local_index = _topk_nki(global_values, k, dim)
+    global_method = _select_topk_method(global_values, k, dim)
+    if global_method is not None:
+        values, global_max_local_index = _topk_nki(global_values, k, dim, global_method)
     else:
         values, global_max_local_index = _topk_torch(global_values, k, dim)
 
     # Convert indices to match global_indices dtype for gather
     global_max_local_index = global_max_local_index.to(dtype=global_indices.dtype)
+    # Keep the indirect load in range. Neuron needs an explicit bound for the
+    # runtime index.
+    global_max_local_index = global_max_local_index.clamp(
+        min=0, max=global_indices.shape[dim] - 1
+    )
     final_indices = torch.gather(global_indices, dim, global_max_local_index)
 
     return values, final_indices
@@ -225,6 +249,7 @@ def batch_sharded_topk(
     dp_degree: int,
     all2all_group: ProcessGroup,
     gather_group: ProcessGroup,
+    rank: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Distributed topk with batch sharding for data-parallel sampling.
 
@@ -245,6 +270,7 @@ def batch_sharded_topk(
         dp_degree: Data-parallel degree (batch sharding factor).
         all2all_group: Process group for batch↔vocab redistribution.
         gather_group: Process group for gathering topk results.
+        rank: Runtime rank tensor for the all-to-all fallback.
 
     Returns:
         Tuple of (values, indices) with global topk across all shards.
@@ -261,24 +287,32 @@ def batch_sharded_topk(
     """
     from vllm_neuron.functional import all_to_all
 
+    # Normalize negative dim: it flows into all_gather_tensor at step 4, whose
+    # torch 2.13 _maybe_view_chunk_cat miscomputes the view shape for negative
+    # gather dims.
+    dim = dim % tensor.dim()
+
     # Step 1: All-to-all redistribution (batch → vocab)
     tensor = all_to_all(
         tensor,
         split_dim=0,
         concat_dim=dim,
         group=all2all_group,
+        rank=rank,
     )
 
     bs = tensor.shape[0]  # batch/DP
     sharded_size = tensor.shape[dim] // dp_degree
 
-    # Convert to float32 for kernel accuracy
-    ## TODO: remove after migrating topk to nki frontend
-    tensor = tensor.to(torch.float32)
+    # No fp32 upcast: run top-k in the native input dtype so the bf16-only GpSIMD
+    # kernel can be selected. See the matching note in ``topk()`` -- the legacy
+    # NKIv1 fp32 requirement is gone, and the downstream sampling-math fp32
+    # precision is preserved explicitly at the sampler, not here.
 
     # Step 2: Local topk on larger vocab slice
-    if _select_topk_method(tensor, k, dim) is not None:
-        local_value, local_index = _topk_nki(tensor, k, dim)
+    local_method = _select_topk_method(tensor, k, dim)
+    if local_method is not None:
+        local_value, local_index = _topk_nki(tensor, k, dim, local_method)
     else:
         local_value, local_index = _topk_torch(tensor, k, dim)
 
@@ -286,14 +320,15 @@ def batch_sharded_topk(
     # After all-to-all, this rank's vocab is concatenated from the ranks in its
     # all2all group. The shard order matches the rank order in the group, so we
     # just need this rank's all2all group members to map shard ID → global rank.
-    rank_map = torch.tensor(
-        dist.get_process_group_ranks(all2all_group),
-        dtype=torch.int32,
-        device=tensor.device,
+    # Built from graph-native ops: a torch.tensor(list) here would embed a
+    # real constant in the compiled graph, which the native-route StableHLO
+    # lowering rejects under FakeTensorMode (see group_ranks_tensor).
+    rank_map = group_ranks_tensor(
+        all2all_group, device=tensor.device, dtype=torch.int32
     )
 
-    # Decompose local index: which shard + offset within shard
-    quotient = local_index // sharded_size  # which shard (0, 1, 2, ...)
+    # Decompose the local index. Bound the shard id before it indexes rank_map.
+    quotient = (local_index // sharded_size).clamp(min=0, max=rank_map.shape[0] - 1)
     remainder = local_index % sharded_size  # position within shard
     flat_quotient = quotient.flatten()
     shard_rank_id_flat = rank_map[flat_quotient]
@@ -304,20 +339,114 @@ def batch_sharded_topk(
     # Convert to global vocab index
     global_index = shard_rank_id * sharded_size + remainder
 
-    # Step 4: Gather topk results across gather_group
+    # Step 4: Gather topk results across gather_group. Values and indices are
+    # packed into ONE tensor so a single all-gather moves both. Vocab indices
+    # need fp32 to be represented exactly (bf16's 8-bit mantissa cannot hold
+    # indices > 256), so the cat promotes the (possibly bf16) values to fp32.
     topk_results = torch.cat([local_value, global_index.float()], dim=0)
     gathered_results = all_gather_tensor(topk_results, dim, group=gather_group)
     global_values, global_indices = torch.split(gathered_results, bs, dim=0)
     global_indices = global_indices.to(torch.int32)
+    # Restore the input dtype before the final selection: the cat above promoted
+    # to fp32 only to co-transport the indices, and the round-trip is lossless
+    # (the values originated in this dtype). This lets the final top-k step select
+    # the same kernel as the local step rather than being pinned to fp32.
+    global_values = global_values.to(local_value.dtype)
 
     # Step 5: Final topk on gathered results
-    if _select_topk_method(global_values, k, dim) is not None:
-        values, final_local_idx = _topk_nki(global_values, k, dim)
+    final_method = _select_topk_method(global_values, k, dim)
+    if final_method is not None:
+        values, final_local_idx = _topk_nki(global_values, k, dim, final_method)
     else:
         values, final_local_idx = _topk_torch(global_values, k, dim)
-    final_indices = torch.gather(global_indices, dim, final_local_idx.to(torch.int32))
+    # Bound the wide index before the int32 conversion. This prevents an
+    # out-of-range value from wrapping before the bound.
+    final_local_idx = final_local_idx.clamp(
+        min=0, max=global_indices.shape[dim] - 1
+    ).to(torch.int32)
+    final_indices = torch.gather(global_indices, dim, final_local_idx)
 
     return values, final_indices
+
+
+# GpSIMD nisa.topk constraints (mirrored from the kernel's own _validate_gpsimd_topk;
+# keep in sync with nkilib.experimental.topk.gpsimd_topk). These are exact
+# integer bounds, not a staging envelope, so no dry-run is needed (unlike the
+# rotational gate): the kernel's validity asserts live in the @nki.jit body, which
+# we cannot run off-graph, but every condition it checks is reproduced here.
+_GPSIMD_TOPK_MIN_VOCAB = 8
+_GPSIMD_TOPK_MAX_VOCAB = 65536  # exclusive: kernel requires vocab < 65536
+_GPSIMD_TOPK_MAX_K = 32768  # exclusive: kernel requires k < 32768
+# The nisa.topk ISA op is gen3-only; trn3 is the only gen3 platform-target family
+# (trn1/trn1n/trn2/inf2 are pre-gen3). get_platform_target() reports this
+# host-side (env override or NRT) without an active NKI backend. Matched by prefix
+# (startswith) so trn3 variants are all admitted.
+_GPSIMD_TOPK_PLATFORM_PREFIX = "trn3"
+
+
+# assume_constant_result is REQUIRED here (same reason as _rotational_topk_config_
+# compiles): _select_topk_method runs INSIDE the fullgraph=True torch.compile trace,
+# and get_platform_target() falls back to torch.classes.neuron.Runtime() -- a
+# ScriptClass whose __call__ Dynamo cannot trace ("Unsupported method call ...
+# ScriptClass"). Folding the platform check to a constant runs it eagerly off-graph
+# (the target is fixed for the process), keeping the untraceable NRT call out of the
+# compiled graph. (The NEURON_PLATFORM_TARGET_OVERRIDE env branch alone would trace,
+# but the NRT fallback must not reach Dynamo.)
+@torch._dynamo.assume_constant_result
+def _is_gpsimd_topk_platform() -> bool:
+    return get_platform_target().startswith(_GPSIMD_TOPK_PLATFORM_PREFIX)
+
+
+def _can_use_gpsimd_topk(tensor: Tensor, k: int, dim: int) -> bool:
+    """True if the GpSIMD ``nisa.topk`` kernel can handle this (tensor, k, dim).
+
+    The GpSIMD kernel is the preferred NKI top-k path where it applies -- it maps
+    each row onto the 16-partition ``nisa.topk`` snake -- but it is narrower than
+    the rotational kernel: it is gen3-only (the ``nisa.topk`` ISA op does not exist
+    on gen2), bf16-only, and bounded to ``8 <= vocab < 65536`` / ``1 <= k < 32768``
+    / ``k < vocab``. Anything outside that falls through to the rotational gate,
+    then torch. Reduces over the LAST dimension only.
+
+    ``can_run_kernel`` is the first check (CLAUDE.md kernel-guard rule) so
+    ``VLLM_NEURON_DISABLE_NKI_KERNELS`` disables this path too. The gen3 gate uses
+    ``get_platform_target()`` rather than ``nisa.get_nc_version()``: the nisa
+    version query requires an ACTIVE NKI backend (it raises "No backend set" from
+    plain host Python), but this gate runs at host selection time off-graph, so it
+    must use the host-safe platform-target lookup instead.
+
+    Examples:
+        >>> import torch
+        >>> t = torch.randn(16, 25136, dtype=torch.bfloat16, device="meta")
+        >>> _can_use_gpsimd_topk(t, 256, -1)  # meta -> can_run_kernel False
+        False
+    """
+    if not can_run_kernel(tensor):
+        return False
+    if tensor.ndim < 2 or dim not in (-1, tensor.ndim - 1):
+        return False
+    # GpSIMD is bf16-only (the snake pad sentinel is a bf16 value; the kernel
+    # validator rejects anything else). Sampling logits are bf16, so GpSIMD is
+    # eligible on the sampling path; anything non-bf16 falls to the rotational gate.
+    if tensor.dtype != torch.bfloat16:
+        return False
+    # gen3-only: the nisa.topk ISA op does not exist pre-gen3. trn3 is the only
+    # gen3 platform target; anything else falls through to the rotational gate.
+    # Via the assume_constant_result helper so the ScriptClass NRT lookup is folded
+    # off-graph (see _is_gpsimd_topk_platform).
+    if not _is_gpsimd_topk_platform():
+        return False
+    vocab_size = tensor.shape[-1]
+    if not (_GPSIMD_TOPK_MIN_VOCAB <= vocab_size < _GPSIMD_TOPK_MAX_VOCAB):
+        return False
+    if not (0 < k < _GPSIMD_TOPK_MAX_K):
+        return False
+    # Strict k < vocab_size (not the kernel's own k <= vocab): k == vocab_size is
+    # the degenerate "sort the whole row" case, which the rotational gate also
+    # rejects and torch.topk handles directly -- keep the two NKI gates consistent
+    # and leave that case to the torch fallback.
+    if k >= vocab_size:
+        return False
+    return True
 
 
 def _can_use_nki_topk(tensor: Tensor, k: int, dim: int) -> bool:
@@ -347,7 +476,8 @@ def _can_use_nki_topk(tensor: Tensor, k: int, dim: int) -> bool:
     if tensor.ndim < 2 or dim not in (-1, tensor.ndim - 1):
         return False
     # Kernel is tested only for bf16/fp32 (its pad sentinel _get_dtype_min has no
-    # fp16 branch); sampling logits are bf16, distributed paths upcast to fp32.
+    # fp16 branch). Sampling logits are bf16; the distributed paths preserve the
+    # input dtype (no longer upcast to fp32), so this admits bf16 directly.
     if tensor.dtype not in (torch.bfloat16, torch.float32):
         return False
     vocab_size = tensor.shape[-1]
@@ -374,6 +504,17 @@ def _can_use_nki_topk(tensor: Tensor, k: int, dim: int) -> bool:
     return _rotational_topk_config_compiles(n_rows, vocab_size, k, nki_dtype)
 
 
+def _get_topk_num_programs() -> int:
+    """Return the LNC grid degree for top-k config builders in this process.
+
+    The SPMD grid must match the logical-NC config the NEFF runs on, else the
+    kernel's program sharding leaves output shards unwritten. CPU mode simulates a
+    single core, so it pins 1 regardless of the configured degree.
+    """
+    # The kernel may still reduce to n_prgs=1 internally when BxS == 1.
+    return 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
+
+
 # Authoritative compile-time feasibility gate for the rotational NKI top-k
 # kernel: run the kernel's OWN config factories and report whether they build
 # without raising. This admits EXACTLY the (n_rows, vocab_size, k) set the kernel
@@ -389,7 +530,7 @@ def _can_use_nki_topk(tensor: Tensor, k: int, dim: int) -> bool:
 # helper eagerly (off-graph) exactly once per distinct (n_rows, vocab_size, k,
 # dtype) and keeps it out of the compiled graph. The try/except MUST live inside
 # the helper so the AssertionError is consumed eagerly and Dynamo only ever sees a
-# clean bool constant. num_programs comes from _ROTATIONAL_TOPK_NUM_PROGRAMS so the
+# clean bool constant. num_programs comes from _get_topk_num_programs() so the
 # gate evaluates the same config the real run (_get_rotational_topk_config) builds.
 #
 # CAVEAT: the kernel signals infeasibility via ``kernel_assert`` (a bare ``assert``).
@@ -409,7 +550,7 @@ def _rotational_topk_config_compiles(
             inp_shape=(n_rows, vocab_size),
             inp_dtype=nki_dtype,
             k=k,
-            num_programs=_ROTATIONAL_TOPK_NUM_PROGRAMS,
+            num_programs=_get_topk_num_programs(),
         )
         create_rotational_topk_config(
             inp_shape=(n_rows, vocab_size), topk_config=topk_config
@@ -446,43 +587,81 @@ def _get_rotational_topk_config(n_rows: int, vocab_size: int, k: int, nki_dtype)
         inp_shape=(n_rows, vocab_size),
         inp_dtype=nki_dtype,
         k=k,
-        num_programs=_ROTATIONAL_TOPK_NUM_PROGRAMS,  # kernel forces 1 when BxS == 1
+        num_programs=_get_topk_num_programs(),  # kernel forces 1 when BxS == 1
     )
     return create_rotational_topk_config(
         inp_shape=(n_rows, vocab_size), topk_config=topk_config
     )
 
 
-def _topk_nki(tensor: Tensor, k: int, dim: int) -> tuple[Tensor, Tensor]:
+# Build the GpSIMD top-k config once at trace time and fold it in as a constant,
+# for the same reasons as _get_rotational_topk_config (host-side shape math that
+# Dynamo cannot trace under fullgraph=True). num_programs is the LNC/SPMD grid
+# degree the kernel shards BxS over (n_prgs; per_lnc_BxS = ceil(BxS / n_prgs)), not
+# a rotational-specific tuning value -- hence the shared constant. The kernel forces
+# n_prgs to 1 internally when BxS == 1.
+@torch._dynamo.assume_constant_result
+def _get_gpsimd_topk_config(n_rows: int, vocab_size: int, k: int, nki_dtype):
+    # Uses the nkilib factory (module-level import from nkilib.experimental.topk).
+    return create_gpsimd_topk_config(
+        inp_shape=(n_rows, vocab_size),
+        inp_dtype=nki_dtype,
+        k=k,
+        num_programs=_get_topk_num_programs(),
+    )
+
+
+# method -> (config-builder, greppable kernel label) for the in-graph HOP dispatch
+# in _topk_nki. Adding a method means: register its @nki.jit kernel in
+# _TOPK_KERNELS, its config builder here, and admit it in _select_topk_method.
+_TOPK_CONFIG_BUILDERS = {
+    TopkMethod.ROTATIONAL: (_get_rotational_topk_config, "rotational-nki"),
+    TopkMethod.GPSIMD: (_get_gpsimd_topk_config, "gpsimd-nki"),
+}
+
+
+def _topk_nki(
+    tensor: Tensor, k: int, dim: int, method: TopkMethod
+) -> tuple[Tensor, Tensor]:
     """Top-k via the selected NKI kernel; reduces over the last dim.
 
-    Routes through the common selection seam (``_select_topk_method``) and
-    HOP-wraps the matching ``@nki.jit`` kernel. Today the only selectable NKI
-    method is ROTATIONAL; commit 2 adds GPSIMD to the same seam. Logs the kernel
-    actually used (grep ``[topk] kernel=``).
+    ``method`` is the ``TopkMethod`` chosen by ``_select_topk_method`` at the call
+    site; this function HOP-wraps the matching ``@nki.jit`` kernel from
+    ``_TOPK_KERNELS`` and builds its config via ``_TOPK_CONFIG_BUILDERS``. Both
+    kernels take a single compile-time config object and return (values, uint32
+    indices), so the dispatch is uniform. Logs the kernel actually used (grep
+    ``[topk] kernel=``).
 
     Returns sorted-descending (values, int64 indices) to match torch.topk
-    (the kernel emits uint32 indices).
+    (the kernels emit uint32 indices; GpSIMD sorts descending by default).
     """
     if dim < 0:
         dim += tensor.ndim
     assert dim == tensor.ndim - 1, "NKI top-k reduces over the last dim"
+
+    # Callers feed this kernel tensors straight out of all_gather_tensor,
+    # which in CPU mode are lazy AsyncCollectiveTensor subclasses. Plain torch
+    # ops dispatch through the subclass, but the NKI HOP does not: torch
+    # requires an explicit HOP-x-subclass rule and raises NotImplementedError.
+    # Materialize before the kernel; on device the XLA collective already
+    # returns a plain tensor, so this is a no-op there.
+    if isinstance(tensor, AsyncCollectiveTensor):
+        tensor = tensor.wait()
 
     vocab_size = tensor.shape[-1]
     leading_shape = tensor.shape[:-1]
     inp2d = tensor.reshape(-1, vocab_size)
     n_rows = inp2d.shape[0]
 
-    # Currently the rotational kernel is the only selectable NKI method; this
-    # mirrors nkilib's SupportedTopkMethods dispatch (commit 2 adds GPSIMD).
-    kernel_fn = _TOPK_KERNELS[SupportedTopkMethods.ROTATIONAL]
-    _log_topk_choice("rotational-nki", n_rows, vocab_size, k)
+    kernel_fn = _TOPK_KERNELS[method]
+    config_builder, kernel_label = _TOPK_CONFIG_BUILDERS[method]
+    _log_topk_choice(kernel_label, n_rows, vocab_size, k)
 
     nki_dtype = map_torch_dtype_to_external(inp2d.dtype)
-    config = _get_rotational_topk_config(n_rows, vocab_size, k, nki_dtype)
+    config = config_builder(n_rows, vocab_size, k, nki_dtype)
 
     topk_kernel = wrap_nki(kernel_fn)
-    values, indices = topk_kernel[config.n_prgs](inp2d, config)
+    values, indices = topk_kernel[_get_topk_num_programs()](inp2d, config)
 
     out_shape = (*leading_shape, k)
     values = values.reshape(out_shape)

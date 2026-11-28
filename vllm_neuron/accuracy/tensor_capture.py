@@ -8,7 +8,7 @@ Usage:
     from vllm_neuron.accuracy import ModelCapture
 
     # After compile — no wrapping needed
-    compiled = torch.compile(model, backend="vllm_neuron", fullgraph=True)
+    compiled = torch.compile(model, backend=envs.get_compile_backend_name(), fullgraph=True)
     capture = ModelCapture(model, ["model.layers.0-31"], capture_dir="/tmp/caps",
                            subdirectory="target")
     capture.register_clear_hook(compiled)  # auto-clear before each forward
@@ -433,7 +433,13 @@ class ModelCapture:
         self._registry.clear()
 
     def register_clear_hook(self, compiled_model: nn.Module) -> None:
-        """Register a pre-forward hook on the compiled model to clear the registry."""
+        """Register a pre-forward hook on the compiled model to clear the registry.
+
+        A second call moves the hook: it removes the previous one first, so a model
+        that is compiled again keeps exactly one clear hook.
+        """
+        if self._clear_hook_handle is not None:
+            self._clear_hook_handle.remove()
         self._clear_hook_handle = compiled_model.register_forward_pre_hook(
             lambda m, args, kwargs: self._registry.clear(),
             with_kwargs=True,

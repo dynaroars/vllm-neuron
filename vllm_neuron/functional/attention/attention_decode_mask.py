@@ -44,11 +44,12 @@ def maybe_transpose_mask_for_qk_swap(
     returns the mask unchanged. On nkilib without the predicate this is a no-op.
 
     Shape-driven inputs (bs, q_head, s_active, s_prior) are read from the mask's
-    own dims — exactly the values the kernel validates against. ``lnc=2`` and
-    ``fuse_rope=False`` match how ``attention_block_tkg`` invokes the predicate
-    for the decode path; ``d_head``/fp8 flags only gate the predicate's early
-    returns. kwargs are filtered to the installed signature so nkilib parameter
-    drift (e.g. added ``p_max``/``kv_heads``) doesn't break the call.
+    own dims — exactly the values the kernel validates against. ``lnc`` is the
+    process LNC degree, so the predicate is asked about the grid the kernel will
+    launch on; that and ``fuse_rope=False`` match how ``attention_block_tkg``
+    invokes the predicate for the decode path; ``d_head``/fp8 flags only gate the
+    predicate's early returns. kwargs are filtered to the installed signature so
+    nkilib parameter drift (e.g. added ``p_max``/``kv_heads``) doesn't break the call.
     """
     if (
         _nki_is_qk_swapped is None
@@ -63,7 +64,7 @@ def maybe_transpose_mask_for_qk_swap(
         "d_head": d_head,
         "s_active": s_active,
         "curr_sprior": s_ctx,
-        "lnc": 2,
+        "lnc": get_logical_nc_config(),
         "p_max": P_MAX,
         "is_block_kv": True,
         # nkilib's is_qk_swapped() KV-dtype arg is ``is_2byte_kv``: True iff the
@@ -86,6 +87,8 @@ def maybe_transpose_mask_for_qk_swap(
 jitted_gen_mask = nki.jit()(gen_mask_tkg_hbm)
 
 from torch_neuronx.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron import envs
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 P_MAX = 128
@@ -101,6 +104,7 @@ def gen_attention_decode_mask(
     block_len: int = 0,
     local_filled_slots: Optional[Tensor] = None,
     dcp_active_mask: Optional[Tensor] = None,
+    is_causal: bool = True,
 ) -> Tensor:
     """
     Generate an attention mask for token-generation (TKG).
@@ -113,8 +117,8 @@ def gen_attention_decode_mask(
         bs:           Batch size.
         q_head:       Number of query heads.
         s_active:     Active (new-token) sequence length.
-        s_prior:      Prior (KV-cache) sequence length (must be divisible by 128
-                      for the NKI path).
+        s_prior:      Prior (KV-cache) sequence length; must be divisible by
+                      ``P_MAX``.
         start_pos:    Optional [1, bs * s_active]  Per-query SWA window start.
         block_len:    Block length for block-KV cache (0 = flat cache).
         local_filled_slots: Filled cache-slot count for DCP interleaved caches
@@ -122,9 +126,14 @@ def gen_attention_decode_mask(
                       threshold for all lines; ``[bs]``/``[1, bs]`` = per-request.
         dcp_active_mask: Per-rank active-token gate for DCP (scalar or ``[bs]``),
                       broadcast the same way as ``local_filled_slots``.
+        is_causal:    Whether active tokens use causal attention. DFlash passes
+                      ``False`` for bidirectional block attention.
 
     Returns:
         Tensor of shape [s_prior, bs, q_head, s_active] with values in {0, 1}.
+
+    Raises:
+        ValueError: If ``s_prior`` is not divisible by ``P_MAX``.
     """
     if s_prior % P_MAX != 0:
         raise ValueError(f"s_prior ({s_prior}) must be divisible by {P_MAX}")
@@ -201,14 +210,21 @@ def gen_attention_decode_mask(
         )
         return mask
 
-    # Build causal mask over the two s_active dimensions (dim 0 and dim 3)
-    causal = torch.triu(
-        torch.ones(s_active, s_active, dtype=torch.float32, device=pos_ids.device)
-    )
+    # Build the active-token sub-mask over the two s_active dims (dim 0 and 3).
+    # Causal (default): triu staircase among active tokens. Non-causal (DFlash):
+    # all-ones, so the active block attends bidirectionally.
+    if is_causal:
+        active = torch.triu(
+            torch.ones(s_active, s_active, dtype=torch.float32, device=pos_ids.device)
+        )
+    else:
+        active = torch.ones(
+            s_active, s_active, dtype=torch.float32, device=pos_ids.device
+        )
 
     # Broadcast to [s_active, bs, q_head, s_active]
     active_mask = (
-        causal[:, None, None, :].expand(s_active, bs, q_head, s_active).contiguous()
+        active[:, None, None, :].expand(s_active, bs, q_head, s_active).contiguous()
     )
 
     # SWA + s_active > 1: NKI mask kernel now supports per-token start bounds.
@@ -250,11 +266,7 @@ def _gen_mask_via_kernel(
     wrapped = wrap_nki(jitted_gen_mask)
     pos_ids = pos_ids.to(torch.float32)
 
-    lnc = 2
-    if s_prior % (2 * P_MAX) != 0:
-        lnc = 1
-
-    return wrapped[lnc](
+    return wrapped[get_logical_nc_config()](
         pos_ids,
         bs=bs,
         q_head=q_head,
@@ -281,6 +293,11 @@ def _can_use_kernel(
     if not can_run_kernel(pos_ids):
         return False
 
+    # Take gen_mask_tkg_hbm out of the graph, because it gives NaN logits on the
+    # packed-FP8 QK-swap path (NKI-1460).
+    if envs.VLLM_NEURON_ATTN_MASK_TORCH:
+        return False
+
     return True
 
 
@@ -293,21 +310,21 @@ def _resize_block_len(
 ) -> int:
     """Apply the same block_len resize that the NKI kernel applies internally.
 
-    Matches ``gen_mask_tkg_hbm``: sprior_n_prgs is LNC only when
-    ``is_s_prior_sharded(bs, q_head, s_active, s_prior, P_MAX)`` is True,
-    otherwise 1. s_prior sharding requires s_prior >= 2*P_MAX AND batch is
-    not sharded (batch sharding takes priority; it kicks in when
-    bs % 2 == 0 AND (bs*q_head*s_active >= P_MAX OR s_prior <= 2*P_MAX)).
+    Matches ``gen_mask_tkg_hbm``: sprior_n_prgs is the configured LNC degree
+    only when ``is_s_prior_sharded(bs, q_head, s_active, s_prior, P_MAX)`` is
+    True, otherwise 1. s_prior sharding requires ``s_prior >= lnc * P_MAX``
+    and batch is not sharded (batch sharding takes priority; it kicks in when
+    ``bs % lnc == 0 AND (bs*q_head*s_active >= P_MAX OR s_prior <= lnc * P_MAX)``).
 
     NOTE: the threshold must match the kernel's is_batch_sharded literal
-    (currently s_prior <= 2*P_MAX); if it drifts the decode mask breaks at 256.
+    (currently ``s_prior <= lnc * P_MAX``); if it drifts the decode mask breaks.
     """
     if block_len <= 0:
         return block_len
 
-    lnc = 2
+    lnc = get_logical_nc_config()
     batch_sharded = (bs % lnc == 0) and (
-        bs * q_head * s_active >= P_MAX or s_prior <= 2 * P_MAX
+        bs * q_head * s_active >= P_MAX or s_prior <= lnc * P_MAX
     )
     sprior_sharded = (not batch_sharded) and s_prior >= lnc * P_MAX
     sprior_n_prgs = lnc if sprior_sharded else 1

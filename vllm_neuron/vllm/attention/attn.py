@@ -31,5 +31,32 @@ class NeuronAttentionBackend(AttentionBackend):
         head_size: int,
         cache_dtype_str: str = "auto",
     ) -> tuple[int, ...]:
-        # HND layout
-        return 2, num_blocks, num_kv_heads, block_size, head_size
+        """Return the shape of ONE layer's K (or V) paged cache, blocks first.
+
+        vLLM's NIXL connector calls this to check the KV cache layout before it registers
+        the caches, and it asserts the leading dimension is the block count. Without the
+        method the abstract base raises a bare ``NotImplementedError`` inside the connector,
+        and a disaggregated decode role dies at engine start with an empty error message.
+
+        This backend binds K and V as SEPARATE per-layer tensors
+        (``kv_caches[layer] = [k, v]``), each ``[num_blocks, num_kv_heads, block_size,
+        head_size]``, so the layout is already blocks first. The K/V-outer grouping that the
+        GK path allocates is a property of the BACKING buffer, not of the per-layer view the
+        connector registers.
+
+        Args:
+            num_blocks: Blocks in the paged pool.
+            block_size: Tokens in one block.
+            num_kv_heads: KV heads for one rank.
+            head_size: Head dimension.
+            cache_dtype_str: Present for the base-class signature. The shape does not
+                depend on it; the runner applies the packed-FP8 K view instead.
+
+        Returns:
+            ``(num_blocks, num_kv_heads, block_size, head_size)``.
+
+        Example:
+            >>> NeuronAttentionBackend.get_kv_cache_shape(4, 128, 8, 64)
+            (4, 8, 128, 64)
+        """
+        return (num_blocks, num_kv_heads, block_size, head_size)

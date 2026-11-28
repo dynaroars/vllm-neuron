@@ -360,6 +360,13 @@ def get_cached_reference_goldens(
         "dtype": str(resolved_dtype).split(".")[-1],
         "output_length": output_length,
         "prompts": prompts,
+        # Every input that affects the computed goldens is part of this key,
+        # and the prompts are fixed text with no runtime RNG, so a cached
+        # payload stays valid across torch versions. Opting out of
+        # torch-version keying lets previously cached goldens keep resolving
+        # instead of forcing a multi-hour CPU recompute of the reference
+        # model on every torch uplift.
+        "torch_independent": True,
     }
 
     # Include kv_cache_dtype only when non-default, so the default key is stable.
@@ -381,6 +388,7 @@ def get_cached_reference_goldens(
                 tokenizer,
                 kv_cache_dtype=kv_cache_dtype,
                 quant_scale_paths=quant_scale_paths,
+                config=model_config,
                 model_loader=model_loader,
             )
         # A caller-supplied compute_fn takes only the core args (no FP8 params).

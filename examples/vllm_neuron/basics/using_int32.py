@@ -2,6 +2,7 @@
 import torch
 
 import vllm_neuron  # noqa: F401
+from vllm_neuron import envs
 
 
 def func(x: torch.Tensor) -> torch.Tensor:
@@ -25,7 +26,7 @@ def main():
 
     # Compiled
     compiled_func = torch.compile(
-        func, backend="neuron", options={"debug_hlo": True}
+        func, backend=envs.get_compile_backend_name(), options={"debug_hlo": True}
     )
     input = input.to("neuron:0")
     result = compiled_func(input).to("cpu")

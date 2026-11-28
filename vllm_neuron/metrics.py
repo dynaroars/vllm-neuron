@@ -67,3 +67,63 @@ MODEL_LOAD_SIZE = Gauge(
     labelnames=["model_name"],
     multiprocess_mode="sum",
 )
+
+DEVICE_ENCODER_CACHE_QUERIES = Counter(
+    "vllm_neuron:device_encoder_cache_queries",
+    "On-device encoder cache lookups (mm items the worker checked against the "
+    "cache). Encoder cache hits = queries - misses.",
+)
+
+DEVICE_ENCODER_CACHE_MISSES = Counter(
+    "vllm_neuron:device_encoder_cache_misses",
+    "On-device encoder cache misses (encoder NEFF execution needed).",
+)
+
+DEVICE_ENCODER_CACHE_EVICTIONS = Counter(
+    "vllm_neuron:device_encoder_cache_evictions",
+    "On-device encoder cache blocks evicted (freed from the device buffer).",
+)
+
+# Occupancy gauges — point-in-time state of the on-device encoder cache. Each
+# TP/DP worker sets its own value every step (SPMD, so all ranks update in
+# lockstep); multiprocess_mode="sum" makes the exported value the fleet-wide
+# total across ranks. Per-rank capacity is encoder_cache_num_blocks.
+DEVICE_ENCODER_CACHE_ACTIVE_BLOCKS = Gauge(
+    "vllm_neuron:device_encoder_cache_active_blocks",
+    "On-device encoder cache blocks currently allocated to cached mm items "
+    "(summed across ranks).",
+    multiprocess_mode="sum",
+)
+
+DEVICE_ENCODER_CACHE_FREE_BLOCKS = Gauge(
+    "vllm_neuron:device_encoder_cache_free_blocks",
+    "On-device encoder cache blocks currently free/allocatable (summed across ranks).",
+    multiprocess_mode="sum",
+)
+
+DEVICE_ENCODER_CACHE_HELD_BLOCKS = Gauge(
+    "vllm_neuron:device_encoder_cache_held_blocks",
+    "On-device encoder cache blocks freed but still within the min-hold-time "
+    "window (summed across ranks).",
+    multiprocess_mode="sum",
+)
+
+DEVICE_ENCODER_CACHE_ACTIVE_REAL_TOKENS = Gauge(
+    "vllm_neuron:device_encoder_cache_active_real_tokens",
+    "Real (non-padding) merged tokens stored across active encoder cache blocks "
+    "(summed across ranks). Compare to active_blocks * block_size for padding "
+    "waste.",
+    multiprocess_mode="sum",
+)
+
+SCHEDULER_ENCODER_CACHE_QUERIES = Counter(
+    "vllm_neuron:scheduler_encoder_cache_queries",
+    "Scheduler EncoderCacheManager lookups (mm items checked before scheduling "
+    "the encoder).",
+)
+
+SCHEDULER_ENCODER_CACHE_HITS = Counter(
+    "vllm_neuron:scheduler_encoder_cache_hits",
+    "Scheduler EncoderCacheManager hits (mm item already encoded, so the "
+    "scheduler skips re-scheduling the encoder).",
+)

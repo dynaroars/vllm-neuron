@@ -34,8 +34,8 @@ def _pin_memory() -> None:
 
 @register(Phase.IMPORT, "neuron_accelerator_empty_cache")
 def _neuron_accelerator_empty_cache() -> None:
-    from vllm_neuron.vllm.patches.accelerator_cache_patch import (
-        apply_neuron_empty_cache_patch,
+    from vllm_neuron.vllm.patches.accelerator_empty_cache_patch import (
+        apply_accelerator_empty_cache_patch,
     )
 
-    apply_neuron_empty_cache_patch()
+    apply_accelerator_empty_cache_patch()

@@ -37,10 +37,13 @@ the router loads no weights -- see the --quantization help text in parse_args::
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+import os
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 import msgspec
@@ -59,6 +62,7 @@ from vllm_neuron.vllm.disaggregated_encoder.router import (
     post_generate,
     post_generate_stream,
 )
+from vllm_neuron.vllm.disaggregated_encoder.router_metrics import RecordWriter
 from vllm_neuron.vllm.disaggregated_encoder.routing import (
     Endpoint,
     PdRegistry,
@@ -84,6 +88,45 @@ def _map_router_error(exc: BaseException, request_id: str) -> JSONResponse:
     )
 
 
+def _build_preproc_pool(
+    model: str,
+    quantization: str | None,
+    media_io_kwargs: dict[str, Any] | None = None,
+    mm_processor_kwargs: dict[str, Any] | None = None,
+) -> Any:
+    """Build the separate-process HF-preprocessing pool (spawn).
+
+    The Router runs preprocessing in a spawn multiprocessing.Pool: each worker
+    renders on its own GIL and stages pixels into its own shm store, returning only
+    handles. Worker count is tunable via VLLM_NEURON_EPD_PREPROC_WORKERS (default 8)
+
+    Args:
+        model: HF model id / path (must match the VE/PD model).
+        quantization: PD/VE neuron_config.quantization
+        media_io_kwargs: Per-modality media-loader kwargs forwarded to each
+            worker's renderer (e.g. {"video": {"num_frames": 60}})
+    """
+    from vllm_neuron.vllm.disaggregated_encoder.preproc_pool import PreprocPool
+
+    workers = max(1, envs.VLLM_NEURON_EPD_PREPROC_WORKERS)
+    pool = PreprocPool(
+        model,
+        workers,
+        envs.VLLM_NEURON_EPD_SHM_BUFFER_BYTES,
+        quantization=quantization,
+        media_io_kwargs=media_io_kwargs,
+        mm_processor_kwargs=mm_processor_kwargs,
+    )
+    logger.info(
+        "EPD Router separate-process preprocessing: %d worker(s), "
+        "%.1f GB shm each (%.1f GB total)",
+        workers,
+        envs.VLLM_NEURON_EPD_SHM_BUFFER_BYTES / 2**30,
+        workers * envs.VLLM_NEURON_EPD_SHM_BUFFER_BYTES / 2**30,
+    )
+    return pool
+
+
 @dataclass
 class RouterConfig:
     """Static configuration for the Router process.
@@ -100,6 +143,9 @@ class RouterConfig:
             None for an unquantized one. Declared only so the renderer's
             VllmConfig passes the Neuron platform's quantization validator; the
             router loads no weights.
+        media_io_kwargs: Per-modality media-loader kwargs
+        metrics_file: Path for the per-request phase records (JSONL). None
+            measures the phases and writes nothing.
     """
 
     model: str
@@ -110,6 +156,9 @@ class RouterConfig:
     ve_timeout_s: float = 120.0
     pd_timeout_s: float = 600.0
     quantization: str | None = None
+    media_io_kwargs: dict[str, Any] | None = None
+    mm_processor_kwargs: dict[str, Any] | None = None
+    metrics_file: str | None = None
 
     def ve_endpoints(self) -> list[Endpoint]:
         """VE endpoints with stable ids ve-0, ve-1, ... (HRW candidates)."""
@@ -144,7 +193,29 @@ def build_app(config: RouterConfig) -> FastAPI:
             timeout=config.pd_timeout_s,
             limits=httpx.Limits(max_connections=None, max_keepalive_connections=None),
         )
-        renderer = build_renderer(config.model, quantization=config.quantization)
+        preproc_pool = _build_preproc_pool(
+            config.model,
+            config.quantization,
+            media_io_kwargs=config.media_io_kwargs,
+            mm_processor_kwargs=config.mm_processor_kwargs,
+        )
+
+        # Cap the router process's own CPU thread pool: it only tokenizes/detokenizes
+        # and relays I/O, so an uncapped torch/OMP pool is idle waste that oversubscribes
+        # the host against the co-located engine driver processes.
+        import torch as _torch
+
+        _torch.set_num_threads(1)
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+        # The router's renderer is used ONLY for its tokenizer, so a single thread.
+        renderer = build_renderer(
+            config.model,
+            renderer_num_workers=1,
+            quantization=config.quantization,
+            media_io_kwargs=config.media_io_kwargs,
+            mm_processor_kwargs=config.mm_processor_kwargs,
+        )
 
         async def _post_encode(base_url, items, request_id):
             return await post_encode(ve_client, base_url, items, request_id)
@@ -157,6 +228,10 @@ def build_app(config: RouterConfig) -> FastAPI:
 
         app.state.ve_client = ve_client
         app.state.pd_client = pd_client
+        record_writer = (
+            RecordWriter(config.metrics_file) if config.metrics_file else None
+        )
+        app.state.record_writer = record_writer
         app.state.router = Router(
             renderer=renderer,
             ve_registry=ve_registry,
@@ -164,6 +239,8 @@ def build_app(config: RouterConfig) -> FastAPI:
             post_encode=_post_encode,
             post_generate=_post_generate,
             post_generate_stream=_post_generate_stream,
+            preproc_pool=preproc_pool,
+            record_writer=record_writer,
         )
         logger.info(
             "EPD Router ready: model=%s ves=%s pds=%s",
@@ -176,6 +253,9 @@ def build_app(config: RouterConfig) -> FastAPI:
         finally:
             await ve_client.aclose()
             await pd_client.aclose()
+            preproc_pool.close()
+            if record_writer is not None:
+                record_writer.close()
 
     app = FastAPI(lifespan=lifespan)
 
@@ -316,6 +396,28 @@ def parse_args(argv: list[str] | None = None) -> RouterConfig:
         "checkpoint's quantization_config unless the CPU-dequant "
         "quantization is declared here.",
     )
+    parser.add_argument(
+        "--media-io-kwargs",
+        default=None,
+        help="JSON per-modality media-loader kwargs, e.g. "
+        '\'{"video": {"num_frames": 60}}\'. Required for video: the router is '
+        "the media loader in EPD, so without pinning num_frames the loader "
+        "fps-resamples a clip down to a few frames.",
+    )
+    parser.add_argument(
+        "--mm-processor-kwargs",
+        default=None,
+        help="JSON extra kwargs for the HF multimodal processor, e.g. "
+        "'{\"max_pixels\": 262144}' to cap per-frame resolution so a high-res "
+        "video fits the VE's compiled vision buckets.",
+    )
+    parser.add_argument(
+        "--metrics-file",
+        default=None,
+        help="Path to a JSONL file for the per-request phase records. Each line "
+        "holds one record: the preprocess, route, VE and PD spans of one client "
+        "request. Omit it to measure the phases and write nothing.",
+    )
 
     args = parser.parse_args(argv)
     return RouterConfig(
@@ -327,6 +429,13 @@ def parse_args(argv: list[str] | None = None) -> RouterConfig:
         ve_timeout_s=args.ve_timeout_s,
         pd_timeout_s=args.pd_timeout_s,
         quantization=args.quantization,
+        media_io_kwargs=(
+            json.loads(args.media_io_kwargs) if args.media_io_kwargs else None
+        ),
+        mm_processor_kwargs=(
+            json.loads(args.mm_processor_kwargs) if args.mm_processor_kwargs else None
+        ),
+        metrics_file=args.metrics_file,
     )
 
 

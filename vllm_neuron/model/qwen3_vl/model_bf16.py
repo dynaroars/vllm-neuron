@@ -13,55 +13,33 @@ Ported from HuggingFace Qwen3VLTextModel / Qwen3VLForConditionalGeneration.
 from __future__ import annotations
 
 import logging
-import math
-import time as _time
 
 logger = logging.getLogger(__name__)
 
 import torch
 import torch.nn as nn
 from vllm.distributed.parallel_state import get_tp_group
-from vllm.multimodal.inputs import MultiModalFeatureSpec
-from vllm.v1.utils import record_function_or_nullcontext
-from transformers import PretrainedConfig
 
 import vllm_neuron.functional as NF
-import vllm_neuron.nn as neuron_nn
 from nkilib.core.utils.common_types import NormType
 from vllm_neuron.model.interfaces import (
     SupportsMRoPE,
-    SupportsVisionWarmup,
+    SupportsEncoderWarmup,
 )
-from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
-from vllm_neuron.model.neuron_config import (
-    NeuronConfig,
-    VisionNeuronConfig,
-)
-from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
-from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.weight_loader import (
     fused_qkv_weight_loader,
     set_weight_loader,
     sharding_weight_loader,
-    sharding_weight_loader_with_padding,
 )
 
 from .config import Qwen3VLConfig, Qwen3VLTextConfig
-from .utils.vision_block_packing import (
-    compute_block_bounds,
-    ffd_pack_images,
-    scatter_to_blocks,
-    select_vision_bucket,
-)
 from .utils.decode_kv import build_per_head_block_table, scatter_new_kv
-from .utils.merge_vision_embeds import merge_vision_embeddings
-from .utils.mrope import compute_mrope_positions
-from .utils.vision_preprocessing import (
-    compute_position_indices_and_weights,
-    compute_rotary_pos_emb,
+from ..kv_cache import paged_slot_indices
+from .model_common import (
+    Qwen3VLGenerationMixin,
+    Qwen3VLTextBackboneForwardMixin,
 )
-from .vision_encoder_bf16 import Qwen3VLVisionModel
 
 
 # ---------------------------------------------------------------------------
@@ -439,9 +417,13 @@ class Qwen3VLTextAttention(nn.Module):
         layer_name = f"layers.{self.layer_idx}.self_attn"
         slot_mapping = attn_metadata[layer_name]["slot_mapping"]
         block_size = attn_metadata[layer_name]["block_size"]
+        block_table = attn_metadata[layer_name]["block_table_tensor"]
+        cached_seq_len = attn_metadata[layer_name].get("cached_seq_len")
+        kv_segment_size = attn_metadata[layer_name].get("kv_segment_size")
 
-        block_indices = slot_mapping // block_size
-        position_indices = slot_mapping % block_size
+        block_indices, position_indices = paged_slot_indices(
+            slot_mapping, block_size, self.k_cache.shape[0]
+        )
 
         k_flat = k.reshape(-1, self.head_dim)
         v_flat = v.reshape(-1, self.head_dim)
@@ -465,22 +447,42 @@ class Qwen3VLTextAttention(nn.Module):
             v_flat,
         )
 
-        # Step 4: Flash Attention
-        k = k.repeat_interleave(self.num_key_value_groups, dim=0)
-        v = v.repeat_interleave(self.num_key_value_groups, dim=0)
+        # Step 4: Attention. When the scheduler splits the prompt into
+        # fixed-size KV segments (segmented / chunked prefill), the current
+        # segment's queries must attend over all prior cached KV, so route to
+        # the segmented kernel which reads K/V from the paged cache
+        # (block_table + prior_tokens). Otherwise the whole prompt is prefilled
+        # in one shot, so plain flash attention over the current tokens is
+        # sufficient.
+        if kv_segment_size:
+            attn_output = NF.segmented_attention(
+                q,
+                k_cache=self.k_cache,
+                v_cache=self.v_cache,
+                block_tables=block_table,
+                prior_tokens=cached_seq_len,
+                block_size=block_size,
+                kv_segment_size=kv_segment_size,
+                scale=self.scaling,
+                tp_q=True,
+                tp_out=True,
+            )
+        else:
+            k = k.repeat_interleave(self.num_key_value_groups, dim=0)
+            v = v.repeat_interleave(self.num_key_value_groups, dim=0)
 
-        q_flash = q.transpose(1, 2)
-        k_flash = k.transpose(1, 2)
-        v_flash = v
+            q_flash = q.transpose(1, 2)
+            k_flash = k.transpose(1, 2)
+            v_flash = v
 
-        attn_output = NF.flash_attention(
-            q_flash,
-            k_flash,
-            v_flash,
-            scale=self.scaling,
-            tp_q=False,
-            tp_out=True,
-        )
+            attn_output = NF.flash_attention(
+                q_flash,
+                k_flash,
+                v_flash,
+                scale=self.scaling,
+                tp_q=False,
+                tp_out=True,
+            )
 
         # Step 5: Output Projection
         attn_output = attn_output.unsqueeze(0)
@@ -523,10 +525,12 @@ class Qwen3VLTextAttention(nn.Module):
 
     @property
     def _decode_o_proj_weight(self) -> torch.Tensor:
-        """O-Proj weight the decode mega-kernel consumes as ``W_out``. Base returns
-        the canonical ``o_proj_weight``; a subclass whose decode/prefill kernels want
-        different O-Proj layouts (e.g. native-MX) overrides this to return its
-        decode-layout buffer without touching this shared mega-kernel call."""
+        """O-Proj weight the decode mega-kernel consumes as ``W_out``; here the
+        canonical ``o_proj_weight``. Kept as a property so the decode mega-kernel
+        call reads the buffer through one indirection: ``model_mxfp8``'s standalone
+        attention defines its own ``_decode_o_proj_weight`` returning a distinct
+        decode-layout (native-MX) buffer, mirroring this structure rather than
+        inheriting it."""
         return self.o_proj_weight
 
     def _run_decode_megakernel(
@@ -543,11 +547,12 @@ class Qwen3VLTextAttention(nn.Module):
         """Invoke the fused decode mega-kernel (QKV+QK-norm+RoPE+attn+O-proj).
 
         The QK-norm / RoPE / softmax-scale / no-cache-update plumbing is identical
-        for BF16 and native-MX; the subclass supplies only the parts that differ via
-        ``quant_kwargs`` (``quantization_type_qkv/out``, ``weight_dequant_scale_*``,
+        for BF16 and native-MX; ``model_mxfp8``'s standalone attention keeps a
+        matching method that supplies the parts that differ via ``quant_kwargs``
+        (``quantization_type_qkv/out``, ``weight_dequant_scale_*``,
         ``input_dequant_scale_*``, ``is_h_transposed_by_4``) plus the
-        ``active_blocks_table`` / ``K_cache`` / ``V_cache`` it prepared. With an empty
-        ``quant_kwargs`` (BF16) every MX-only arg defaults to NONE/None/False in
+        ``active_blocks_table`` / ``K_cache`` / ``V_cache`` it prepared. Here (BF16)
+        ``quant_kwargs`` is empty, so every MX-only arg defaults to NONE/None/False in
         ``NF.attention_decode`` — i.e. byte-identical to the pre-refactor BF16 call.
         Returns ``(output, K_new, V_new)``; the caller does the layout-specific
         KV-cache scatter (3D BF16-fallback K_new vs 4D MX-kernel K_new differ).
@@ -558,8 +563,8 @@ class Qwen3VLTextAttention(nn.Module):
         return NF.attention_decode(
             X=X,
             W_qkv=self.qkv_proj_weight,
-            # S0 (input RMSNorm) is OFF here by default — bf16 applies it on the
-            # decoder layer. A subclass may fuse S0 into the kernel by passing
+            # S0 (input RMSNorm) is OFF here — bf16 applies it on the decoder layer.
+            # model_mxfp8's attention fuses S0 into the kernel by passing
             # rmsnorm_X_enabled / rmsnorm_X_eps / rmsnorm_X_gamma via quant_kwargs.
             rmsnorm_QK_pre_rope_enabled=True,
             rmsnorm_QK_pre_rope_W_Q=W_q_norm,
@@ -664,8 +669,9 @@ class Qwen3VLTextAttention(nn.Module):
         )
 
         # Manual KV cache update
-        block_indices = slot_mapping // block_size
-        position_indices = slot_mapping % block_size
+        block_indices, position_indices = paged_slot_indices(
+            slot_mapping, block_size, self.k_cache.shape[0]
+        )
         num_tokens = slot_mapping.shape[0]
 
         k_new = (
@@ -866,7 +872,7 @@ class Qwen3VLTextDecoderLayer(nn.Module):
 # After all layers, all-gather reconstructs the full sequence for prefill.
 
 
-class Qwen3VLTextModel(nn.Module):
+class Qwen3VLTextModel(Qwen3VLTextBackboneForwardMixin, nn.Module):
     """Qwen3-VL text transformer backbone.
 
     Supports optional vision inputs for multimodal inference:
@@ -879,130 +885,10 @@ class Qwen3VLTextModel(nn.Module):
 
     def __init__(self, config: Qwen3VLTextConfig):
         super().__init__()
-        self.config = config
+        # Shared backbone wiring lives in the mixin; pass the BF16 decoder layer.
+        self._init_backbone_common(config, Qwen3VLTextDecoderLayer)
 
-        # >>> PARALLELISM: TP group for SP <<<
-        self.tp_group = get_tp_group()
-        self.world_size = self.tp_group.world_size
-        self.rank = self.tp_group.rank_in_group
-
-        # >>> PARALLELISM: Vocab-sharded embedding <<<
-        self.embed_tokens = VocabDimShardedEmbedding(
-            vocab_size=config.vocab_size,
-            embed_dim=config.hidden_size,
-            dtype=config.torch_dtype,
-            tp_group=self.tp_group.device_group,
-        )
-
-        self.layers = nn.ModuleList(
-            [
-                self._build_decoder_layer(config, layer_idx)
-                for layer_idx in range(config.num_hidden_layers)
-            ]
-        )
-
-        self.norm = Qwen3VLTextRMSNorm(
-            config.hidden_size, config.rms_norm_eps, config.torch_dtype
-        )
-        self.rotary_emb = Qwen3VLTextRotaryEmbedding(config)
-
-        set_weight_loader(
-            self.embed_tokens.weight,
-            sharding_weight_loader(
-                shard_dim=0,
-                shard_size=self.embed_tokens.vocab_size_per_rank,
-                num_shards=self.embed_tokens.tp_size,
-                is_storage_transposed=False,
-            ),
-        )
-
-    def _build_decoder_layer(
-        self, config: Qwen3VLTextConfig, layer_idx: int
-    ) -> nn.Module:
-        """Construct one decoder layer. Overridable seam so a quantized subclass
-        (e.g. the native-MXFP8 text model) can swap the layer/attention class for
-        select layers without duplicating the backbone. Base returns the bf16 layer."""
-        return Qwen3VLTextDecoderLayer(config, layer_idx)
-
-    def forward(
-        self,
-        input_ids: torch.LongTensor,
-        positions: torch.Tensor,
-        rotary_position_ids: torch.Tensor,
-        attn_metadata: object | None = None,
-        rank: torch.Tensor | None = None,
-        # <-- On-device encoder cache inputs (prefill-only)
-        vision_embedding_blocks: tuple[torch.Tensor, ...] | None = None,
-        vision_positions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Forward pass with optional vision inputs.
-
-        Args:
-            input_ids: Token IDs.
-            positions: Sequential position IDs for attention mask and KV cache.
-            attn_metadata: Attention metadata dict.
-            rank: TP rank tensor.
-            rotary_position_ids: 3D M-RoPE positions [3, T] for RoPE computation.
-            vision_embedding_blocks: Tuple of cache block views (zero-copy from
-                buffer). Each element shape ``[block_size, fat_dim]`` where
-                fat_dim = out_hidden_size * (1 + num_deepstack_levels). Length =
-                max_num_vision_blocks. The graph stacks them for scatter.
-            vision_positions: Position mapping for on-device cache path.
-                Shape ``[max_num_vision_blocks, block_size]`` int64.
-                ``vision_positions[i, j]`` = batch position for token j in
-                block i. Sentinel value = num_tokens (writes to +1 dummy row).
-        """
-        first_layer_name = "layers.0.self_attn"
-        max_query_len = attn_metadata[first_layer_name]["max_query_len"]
-        decode_token_threshold = attn_metadata[first_layer_name][
-            "decode_token_threshold"
-        ]
-        is_prefill = max_query_len > decode_token_threshold
-
-        # >>> PARALLELISM: VocabDimShardedEmbedding handles SP internally <<<
-        hidden_states = self.embed_tokens(
-            input_ids, scatter_tokens=is_prefill, rank=rank
-        )
-
-        # Vision embedding merge (prefill only, decode has no vision inputs).
-        deepstack_vision_embeds = None
-        if (
-            is_prefill
-            and vision_embedding_blocks is not None
-            and vision_positions is not None
-        ):
-            hidden_states, deepstack_vision_embeds = merge_vision_embeddings(
-                hidden_states,
-                vision_embedding_blocks,
-                vision_positions,
-                rank=self.rank,
-            )
-
-        position_embeddings = self.rotary_emb(
-            rotary_position_ids, device=hidden_states.device, dtype=hidden_states.dtype
-        )
-
-        for layer_idx, decoder_layer in enumerate(self.layers):
-            hidden_states = decoder_layer(
-                hidden_states,
-                positions=positions,
-                position_embeddings=position_embeddings,
-                attn_metadata=attn_metadata,
-            )
-
-            if (
-                deepstack_vision_embeds is not None
-                and layer_idx < deepstack_vision_embeds.shape[0]
-            ):
-                hidden_states = hidden_states + deepstack_vision_embeds[layer_idx]
-
-        hidden_states = self.norm(hidden_states)
-
-        # >>> PARALLELISM: SP — all-gather to reconstruct full sequence <<<
-        if is_prefill:
-            hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
-
-        return hidden_states
+    # forward() is provided by Qwen3VLTextBackboneForwardMixin (model_common).
 
 
 # ---------------------------------------------------------------------------
@@ -1015,7 +901,9 @@ class Qwen3VLTextModel(nn.Module):
 HF_TEXT_PREFIX = "model.language_model"
 
 
-class Qwen3VLForConditionalGeneration(nn.Module, SupportsVisionWarmup, SupportsMRoPE):
+class Qwen3VLForConditionalGeneration(
+    Qwen3VLGenerationMixin, nn.Module, SupportsEncoderWarmup, SupportsMRoPE
+):
     """Qwen3-VL multimodal model with language modeling head.
 
     Supports both text-only and vision+text flows. The forward signature
@@ -1028,483 +916,8 @@ class Qwen3VLForConditionalGeneration(nn.Module, SupportsVisionWarmup, SupportsM
         config: Qwen3VLConfig,
     ):
         super().__init__()
-        # EPD construction-role flags, read off the vision NeuronConfig (both
-        # False -> monolith: build both towers). The runner sets them and
-        # validates mutual exclusion.
-        vnc = config.vision_config.neuron_config if config.vision_config else None
-        self.mm_encoder_only = bool(vnc and vnc.mm_encoder_only)
-        self.mm_language_model_only = bool(vnc and vnc.mm_language_model_only)
-        self.config = config
-        self.text_config = config.text_config
-
-        # Vision encoder (skipped on a language-only PD pool)
-        if not self.mm_language_model_only:
-            self.visual = Qwen3VLVisionModel(config.vision_config, dtype=torch.bfloat16)
-        else:
-            self.visual = None
-        vision_config = config.vision_config
-
-        if not self.mm_encoder_only:
-            self.language_model = self._build_text_model(config.text_config)
-        else:
-            self.language_model = None
-
-        self.tp_group = get_tp_group()
-        self.world_size = self.tp_group.world_size
-        self.rank = self.tp_group.rank_in_group
-
-        nc = config.text_config.neuron_config
-        self.on_device_sampling_config = nc.on_device_sampling_config if nc else None
-        debug_logits_enabled = nc is not None and nc.debug_logits_dir is not None
-        self._gather_logits = (
-            nc is not None and nc.max_logprobs != 0
-        ) or debug_logits_enabled
-
-        if not self.mm_encoder_only:
-            # >>> PARALLELISM: Column-parallel LM head <<<
-            self.lm_head = neuron_nn.ColumnParallelLinear(
-                config.text_config.hidden_size,
-                config.text_config.vocab_size,
-                bias=False,
-                dtype=config.text_config.torch_dtype,
-                gather_output=not self.on_device_sampling_config,
-                tp_group=self.tp_group.device_group,
-            )
-
-            # >>> PARALLELISM: Shard lm_head on vocab dim (dim 0) <<<
-            set_weight_loader(
-                self.lm_head.weight,
-                sharding_weight_loader_with_padding(
-                    shard_dim=0,
-                    shard_size=self.text_config.vocab_size // self.world_size,
-                    num_shards=self.world_size,
-                    pad_dim=1,
-                    padded_size=self.text_config.hidden_size,
-                    unpadded_size=self.text_config.hidden_size,
-                ),
-            )
-
-            if self.on_device_sampling_config is not None:
-                self.sampler = Sampler(
-                    self.on_device_sampling_config,
-                    process_group=self.tp_group.device_group,
-                )
-            else:
-                self.sampler = None
-        else:
-            self.lm_head = None
-            self.sampler = None
-
-    def _build_text_model(self, text_config: Qwen3VLTextConfig) -> nn.Module:
-        """Construct the text backbone. Overridable seam so a quantized subclass
-        (native-MXFP8) can build a text model with on-device MX decoder layers.
-        Base returns the bf16 backbone."""
-        return Qwen3VLTextModel(text_config)
-
-    @torch.no_grad()
-    def forward(
-        self,
-        input_ids: torch.LongTensor,
-        positions: torch.Tensor,
-        rotary_position_ids: torch.Tensor,
-        attn_metadata: object | None = None,
-        sampling_positions: torch.Tensor | None = None,
-        sampling_params: torch.Tensor | None = None,
-        spec_decode_metadata=None,
-        logit_mask: torch.Tensor | None = None,
-        rank: torch.Tensor | None = None,
-        vision_embedding_blocks: tuple[torch.Tensor, ...] | None = None,
-        vision_positions: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        positions = positions.to(torch.int32)
-
-        first_layer_name = "layers.0.self_attn"
-        max_query_len = attn_metadata[first_layer_name]["max_query_len"]
-        decode_token_threshold = attn_metadata[first_layer_name][
-            "decode_token_threshold"
-        ]
-        is_prefill = max_query_len > decode_token_threshold
-
-        T = input_ids.shape[0]
-        if is_prefill and ((T <= self.world_size) or (T % self.world_size != 0)):
-            raise ValueError(
-                f"Prompt Length ({T}) must be > world_size ({self.world_size}) for SP."
-            )
-
-        hidden_states = self.language_model(
-            input_ids,
-            positions,
-            attn_metadata=attn_metadata,
-            rank=rank,
-            rotary_position_ids=rotary_position_ids,
-            vision_embedding_blocks=vision_embedding_blocks,
-            vision_positions=vision_positions,
-        )
-
-        hidden_states_for_logits = torch.index_select(
-            hidden_states, dim=0, index=sampling_positions
-        )
-        logits = self.lm_head(hidden_states_for_logits)
-
-        # >>> PARALLELISM: Gather sharded logits for logprobs computation <<<
-        gathered_logits = None
-        if self._gather_logits:
-            gathered_logits = self.tp_group.all_gather(logits, dim=1)
-
-        if self.on_device_sampling_config is None:
-            return logits
-
-        sampled_tokens = self.sampler(
-            logits, sampling_params, logit_mask=logit_mask, tp_rank=rank
-        )
-
-        if spec_decode_metadata is not None:
-            from vllm_neuron.nn.rejection_sampler import rejection_sampler
-
-            return rejection_sampler(spec_decode_metadata, sampled_tokens)
-
-        return sampled_tokens, gathered_logits
-
-    def get_mrope_input_positions(
-        self,
-        input_tokens: list[int],
-        mm_features: list[MultiModalFeatureSpec],
-    ) -> tuple[torch.Tensor, int]:
-        """Compute 3D M-RoPE positions for the given prompt.
-
-        Called by the model runner during request initialization.
-
-        Returns:
-            (positions, delta) where positions is [3, seq_len] int64 tensor
-            and delta is the offset for computing decode-phase positions.
-        """
-        return compute_mrope_positions(input_tokens, mm_features, self.config)
-
-    # ── Vision Encoder ──────────────────────────────────────────────────
-
-    def embed_multimodal(
-        self,
-        pixel_values: torch.Tensor | None = None,
-        image_grid_thw: torch.Tensor | None = None,
-        encoder_cache=None,
-        mm_hashes: list[str] | None = None,
-        pixel_values_videos: torch.Tensor | None = None,
-        video_grid_thw: torch.Tensor | None = None,
-        **kwargs,
-    ) -> None:
-        """Encode images or videos and allocate+write into the on-device cache.
-
-        Allocates cache blocks for each item based on its merged token count,
-        then has the VE NEFF scatter-write directly into the cache buffer.
-        No unpack step, no device→host transfer, no per-item split.
-
-        Video reuses the image vision pipeline unchanged; only the kwarg names
-        differ (pixel_values_videos / video_grid_thw). The runner supplies one
-        modality pair per call, so the video pair is folded onto the image path.
-
-        Args:
-            pixel_values: [total_tokens, patch_dim] — flat across all images.
-            image_grid_thw: [num_images, 3] — (T, H, W) per image.
-            encoder_cache: EncoderCacheBlocks instance (provides buffer,
-                allocate, scratch_block_id).
-            mm_hashes: Per-item mm_hash identifiers, same order as items in the
-                grid. Used for cache allocation.
-            pixel_values_videos / video_grid_thw: video equivalents (one grid
-                row per video, T frames).
-        """
-        from vllm_neuron.vllm.worker.encoder_cache_blocks import EncoderCacheBlocks
-
-        # The runner groups multimodal kwargs by modality, so exactly one pair
-        # is supplied per call. Enforce it: silently dropping one modality would
-        # only surface as wrong output far downstream.
-        if pixel_values is not None and pixel_values_videos is not None:
-            raise ValueError(
-                "embed_multimodal: cannot supply both pixel_values and "
-                "pixel_values_videos in a single call; caller must group by "
-                "modality."
-            )
-        # Video reuses the image path; fold it onto the image kwargs.
-        is_video = pixel_values is None and pixel_values_videos is not None
-        if is_video:
-            pixel_values = pixel_values_videos
-            image_grid_thw = video_grid_thw
-        if pixel_values is None or image_grid_thw is None:
-            raise ValueError(
-                "embed_multimodal requires (pixel_values, image_grid_thw) or "
-                "(pixel_values_videos, video_grid_thw)."
-            )
-
-        cache: EncoderCacheBlocks = encoder_cache
-        vc = self.config.vision_config
-        vnc = vc.neuron_config
-
-        t_start = _time.perf_counter()
-
-        head_dim = vc.hidden_size // vc.num_heads
-        num_grid_per_side = int(vc.num_position_embeddings**0.5)
-        merge_factor = vc.spatial_merge_size**2
-        configured_block_size = vnc.vision_attention_block_size
-        block_size = configured_block_size
-        grid_rows = image_grid_thw.tolist()
-
-        # A video is packed per FRAME, not as one T*H*W item: each [T,H,W] grid
-        # row expands to T rows of [1,H,W] so its frames distribute across blocks
-        # (and DP ranks) instead of forcing block_size >= the whole video. Rules:
-        #   - A frame must fit within one block (per_frame H*W <= block_size) so
-        #     its block-local attention stays complete: a frame is never split
-        #     across blocks. This is the only floor; frames need NOT tile the
-        #     block evenly. (block_size % 128 == 0 is handled separately inside
-        #     the vision encoder, which pads the attention sequence.)
-        #   - A block holds WHOLE frames plus a trailing pad on non-last blocks;
-        #     the cache records each block's real (non-pad) merged token count
-        #     (tokens_per_block) so the read path skips the pad. This is what
-        #     lets block_size not be a multiple of per_frame.
-        #   - group_ids keeps each video's frames in its own block run, so a
-        #     block never mixes frames from two videos.
-        # Images are unchanged: one grid row per item, each its own group.
-        if is_video:
-            frames_per_item = image_grid_thw[:, 0]
-            grid_for_ve = image_grid_thw.repeat_interleave(frames_per_item, dim=0)
-            grid_for_ve[:, 0] = 1
-            group_ids = torch.repeat_interleave(
-                torch.arange(image_grid_thw.shape[0]), frames_per_item
-            ).tolist()
-            # Enforce the frame-fits-in-block floor across ALL items before step 1
-            # allocates any block (an oversized frame must not leave orphan blocks).
-            for t, h, w in grid_rows:
-                if h * w > block_size:
-                    raise ValueError(
-                        f"vision_attention_block_size={block_size} is smaller "
-                        f"than the per-frame token count {h * w} (H*W); a frame "
-                        "must fit within one block so its attention is complete. "
-                        "Increase the bucket/block size."
-                    )
-        else:
-            grid_for_ve = image_grid_thw
-            group_ids = None
-            # Enforce the per-item-fits-in-block floor for images too, before
-            # allocate() to avoid orphaned blocks.
-            for t, h, w in grid_rows:
-                if t * h * w > block_size:
-                    raise ValueError(
-                        f"vision_attention_block_size={block_size} is smaller "
-                        f"than the per-image token count {t * h * w} (T*H*W); an "
-                        "image must fit within one block so its attention is complete. "
-                        "Increase the bucket/block size."
-                    )
-
-        tokens_per_image = grid_for_ve.prod(dim=1).tolist()
-        total_tokens = sum(tokens_per_image)
-
-        # 1. Allocate cache blocks per item (one mm_hash each). Images use
-        #    allocate's dense default (one run, only the last block partial).
-        #    A video packs WHOLE frames per block (see above), so it passes an
-        #    explicit tokens_per_block: block j holds min(frames_per_block,
-        #    frames_left) frames * per_frame_merged real tokens, then pad.
-        cache_block_map: list[list[int]] = []
-        for i, (t, h, w) in enumerate(grid_rows):
-            raw_tokens = t * h * w
-            num_merged = raw_tokens // merge_factor
-            if is_video:
-                per_frame_raw = h * w
-                per_frame_merged = per_frame_raw // merge_factor
-                frames_per_block = block_size // per_frame_raw
-                num_item_blocks = math.ceil(t / frames_per_block)
-                tokens_per_block: list[int] = []
-                frames_left = t
-                for _ in range(num_item_blocks):
-                    k = min(frames_per_block, frames_left)
-                    tokens_per_block.append(k * per_frame_merged)
-                    frames_left -= k
-                block_ids = cache.allocate(mm_hashes[i], tokens_per_block)
-            else:
-                block_ids = cache.allocate(
-                    mm_hashes[i], cache.dense_tokens_per_block(num_merged, block_size)
-                )
-            cache_block_map.append(block_ids)
-
-        # 2. Bucket selection (CPU). Whole-frame packing can need more blocks than
-        #    ceil(total_tokens/block_size), and step 1 already derived the exact
-        #    per-video block count, so size the bucket from that to guarantee the
-        #    chosen (warmed) bucket and the packer both have enough blocks.
-        if group_ids is not None:
-            required_blocks = sum(len(blocks) for blocks in cache_block_map)
-            bucket_tokens = max(total_tokens, required_blocks * block_size)
-        else:
-            bucket_tokens = total_tokens
-        _bucket, num_blocks = select_vision_bucket(
-            bucket_tokens,
-            vnc.num_vision_tokens_buckets,
-            configured_block_size,
-            dp_size=vnc.dp_size,
-        )
-
-        # 3. FFD packing with one-item-per-block constraint (CPU)
-        assignment = ffd_pack_images(
-            tokens_per_image,
-            block_size,
-            num_blocks,
-            one_item_per_block=True,
-            group_ids=group_ids,
-        )
-
-        # 4. CPU preprocessing
-        cos, sin = compute_rotary_pos_emb(grid_for_ve, head_dim, vc.spatial_merge_size)
-        pos_emb_idx, pos_emb_weight = compute_position_indices_and_weights(
-            grid_for_ve, num_grid_per_side, vc.spatial_merge_size
-        )
-        bound_min, bound_max = compute_block_bounds(
-            tokens_per_image, assignment, grid_for_ve
-        )
-
-        # 5. Scatter into block layout (CPU)
-        packed_pixels = scatter_to_blocks(pixel_values, tokens_per_image, assignment)
-        packed_cos = scatter_to_blocks(cos, tokens_per_image, assignment)
-        packed_sin = scatter_to_blocks(sin, tokens_per_image, assignment)
-        packed_idx = (
-            scatter_to_blocks(pos_emb_idx.T, tokens_per_image, assignment)
-            .permute(2, 0, 1)
-            .contiguous()
-        )
-        packed_weight = (
-            scatter_to_blocks(pos_emb_weight.T, tokens_per_image, assignment)
-            .permute(2, 0, 1)
-            .contiguous()
-        )
-
-        t_preprocess = _time.perf_counter()
-
-        # 6. Build write_block_ids: map each VE output block to a cache block.
-        #    Each item/group owns a contiguous run of VE blocks in item order, so
-        #    flattening the per-hash cache block ids in order gives the 1:1 VE ->
-        #    cache mapping; trailing (unused) VE blocks write to scratch.
-        flat_cache_blocks = [b for blocks in cache_block_map for b in blocks]
-        write_block_ids_list = flat_cache_blocks + [cache.scratch_block_id] * (
-            num_blocks - len(flat_cache_blocks)
-        )
-        write_block_ids = torch.tensor(write_block_ids_list, dtype=torch.int64)
-
-        # 7. Move to device, dispatch VE in cache-write mode.
-        with record_function_or_nullcontext("embed_multimodal: device_execution"):
-            device = next(self.visual.parameters()).device
-            visual_output = self.visual(
-                packed_pixels.to(device),
-                packed_idx.to(device),
-                packed_weight.to(device),
-                packed_cos.to(device),
-                packed_sin.to(device),
-                bound_min.to(device),
-                bound_max.to(device),
-                cache.buffer,
-                write_block_ids.to(device),
-            )
-        t_device = _time.perf_counter()
-        fat_tensor = visual_output
-
-        logger.debug(
-            "[embed_multimodal] %d images, %d tokens: "
-            "cpu_preprocess=%.1fms, device_exec=%.1fms",
-            len(tokens_per_image),
-            total_tokens,
-            (t_preprocess - t_start) * 1000,
-            (t_device - t_preprocess) * 1000,
-        )
-
-    def build_vision_synthetic_inputs(
-        self,
-        bucket: int,
-        vision_neuron_config: VisionNeuronConfig,
-        device: torch.device,
-    ) -> dict[str, torch.Tensor]:
-        """Construct shape-only tensors matching the vision encoder forward signature.
-
-        Returns a kwargs dict that can be passed directly to model.visual(**kwargs).
-        """
-        vc = self.config.vision_config
-        block_size = vision_neuron_config.vision_attention_block_size
-        patch_dim = (
-            vc.in_channels * vc.temporal_patch_size * vc.patch_size * vc.patch_size
-        )
-        head_dim = vc.hidden_size // vc.num_heads
-        spatial_merge_size = vc.spatial_merge_size
-
-        # Pad num_blocks to be divisible by dp_size for the encoder's DP scatter.
-        dp = vision_neuron_config.dp_size
-        num_blocks = math.ceil(math.ceil(bucket / block_size) / dp) * dp
-
-        return {
-            "pixel_values": torch.zeros(
-                num_blocks, block_size, patch_dim, dtype=torch.bfloat16, device=device
-            ),
-            "pos_emb_idx": torch.zeros(
-                4, num_blocks, block_size, dtype=torch.int32, device=device
-            ),
-            "pos_emb_weight": torch.zeros(
-                4, num_blocks, block_size, dtype=torch.bfloat16, device=device
-            ),
-            "cos": torch.zeros(
-                num_blocks, block_size, head_dim, dtype=torch.float32, device=device
-            ),
-            "sin": torch.zeros(
-                num_blocks, block_size, head_dim, dtype=torch.float32, device=device
-            ),
-            "bound_min": torch.zeros(
-                num_blocks, block_size, 1, dtype=torch.int32, device=device
-            ),
-            "bound_max": torch.zeros(
-                num_blocks, block_size, 1, dtype=torch.int32, device=device
-            ),
-        }
-
-    @classmethod
-    def from_configs(
-        cls,
-        hf_config: PretrainedConfig,
-        text_neuron_config: NeuronConfig,
-        vision_neuron_config: VisionNeuronConfig,
-    ):
-        """Build model from HF config and NeuronConfig.
-
-        For now, uses the same NeuronConfig for text. Vision NeuronConfig
-        will be added when the vision encoder is implemented.
-        """
-        config = Qwen3VLConfig.from_configs(
-            hf_config,
-            text_neuron_config=text_neuron_config,
-            vision_neuron_config=vision_neuron_config,
-        )
-        return cls(config)
-
-    # ── KV Cache Management ──────────────────────────────────────────────
-    # >>> PARALLELISM: KV spec uses per-rank head counts (TP-sharded) <<<
-
-    def get_kv_spec(self):
-        if self.language_model is None:
-            return KVSpec(layers=[])
-        layers = []
-        for i, layer in enumerate(self.language_model.layers):
-            layer_name = f"layers.{i}.self_attn"
-            layers.append(
-                LayerSpec(
-                    name=layer_name,
-                    num_kv_heads=layer.self_attn.num_key_value_heads_per_rank,
-                    head_size=layer.self_attn.head_dim,
-                    dtype=layer.self_attn.dtype,
-                    sliding_window_size=None,
-                    chunk_size=None,
-                )
-            )
-        return KVSpec(layers=layers)
-
-    def bind_kv_cache(self, kv_caches: dict[str, list[torch.Tensor]]):
-        if self.language_model is None:
-            return
-        for i, layer in enumerate(self.language_model.layers):
-            layer_name = f"layers.{i}.self_attn"
-            if layer_name not in kv_caches:
-                raise Exception(f"KV cache for layer {layer_name} not initialized")
-            layer.self_attn.k_cache = kv_caches[layer_name][0]
-            layer.self_attn.v_cache = kv_caches[layer_name][1]
+        # Shared top-level wiring lives in the mixin; pass the BF16 text backbone.
+        self._init_generation_common(config, Qwen3VLTextModel)
 
     # ── Weight Loading ───────────────────────────────────────────────────
 

@@ -9,6 +9,35 @@ os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 from vllm_neuron import envs as envs
 
+# The kernel configuration the shipped GPT-OSS giga-kernel DMA order was derived on. nkilib derived
+# it with these flags set, and several of them rename or split the DMAs the order names: the batched
+# quant-row transpose produces ``qmx_quant_store`` and ``qmx_scale_store``, and the split gate
+# prefetch produces ``gu_w_prefetch_e0_0_h0..h5``. An order applied to a kernel without them names
+# ops the graph never emits, and the compiler skips each one with no error.
+#
+# The flag list comes from the derive invocation in nkilib
+# steering_private/gptoss_dma_json_rev15_nki07/RUNBOOK_gk_hostmask.md. Update both together.
+#
+# Seed these HERE, before the first nkilib import. ``VLLM_NEURON_MEGA_GU_PREFETCH_HSPLIT`` is read
+# at module level in nkilib (gate_up_projection_mx.py), so it freezes on import. A write in
+# ``init_device`` is already too late: the order then loses the 216 ``gu_w_prefetch`` constraints
+# and the bind count drops with no error.
+#
+# The kernel library owns and reads the VLLM_NEURON_MEGA_* flags at trace time, so they are not
+# declared in vllm_neuron/envs.py. ``setdefault`` seeds them, so an explicit value still wins.
+_MEGA_DMA_ORDER_KERNEL_FLAGS = {
+    "VLLM_NEURON_MEGA_ROUTERW_DMA_ENGINE": "sync",
+    "VLLM_NEURON_MEGA_H0_RESID1": "1",
+    "VLLM_NEURON_MEGA_QMX_BATCH_XPOSE": "1",
+    "VLLM_NEURON_MEGA_GU_RS_FLOWGATE": "1",
+    "VLLM_NEURON_MEGA_MOE_OUT_FP8": "1",
+    "VLLM_NEURON_MEGA_GU_IOUTER": "2",
+    "VLLM_NEURON_MEGA_GU_PREFETCH_HSPLIT": "1",
+}
+if (envs.VLLM_NEURON_MEGA_DMA_ORDER_CONSTRAINTS_FILE or "").strip():
+    for _name, _value in _MEGA_DMA_ORDER_KERNEL_FLAGS.items():
+        os.environ.setdefault(_name, _value)
+
 # Initialize logging early so VLLM_NEURON_LOG_LEVEL takes effect
 from vllm_neuron.logging_config import setup_logging as _setup_logging
 
@@ -103,9 +132,17 @@ def register():
         return None
 
     from vllm_neuron.backend import get_platform_class
-    from vllm_neuron.vllm.platform import _patch_dcp_config_validation
+    from vllm_neuron.vllm.model_runner_v2_policy import (
+        patch_vllm_config_for_neuron,
+    )
+    from vllm_neuron.vllm.platform import (
+        _patch_dcp_config_validation,
+        _patch_llm_init_optimization_level,
+    )
 
     _patch_dcp_config_validation()
+    _patch_llm_init_optimization_level()
+    patch_vllm_config_for_neuron()
 
     return get_platform_class()
 

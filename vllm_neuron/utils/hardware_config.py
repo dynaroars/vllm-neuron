@@ -210,6 +210,78 @@ def get_efa_interface_from_bdf(bdf: str) -> str:
 # Default Logical NC config. Controls how many physical NCs are grouped
 # into one logical core. Hardcoded to 2 for current Trainium chips.
 _DEFAULT_LNC_CONFIG = 2
+_SUPPORTED_LNC_CONFIGS = (1, 2)
+
+# Number of physical NeuronCores that share one HBM stack. This is a hardware
+# property of the chip, and it is not the LNC degree. Both values are 2 on the
+# current Trainium chips. A future chip can change one value and keep the other.
+_PHYSICAL_NCS_PER_HBM_STACK = 2
+
+
+def get_logical_nc_config() -> int:
+    """Return the logical NeuronCore config the runtime (NRT) honours.
+
+    Reads the ``NEURON_LOGICAL_NC_CONFIG`` environment variable — the same value
+    NRT reads to decide how many physical NeuronCores are fused into one logical
+    core — defaulting to ``_DEFAULT_LNC_CONFIG`` (2) when unset. The compiler must
+    be told the SAME value via ``--logical-nc-config`` so the compiled NEFF's core
+    grouping matches what NRT runs with; callers that need lnc=1 (e.g. the GPT-OSS
+    giga-kernel decode path) set the env var to 1.
+
+    The variable is process-local, so a heterogeneous prefill/decode server can
+    run one degree in each process. NKI launch grids read this value too, which
+    is why an unsupported degree fails here rather than inside the compiler.
+
+    Returns:
+        int: The logical NC config (1 or 2).
+
+    Raises:
+        ValueError: The environment variable holds a degree other than 1 or 2.
+
+    Examples:
+        >>> import os
+        >>> os.environ["NEURON_LOGICAL_NC_CONFIG"] = "1"
+        >>> get_logical_nc_config()
+        1
+    """
+    lnc_config = int(
+        os.environ.get("NEURON_LOGICAL_NC_CONFIG", str(_DEFAULT_LNC_CONFIG))
+    )
+    if lnc_config not in _SUPPORTED_LNC_CONFIGS:
+        raise ValueError(
+            "Only LNC-1 and LNC-2 are supported; got "
+            f"NEURON_LOGICAL_NC_CONFIG={lnc_config!r}. Set the variable to 1 or 2, "
+            "or leave it unset for the default of 2."
+        )
+    return lnc_config
+
+
+def get_logical_cores_per_hbm_stack() -> int:
+    """Return the number of logical NeuronCores that share one HBM stack.
+
+    One HBM stack serves ``_PHYSICAL_NCS_PER_HBM_STACK`` (2) physical NeuronCores
+    on the current Trainium chips. A logical core holds ``lnc`` physical cores, so
+    an LNC-2 logical core owns a full stack, and 2 LNC-1 logical cores share one.
+    The runtime reports the stack to each logical core that holds a part of it. A
+    caller that sizes a per-core memory budget must divide by this factor. Else 2
+    LNC-1 cores each plan for memory that the other also claims.
+
+    Returns:
+        int: 1 at LNC 2, and 2 at LNC 1.
+
+    Raises:
+        ValueError: ``NEURON_LOGICAL_NC_CONFIG`` holds a degree other than 1 or 2.
+
+    Examples:
+        >>> import os
+        >>> os.environ["NEURON_LOGICAL_NC_CONFIG"] = "1"
+        >>> get_logical_cores_per_hbm_stack()
+        2
+        >>> os.environ["NEURON_LOGICAL_NC_CONFIG"] = "2"
+        >>> get_logical_cores_per_hbm_stack()
+        1
+    """
+    return _PHYSICAL_NCS_PER_HBM_STACK // get_logical_nc_config()
 
 
 def get_efa_interface(local_rank: int, visible_devices: list[int]) -> str:
@@ -239,9 +311,7 @@ def get_efa_interface(local_rank: int, visible_devices: list[int]) -> str:
     except IndexError:
         lnc = local_rank
 
-    lnc_config = int(
-        os.environ.get("NEURON_LOGICAL_NC_CONFIG", str(_DEFAULT_LNC_CONFIG))
-    )
+    lnc_config = get_logical_nc_config()
     nd = lnc * lnc_config // 8
 
     try:

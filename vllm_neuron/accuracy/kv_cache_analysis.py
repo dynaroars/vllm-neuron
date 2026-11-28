@@ -343,7 +343,7 @@ def enable_kv_snapshot(llm: "LLM") -> None:
         >>> llm.generate(...)
         >>> tables = extract_vllm_block_tables(llm)
     """
-    llm.collective_rpc("get_block_tables")
+    llm.collective_rpc("enable_kv_snapshot")
 
 
 def cleanup_kv_snapshot(llm: "LLM") -> None:

@@ -25,6 +25,7 @@ from nkilib.core.rmsnorm.rmsnorm_quant_constants import RMSNormQuantConstants
 from nkilib.core.utils.common_types import DtypeMode, NormType, QuantizationType
 
 from torch_neuronx.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
@@ -333,9 +334,10 @@ def rmsnorm_quant(
             )
         return out.squeeze(0) if squeeze_out else out
 
-    # LNC-2 sharding — grid size 2, matching attention_decode / mlp.
+    # Match the process LNC degree so decode-side RMSNormQuant can run under
+    # heterogeneous LNC setups (e.g. prefill LNC2 -> decode LNC1).
     wrapped = wrap_nki(_torch_compatible_rmsnorm_quant_kernel)
-    out = wrapped[2](
+    out = wrapped[get_logical_nc_config()](
         hidden=hidden_in,
         ln_w=ln_w,
         input_dequant_scale=input_dequant_scale,

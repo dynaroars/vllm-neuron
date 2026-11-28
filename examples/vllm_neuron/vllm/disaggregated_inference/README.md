@@ -84,18 +84,7 @@ Proxy forwards output to client.
 
 ## Setup Instructions
 
-### 1. Environment Setup
-
-Set up the vLLM Neuron development environment by following the instructions in the NxDI-Env repository.
-
-### 2. Install NiXL Packages
-
-Install the NiXL packages from `s3://neuron-di/01-12/nixl/` (AWS account: 480188351710) in the **following** order:
-
-```bash
-pip install nixl_cu12-0.8.0-cp310-cp310-manylinux_2_35_x86_64.manylinux_2_39_x86_64.whl
-pip install nixl-0.8.0-py3-none-any.whl
-```
+Set up the vLLM Neuron development environment by following the instructions in the [vLLM Neuron setup guide](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/docs/getting-started/setup-guide.html).
 
 ## Server Configuration
 
@@ -106,13 +95,13 @@ On the **prefill node**, perform the following steps:
 #### 3.1 Start the Prefill VLLM Server
 
 ```bash
-PREFILL=1 ./server.sh compute1-st-kaena-training-1-3 compute1-st-kaena-training-1-4
+PREFILL=1 ./server.sh <prefill-host> <decode-host>
 ```
 
 #### 3.2 Start the Proxy Server
 
 ```bash
-PROXY=1 ./server.sh compute1-st-kaena-training-1-3 compute1-st-kaena-training-1-4
+PROXY=1 ./server.sh <prefill-host> <decode-host>
 ```
 
 ### 4. Decode Node Setup
@@ -120,7 +109,7 @@ PROXY=1 ./server.sh compute1-st-kaena-training-1-3 compute1-st-kaena-training-1-
 On the **decode node**, start the decode VLLM server:
 
 ```bash
-./server.sh compute1-st-kaena-training-1-3 compute1-st-kaena-training-1-4
+./server.sh <prefill-host> <decode-host>
 ```
 
 ## Testing the Setup
@@ -133,14 +122,12 @@ Wait for all VLLM servers to be up and running. Once ready, you can send a test 
 curl -s http://localhost:8000/v1/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "/shared/models/llama-3-8b",
+    "model": "meta-llama/Llama-3.1-8B-Instruct",
     "prompt": ["a KV cache is"],
     "max_tokens": 200,
     "temperature": 0
   }'
 ```
-
-## Design Overview [TBD]
 
 ## Troubleshooting
 

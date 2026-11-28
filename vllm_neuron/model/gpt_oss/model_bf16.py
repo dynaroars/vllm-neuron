@@ -65,12 +65,15 @@ from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 
 from vllm_neuron.parallel.pipeline import PipelineStage, pipeline_stage_or_none
 
+from vllm_neuron.parallel.neuron_parallel_state import shard_select
+
 from .config import GptOssConfig
 
 # Token-count (B*S) threshold at/above which the cross-DP-EP decode combine uses
 # ReduceScatter[World] -> AllGather[TP] instead of AllReduce[World] + slice.
 # Matches the MoE convention in functional/moe/router.py (shard_on_tokens = T >= 128).
 DECODE_RSAG_TOKEN_THRESHOLD = 128
+
 
 # ── Weight Loaders ────────────────────────────────────────────────────────────
 # Reuse existing weight loaders. These handle checkpoint format transformations
@@ -916,7 +919,10 @@ class GptOssAttention(nn.Module):
         # target is self.k_cache directly; on the un-swizzled fallback the write
         # lands in the temporary standard-layout buffer and is re-packed below.
         # With update_cache=True the API returns only the attention output.
-        output = NF.attention_decode(
+        # The packed-fallback bucket hands the kernel a COMPUTED TEMPORARY, whose
+        # aliased in-kernel write is dropped; consume the alias OUTPUT instead.
+        _needs_k_back = self.fp8_packed and not use_packed_kernel
+        _decode_result = NF.attention_decode(
             X=X,
             X_hidden_dim_actual=self.unpadded_hidden_size,
             rmsnorm_X_enabled=False,  # RMSNorm applied by decoder layer
@@ -957,13 +963,27 @@ class GptOssAttention(nn.Module):
             if self.attention_dp_group
             else None,
             attention_dp_rank=self.attention_dp_rank,
+            # SPMD: also pass the stamped rank tensor so the KV-batch slice
+            # (`k[dp_rank*B_local:(dp_rank+1)*B_local]`) can be rewritten as
+            # `index_select(arange + dp_rank*B_local)` and stay rank-invariant.
+            attention_dp_rank_tensor=(
+                self.attention_dp_group.rank_in_group_tensor
+                if self.attention_dp_group is not None and self.attention_dp_size > 1
+                else None
+            ),
             kv_needs_a2a=self.kv_needs_a2a,
+            return_updated_kv=_needs_k_back,
         )
+        if _needs_k_back:
+            output, _k_updated, _v_updated = _decode_result
+        else:
+            output = _decode_result
 
         # Non-viable packed bucket: the unpacked kernel updated the temporary
         # standard-layout K buffer; re-swizzle it back into the packed cache.
-        if self.fp8_packed and not use_packed_kernel:
-            self.k_cache.copy_(_swizzle_packed_k(k_cache_arg))
+        # Use the kernel's RETURNED K: k_cache_arg is the PRE-kernel temp.
+        if _needs_k_back:
+            self.k_cache.copy_(_swizzle_packed_k(_k_updated))
 
         # >>> PARALLELISM: Sum O-proj partials across TP * attn_dp <<<
         # rsag_dispatch: ReduceScatter[TP] (sum + shard to [T/tp, H]) so the MoE
@@ -1213,6 +1233,28 @@ class GptOssExperts(nn.Module):
         else:
             return self.forward_prefill(hidden_states, positions, rank)
 
+    def _ep_rank_id(self, rank: torch.Tensor):
+        """Return the ``[[ep_rank]]`` int32 kernel input as a runtime tensor.
+
+        Read from the EP group's ``rank_in_group_tensor`` so the rank is a graph
+        input, not a baked constant. A Python-int ``self.ep_rank`` splinters the
+        compile into one NEFF per rank, and on the meta compile leg the resulting
+        graph constant has no bytes for the torch-mlir literal hook to read.
+        Same field ``local_expert_indices`` reads below, so rank_id and the
+        loaded expert block can't disagree.
+
+        Not derived from the ``rank`` kwarg: that is the TP-local rank, and the
+        EP-partition index can't be recovered from it. At ``ep_degree == 1`` the
+        EP group is never initialized (``get_neuron_ep_group()`` asserts).
+        """
+        if self.ep_degree <= 1:
+            return torch.zeros(
+                (1, 1), dtype=torch.int32, device=self.gate_up_proj_weight.device
+            )
+        from vllm_neuron.parallel.neuron_parallel_state import get_neuron_ep_group
+
+        return get_neuron_ep_group().rank_in_group_tensor.reshape(1, 1).to(torch.int32)
+
     def _run_moe_block_tkg(self, hidden_states: torch.Tensor, rank: torch.Tensor):
         """Run the fused MoE decode kernel on given hidden states.
 
@@ -1229,9 +1271,7 @@ class GptOssExperts(nn.Module):
         )
         rank_id = None
         if use_all_experts:
-            rank_id = torch.tensor(
-                [[self.ep_rank]], dtype=torch.int32, device=hidden_states.device
-            )
+            rank_id = self._ep_rank_id(rank)
 
         return NF.moe_block_tkg(
             inp=hidden_states.unsqueeze(0),
@@ -1298,9 +1338,9 @@ class GptOssExperts(nn.Module):
                 output = self.wide_ep_group.reduce_scatter(output, dim=0)
             else:
                 output = self.wide_ep_group.all_reduce(output)
-                dp_rank = self.dp_group.rank_in_group
-                tokens_per_dp = output.shape[0] // self.dp_size
-                output = output[dp_rank * tokens_per_dp : (dp_rank + 1) * tokens_per_dp]
+                # SPMD: shard_select keeps the per-DP-replica slice offset a
+                # runtime graph input.
+                output = shard_select(output, 0, self.dp_group, n_shards=self.dp_size)
         elif self.moe_group.world_size > 1:
             output = self.moe_group.all_reduce(output)
 
@@ -1354,11 +1394,24 @@ class GptOssExperts(nn.Module):
 
         # >>> PARALLELISM: With EP, map global affinities to local experts <<<
         if self.ep_degree > 1:
-            local_expert_indices = torch.arange(
-                self.ep_rank * self.num_local_experts,
-                (self.ep_rank + 1) * self.num_local_experts,
-                device=hidden_states.device,
-                dtype=torch.int32,
+            # SPMD: derive the local-expert base offset from the EP group's
+            # stamped rank_in_group_tensor (1-D int32, shape (1,)) so all ranks
+            # trace one identical graph. A ``torch.arange(k*N, (k+1)*N)`` with
+            # Python-int ``self.ep_rank`` bakes a per-rank constant, splintering
+            # the compile cache into one NEFF per rank — the exact failure SPMD
+            # exists to prevent. Same pattern as the mxfp4 sibling.
+            from vllm_neuron.parallel.neuron_parallel_state import (
+                get_neuron_ep_group,
+            )
+
+            ep_rank = get_neuron_ep_group().rank_in_group_tensor.to(torch.int32)
+            local_expert_indices = (
+                torch.arange(
+                    self.num_local_experts,
+                    device=hidden_states.device,
+                    dtype=torch.int32,
+                )
+                + ep_rank * self.num_local_experts
             )
             expert_affinities = NF.get_local_expert_affinities(
                 expert_affinities, local_expert_indices
@@ -1382,7 +1435,6 @@ class GptOssExperts(nn.Module):
             moe_group=self.ep_tp_group,
             tp_degree=self.tp_degree,
             padding_mask=padding_mask,
-            rank=rank,
         )
 
         output = NF.moe_cte(
@@ -1422,18 +1474,11 @@ class GptOssExperts(nn.Module):
         if self.cross_dp_ep:
             # All-reduce across entire world (all TP and DP ranks)
             output = self.wide_ep_group.all_reduce(output)
-            # Slice to keep only this DP replica's tokens
-            dp_rank = self.dp_group.rank_in_group
-            tokens_per_dp = output.shape[0] // self.dp_size
-            start_idx = dp_rank * tokens_per_dp
-            end_idx = start_idx + tokens_per_dp
-            output = output[start_idx:end_idx]
-            # Slice to keep only this TP rank's SP chunk
-            tp_rank = self.moe_group.rank_in_group
-            tokens_per_tp = output.shape[0] // self.moe_group.world_size
-            start_idx = tp_rank * tokens_per_tp
-            end_idx = start_idx + tokens_per_tp
-            output = output[start_idx:end_idx]
+            # SPMD: both slices go through shard_select, which derives the offset
+            # from the group's stamped rank tensor so per-DP-replica /
+            # per-TP-rank offsets stay runtime graph inputs.
+            output = shard_select(output, 0, self.dp_group, n_shards=self.dp_size)
+            output = shard_select(output, 0, self.moe_group)
         # >>> PARALLELISM: Combine expert results and return to SP layout <<<
         elif self.moe_group.world_size > 1:
             output = self.moe_group.reduce_scatter(output, dim=0)
@@ -1497,18 +1542,29 @@ def _dp_transition(
     Returns:
         Tensor at target gathered state.
     """
+    # SPMD: rank offsets are derived from the stamped ``rank_in_group_tensor``
+    # and applied via ``index_select`` (narrow's start must be a Python int, so
+    # a runtime-derived offset would splinter the compile cache).
     current_dp = current_group.world_size
     target_dp = target_group.world_size
     if current_dp == target_dp:
         return x
+    # 1-D rank tensor (shape (1,)) — do NOT ``.reshape(())`` to 0-D. Chunked
+    # prefill causes dynamo to constant-fold 0-D scalars into per-rank Python
+    # ints, baking per-rank slices into the FX graph. The 1-D form broadcasts.
+    rank_tensor = current_group.rank_in_group_tensor.to(torch.int64)
     if current_dp > target_dp:
         per_dp = x.shape[dim] // current_dp
-        start = (current_group.rank_in_group // target_dp) * target_dp * per_dp
-        return x.narrow(dim, start, target_dp * per_dp)
+        length = target_dp * per_dp
+        start = (rank_tensor // target_dp) * target_dp * per_dp
+        idx = torch.arange(length, device=x.device, dtype=torch.int64) + start
+        return x.index_select(dim, idx)
     # Up: go through local first to avoid duplicates from overlapping gathered state,
     # then all-gather to target.
     per_dp = x.shape[dim] // current_dp
-    x = x.narrow(dim, current_group.rank_in_group * per_dp, per_dp)
+    start = rank_tensor * per_dp
+    idx = torch.arange(per_dp, device=x.device, dtype=torch.int64) + start
+    x = x.index_select(dim, idx)
     return target_group.all_gather(x, dim=dim)
 
 
@@ -1782,12 +1838,12 @@ class GptOssDecoderLayer(nn.Module):
             rsag_dispatch=rsag_dispatch,
         )
         # rsag_dispatch: attention exits token-sharded [B_local*S/tp, H], so
-        # narrow the TP-replicated residual to this rank's matching token range
-        # (a plain slice, not reduce_scatter, which would sum the replicas).
+        # select this rank's matching token range out of the TP-replicated
+        # residual (a slice, not reduce_scatter, which would sum the replicas).
+        # shard_select derives the offset from tp_group's stamped rank tensor,
+        # so the offset is a runtime graph input rather than a baked constant.
         if rsag_dispatch:
-            tp_rank = self.tp_group.rank_in_group
-            per_rank = residual.shape[0] // self.world_size
-            residual = residual.narrow(0, tp_rank * per_rank, per_rank)
+            residual = shard_select(residual, 0, self.tp_group)
 
         # Residual add at attn_dp, then transition once to mlp_dp
         hidden_states = residual + hidden_states
@@ -1912,6 +1968,7 @@ class GptOssModel(nn.Module):
         emb_tp_group = get_neuron_embedding_tp_group()
         emb_device_group = emb_tp_group.device_group
         self.embedding_dp_group = get_neuron_embedding_dp_group()
+        self.embedding_tp_group = emb_tp_group
         self.embedding_tp_rank = emb_tp_group.rank_in_group
         self.mlp_dp_group = get_neuron_mlp_dp_group()
 
@@ -2283,6 +2340,13 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
                 process_group=lm_head_device_group,
             )
 
+        # Synthetic rejection-sampling conditional rates (None => standard).
+        from vllm_neuron.nn.rejection_sampler import (
+            resolve_synthetic_conditional_rates,
+        )
+
+        self._synthetic_conditional_rates = resolve_synthetic_conditional_rates()
+
         # >>> PARALLELISM: Shard lm_head on vocab dim (dim 0), pad hidden dim (dim 1) <<<
         if self.lm_head is not None:
             from vllm_neuron.utils.weight_loader import (
@@ -2353,13 +2417,9 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
             return hidden_states
 
         # >>> PARALLELISM: Slice to local before sampling position selection <<<
-        mlp_dp = self.mlp_dp_group.world_size
-        if mlp_dp > 1:
-            local_size = hidden_states.shape[0] // mlp_dp
-            dp_rank = self.mlp_dp_group.rank_in_group
-            hidden_states = hidden_states[
-                dp_rank * local_size : (dp_rank + 1) * local_size
-            ]
+        # SPMD: shard_select keeps the DP scatter offset a runtime graph input.
+        if self.mlp_dp_group.world_size > 1:
+            hidden_states = shard_select(hidden_states, 0, self.mlp_dp_group)
 
         hidden_states_for_logits = torch.index_select(
             hidden_states, dim=0, index=sampling_positions
@@ -2400,15 +2460,27 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
             gathered_logits = self.lm_head_tp_group.all_gather(logits, dim=1)
 
         # >>> PARALLELISM: Slice back to local batch <<<
+        # SPMD: index_select with the stamped lm_head_dp rank tensor so the
+        # DP-scatter offset stays a runtime graph input.
         if self.lm_head_dp_size > 1:
             B_local = sampling_positions.shape[0]
-            dp_rank = self.lm_head_dp_group.rank_in_group
+            # 1-D rank tensor (shape (1,)) — do NOT ``.reshape(())`` to 0-D.
+            dp_rank_tensor = self.lm_head_dp_group.rank_in_group_tensor.to(torch.int64)
+            _dp_offset = dp_rank_tensor * B_local
             if self.on_device_sampling_config is None:
-                logits = logits[dp_rank * B_local : (dp_rank + 1) * B_local]
+                _idx = (
+                    torch.arange(B_local, device=logits.device, dtype=torch.int64)
+                    + _dp_offset
+                )
+                logits = logits.index_select(0, _idx)
             if gathered_logits is not None:
-                gathered_logits = gathered_logits[
-                    dp_rank * B_local : (dp_rank + 1) * B_local
-                ]
+                _idx_g = (
+                    torch.arange(
+                        B_local, device=gathered_logits.device, dtype=torch.int64
+                    )
+                    + _dp_offset
+                )
+                gathered_logits = gathered_logits.index_select(0, _idx_g)
 
         # EAGLE3 draft warmup traces auxiliary hidden states using the target
         # model dtype, so the draft NEFF's input dtype is fixed at trace time.
@@ -2429,7 +2501,11 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
         # ── On-device sampling ───────────────────────────────────────────
         lm_head_rank = rank
         if rank is not None and self.lm_head_dp_size > 1:
-            lm_head_rank = rank + (self.lm_head_tp_rank - self.rank)
+            # SPMD: use the stamped lm_head_tp_group rank tensor directly (see
+            # the mxfp4 sibling for the derivation). A Python-int ``rank`` here
+            # bakes a per-rank constant, which the libtorch RankConstantCheckPass
+            # flags under NEURON_LIBTORCH_SPMD_STRICT=1.
+            lm_head_rank = self.lm_head_tp_group.rank_in_group_tensor.to(rank.dtype)
         sampled_tokens = self.sampler(
             logits, sampling_params, logit_mask=logit_mask, tp_rank=lm_head_rank
         )
@@ -2438,9 +2514,17 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
             # desynchronize SO masks from lm_head_dp-gathered logits.
             # spec_decode_metadata is local to this worker's input batch, so
             # rejection_sampler below also expects the local lm_head_dp row slice.
+            # SPMD: index_select with the stamped rank tensor (see logits slice above).
             B_local = sampling_positions.shape[0]
-            dp_rank = self.lm_head_dp_group.rank_in_group
-            sampled_tokens = sampled_tokens[dp_rank * B_local : (dp_rank + 1) * B_local]
+            # 1-D rank tensor (shape (1,)) — do NOT ``.reshape(())`` to 0-D.
+            _dp_offset_s = (
+                self.lm_head_dp_group.rank_in_group_tensor.to(torch.int64) * B_local
+            )
+            _idx_s = (
+                torch.arange(B_local, device=sampled_tokens.device, dtype=torch.int64)
+                + _dp_offset_s
+            )
+            sampled_tokens = sampled_tokens.index_select(0, _idx_s)
 
         # ── Speculative decoding: rejection sampling ─────────────────────
         if spec_decode_metadata is not None:
@@ -2449,6 +2533,9 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
             rejection_sampled_tokens = rejection_sampler(
                 spec_decode_metadata,
                 sampled_tokens,
+                synthetic_conditional_rates=getattr(
+                    self, "_synthetic_conditional_rates", None
+                ),
             )
             if aux_hidden_states_concat is not None:
                 return (

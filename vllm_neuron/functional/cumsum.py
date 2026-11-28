@@ -9,6 +9,8 @@ import nki
 from nkilib.core.cumsum.cumsum import cumsum as nkilib_cumsum
 
 from torch_neuronx.nki_hop import wrap_nki
+from vllm_neuron import envs
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 cumsum_jit = nki.jit()(nkilib_cumsum)
@@ -27,6 +29,9 @@ def cumsum(
     performance, and falls back to a matmul-based implementation on CPU.
     The matmul-based approach has been proven to be more performant than
     torch.cumsum.
+
+    The kernel launches at the process LNC degree; a hardcoded grid of 2 is
+    rejected at LNC=1 with ``NCC_ENKI003``.
 
     Args:
         tensor: Input tensor to compute cumsum on. Must be 2D.
@@ -59,7 +64,10 @@ def cumsum(
 
     if _can_use_nki_cumsum(tensor, dim):
         cumsum_nki = wrap_nki(cumsum_jit)
-        return cumsum_nki[2](x=tensor, axis=dim)
+        # Grid must match the runtime lnc so the kernel's program sharding matches
+        # the cores the NEFF runs on; a mismatch leaves output shards unwritten.
+        grid = 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
+        return cumsum_nki[grid](x=tensor, axis=dim)
     else:
         return _cumsum_matmul(tensor)
 

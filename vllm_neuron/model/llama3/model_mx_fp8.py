@@ -84,7 +84,6 @@ from .config import LlamaConfig
 from .model import (
     _DECODE_MASK_CACHE_KEY,
     _segmented_attention_cp_prefill,
-    _shard_kv_by_dcp_rank,
     _validate_dcp_decode_sequence_length,
     _validate_dcp_prefill_kv_cache,
 )
@@ -290,7 +289,6 @@ class LlamaAttention(nn.Module):
         dcp_group = get_dcp_group()
         self.dcp_size = dcp_group.world_size
         self.dcp_group = dcp_group if self.dcp_size > 1 else None
-        self.dcp_rank = dcp_group.rank_in_group if self.dcp_size > 1 else 0
 
         # >>> PARALLELISM: Dependent DP setup (decode-only Q/O sharding across DP) <<<
         self.attention_dp_size = (
@@ -621,10 +619,11 @@ class LlamaAttention(nn.Module):
         cached_seq_len = attn_metadata[layer_name].get("cached_seq_len")
         kv_segment_size = attn_metadata[layer_name].get("kv_segment_size")
 
+        # DCP prefill writes the FULL sequence to the per-rank cache: slot_mapping
+        # is full-length (owned interleaved tokens → real slots, non-owned →
+        # reserved null block 0), so the scatter drops non-owned tokens harmlessly.
+        # No K/V slicing; attention reads owned KV back from the cache.
         k_write, v_write = k, v
-        if self.dcp_size > 1:
-            k_write = _shard_kv_by_dcp_rank(k, self.dcp_size, self.dcp_rank, block_size)
-            v_write = _shard_kv_by_dcp_rank(v, self.dcp_size, self.dcp_rank, block_size)
 
         block_indices = slot_mapping // block_size
         position_indices = slot_mapping % block_size
@@ -676,15 +675,13 @@ class LlamaAttention(nn.Module):
         if self.dcp_size > 1:
             attn_output = _segmented_attention_cp_prefill(
                 q=q,
-                k_local=k_write,
-                v_local=v_write,
                 k_cache=self.k_cache,
                 v_cache=self.v_cache,
                 block_table=block_table,
                 cached_seq_len=cached_seq_len,
                 block_size=block_size,
                 dcp_size=self.dcp_size,
-                dcp_rank=self.dcp_rank,
+                dcp_rank=self.dcp_group.rank_in_group_tensor,
                 dcp_group=self.dcp_group,
                 scale=self.scaling,
             )
@@ -706,6 +703,7 @@ class LlamaAttention(nn.Module):
                 tp_q=True,
                 tp_out=True,
                 fp8_packed=self.fp8_packed,
+                allow_vector_exp=False,
             )  # [Nh, Dh, T]
             attn_output = attn_output / self.v_scale_float
         else:
@@ -723,6 +721,7 @@ class LlamaAttention(nn.Module):
                 scale=self.scaling,
                 tp_q=False,
                 tp_out=True,
+                allow_vector_exp=False,
             )
 
         # ── Step 5: Output Projection (STATIC) ──────────────────────────
@@ -827,15 +826,16 @@ class LlamaAttention(nn.Module):
                 n, virtual_block_size, rounding_mode="trunc"
             )
             remaining = n - full_virtual_blocks * virtual_block_size
+            dcp_rank = self.dcp_group.rank_in_group_tensor.to(torch.float32)
             local_filled = full_virtual_blocks * block_size + torch.clamp(
-                remaining - self.dcp_rank * block_size,
+                remaining - dcp_rank * block_size,
                 min=0,
                 max=block_size,
             )
             owner = (
                 torch.div(remaining, block_size, rounding_mode="trunc") % self.dcp_size
             )
-            dcp_active_mask = (owner == self.dcp_rank).float()
+            dcp_active_mask = (owner == dcp_rank).float()
 
         pos_ids = positions.view(1, B_local * S_decode)
         # Layer-invariant mask: cache on layer 0, reuse after (see key def).
@@ -878,7 +878,10 @@ class LlamaAttention(nn.Module):
         o_w = self.o_proj_weight_tkg
         o_w_scale = self.o_weight_scale_tkg
         o_in_scale = self.o_input_scale_tkg
-        output = NF.attention_decode(
+        # The packed-fallback bucket hands the kernel a COMPUTED TEMPORARY, whose
+        # aliased in-kernel write is dropped; consume the alias OUTPUT instead.
+        _needs_k_back = packed_fallback
+        _decode_result = NF.attention_decode(
             X=X,
             X_hidden_dim_actual=self.hidden_size,
             rmsnorm_X_enabled=ln_w is not None,
@@ -919,13 +922,24 @@ class LlamaAttention(nn.Module):
             if self.attention_dp_group
             else None,
             attention_dp_rank=self.attention_dp_rank,
+            attention_dp_rank_tensor=(
+                self.attention_dp_group.rank_in_group_tensor
+                if self.attention_dp_group is not None and self.attention_dp_size > 1
+                else None
+            ),
             kv_needs_a2a=self.kv_needs_a2a,
             dcp_size=self.dcp_size if dcp_active else 1,
             dcp_group=self.dcp_group if dcp_active else None,
+            return_updated_kv=_needs_k_back,
         )
+        if _needs_k_back:
+            output, _k_updated, _v_updated = _decode_result
+        else:
+            output = _decode_result
 
+        # Use the kernel's RETURNED K: k_cache is the PRE-kernel temp.
         if packed_fallback:
-            self.k_cache.copy_(_swizzle_packed_k(k_cache))
+            self.k_cache.copy_(_swizzle_packed_k(_k_updated))
 
         self.attn_tp_group.all_reduce(output)
         return output
@@ -988,19 +1002,24 @@ class LlamaMLP(nn.Module):
         self.world_size = self.tp_group.world_size
         self.rank = self.tp_group.rank_in_group
 
-        self.mlp_dp_size = (
-            config.neuron_config.mlp_dp_size if config.neuron_config else 1
-        )
         from vllm_neuron.parallel.neuron_parallel_state import (
+            get_neuron_draft_mlp_dp_group,
+            get_neuron_draft_mlp_tp_group,
             get_neuron_mlp_tp_group,
             get_neuron_mlp_dp_group,
         )
 
-        mlp_tp_group = get_neuron_mlp_tp_group()
+        if config.use_draft_mlp_groups:
+            mlp_tp_group = get_neuron_draft_mlp_tp_group()
+            mlp_dp_group = get_neuron_draft_mlp_dp_group()
+        else:
+            mlp_tp_group = get_neuron_mlp_tp_group()
+            mlp_dp_group = get_neuron_mlp_dp_group()
         self.mlp_tp_group = mlp_tp_group
         self.mlp_tp_size = mlp_tp_group.world_size
         self.mlp_tp_rank = mlp_tp_group.rank_in_group
-        self.mlp_dp_group = get_neuron_mlp_dp_group()
+        self.mlp_dp_group = mlp_dp_group
+        self.mlp_dp_size = mlp_dp_group.world_size
 
         self.hidden_size = config.hidden_size
         self.intermediate_size_per_rank = config.intermediate_size // self.mlp_tp_size
@@ -1202,9 +1221,11 @@ class LlamaMLP(nn.Module):
                 eps=eps,
                 quantization_type=_quant_type_rmsnorm(),
             )
-            # >>> PARALLELISM: All-gather from SP after rmsnorm_quant <<<
-            if self.world_size > 1:
-                hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
+            # >>> PARALLELISM: All-gather from SP after rmsnorm_quant. Use the
+            # MLP TP group (TP * mlp_dp_size), because that is the group the
+            # intermediate dimension shards across. See LlamaMLP.forward. <<<
+            if self.mlp_tp_size > 1:
+                hidden_states = self.mlp_tp_group.all_gather(hidden_states, dim=0)
             mlp_norm_type = NormType.NO_NORM
             mlp_ln_w = None
         else:
@@ -1259,10 +1280,12 @@ class LlamaMLP(nn.Module):
             output_dtype="bfloat16",
         )
 
-        # >>> PARALLELISM: Combine TP (+ MLP DP) shards <<<
+        # >>> PARALLELISM: Combine TP (+ MLP DP) shards. Both branches reduce
+        # over the MLP TP group, because every rank in that group holds one
+        # shard of the intermediate dimension. See LlamaMLP.forward. <<<
         if is_prefill:
-            if self.world_size > 1:
-                output = self.tp_group.reduce_scatter(output, dim=0)
+            if self.mlp_tp_size > 1:
+                output = self.mlp_tp_group.reduce_scatter(output, dim=0)
         else:
             self.mlp_tp_group.all_reduce(output)
 

@@ -33,8 +33,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import vllm_neuron.functional as NF
-from vllm_neuron.parallel.neuron_parallel_state import get_neuron_vision_tp_group
+from vllm_neuron.parallel.neuron_parallel_state import get_neuron_encoder_tp_group
 from vllm_neuron.utils.weight_loader import set_weight_loader, sharding_weight_loader
+from vllm_neuron.utils.dynamo_graph import allow_in_graph_cacheable
 
 from .weight_loaders import vis_qkv_bias_loader, vis_qkv_weight_loader
 
@@ -51,7 +52,7 @@ _ATTN_SEQ_ALIGN = 128
 # ---------------------------------------------------------------------------
 
 
-@torch.compiler.allow_in_graph
+@allow_in_graph_cacheable
 def gelu(x: torch.Tensor) -> torch.Tensor:
     """GELU activation via erf, traceable by torch.compile on Neuron."""
     return 0.5 * x * (1.0 + torch.erf(x / 1.4142135623730951))
@@ -87,7 +88,7 @@ class Qwen3VLVisionMLP(nn.Module):
         super().__init__()
 
         # >>> PARALLELISM: Vision TP group setup <<<
-        self.tp_group = get_neuron_vision_tp_group()
+        self.tp_group = get_neuron_encoder_tp_group()
         self.world_size = self.tp_group.world_size
 
         # >>> PARALLELISM: Intermediate dim sharded across vision TP <<<
@@ -208,7 +209,7 @@ class Qwen3VLVisionAttention(nn.Module):
         self.dtype = dtype
 
         # >>> PARALLELISM: Vision TP group setup <<<
-        self.tp_group = get_neuron_vision_tp_group()
+        self.tp_group = get_neuron_encoder_tp_group()
         self.world_size = self.tp_group.world_size
 
         # >>> PARALLELISM: Head sharding calculation <<<
@@ -531,7 +532,7 @@ class Qwen3VLVisionPatchMerger(nn.Module):
         self.merged_hidden_size = hidden_size * self.spatial_merge_unit
 
         # >>> PARALLELISM: Vision TP group setup <<<
-        self.tp_group = get_neuron_vision_tp_group()
+        self.tp_group = get_neuron_encoder_tp_group()
         self.world_size = self.tp_group.world_size
 
         # >>> PARALLELISM: Merged hidden dim sharded across vision TP <<<
@@ -705,10 +706,10 @@ class Qwen3VLVisionModel(nn.Module):
 
         # >>> PARALLELISM: Vision DP group for block scatter/gather <<<
         from vllm_neuron.parallel.neuron_parallel_state import (
-            get_neuron_vision_dp_group,
+            get_neuron_encoder_dp_group,
         )
 
-        self.dp_group = get_neuron_vision_dp_group()
+        self.dp_group = get_neuron_encoder_dp_group()
         self.dp_size = self.dp_group.world_size if self.dp_group else 1
 
         self.patch_embed = Qwen3VLVisionPatchEmbed(
@@ -796,17 +797,23 @@ class Qwen3VLVisionModel(nn.Module):
                 f"num_blocks ({pixel_values.shape[0]}) must be divisible by "
                 f"dp_size ({self.dp_size})"
             )
-            dp_rank = self.dp_group.rank_in_group
             blocks_per_rank = pixel_values.shape[0] // self.dp_size
-            start = dp_rank * blocks_per_rank
-            end = start + blocks_per_rank
-            pixel_values = pixel_values[start:end]
-            pos_emb_idx = pos_emb_idx[:, start:end]
-            pos_emb_weight = pos_emb_weight[:, start:end]
-            cos = cos[start:end]
-            sin = sin[start:end]
-            bound_min = bound_min[start:end]
-            bound_max = bound_max[start:end]
+            dp_offset = (
+                self.dp_group.rank_in_group_tensor.to(torch.int64) * blocks_per_rank
+            )
+            dp_indices = (
+                torch.arange(
+                    blocks_per_rank, device=pixel_values.device, dtype=torch.int64
+                )
+                + dp_offset
+            )
+            pixel_values = pixel_values.index_select(0, dp_indices)
+            pos_emb_idx = pos_emb_idx.index_select(1, dp_indices)
+            pos_emb_weight = pos_emb_weight.index_select(1, dp_indices)
+            cos = cos.index_select(0, dp_indices)
+            sin = sin.index_select(0, dp_indices)
+            bound_min = bound_min.index_select(0, dp_indices)
+            bound_max = bound_max.index_select(0, dp_indices)
 
         # Pad the attention sequence dim up to a multiple of _ATTN_SEQ_ALIGN (see
         # the constant for why). Pad rows carry bound_min == bound_max == 0 so
@@ -943,11 +950,11 @@ class Qwen3VLVisionModel(nn.Module):
     ) -> None:
         """Load weights from a HuggingFace safetensors checkpoint."""
         from vllm_neuron.parallel.neuron_parallel_state import (
-            get_neuron_vision_tp_group,
+            get_neuron_encoder_tp_group,
         )
         from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 
-        tp_group = get_neuron_vision_tp_group()
+        tp_group = get_neuron_encoder_tp_group()
         tp_rank = tp_group.rank_in_group
         tp_size = tp_group.world_size
 

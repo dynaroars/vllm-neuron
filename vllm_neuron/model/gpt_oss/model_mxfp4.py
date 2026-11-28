@@ -61,8 +61,10 @@ from nkilib.core.utils.common_types import (
     ActFnType,
     ExpertAffinityScaleMode,
     MoEAllToAllVStrategy,
-    RouterActFnType,
+    OProjAttentionLayout,
+    QKVOutputLayout,
     QuantizationType,
+    RouterActFnType,
 )
 from nkilib.core.moe.moe_cte.moe_cte import MoECTEImplementation
 
@@ -79,9 +81,13 @@ from vllm_neuron.model.gpt_oss.weight_loaders_mxfp4 import (
     expert_parallel_mxfp4_gate_up_scale_loader,
     fused_qkv_bias_loader as mxfp4_fused_qkv_bias_loader,
     fused_qkv_shuffling_weight_loader,
+    natural_hidden_weight_loader,
     o_proj_weight_loader as mxfp4_o_proj_weight_loader,
     shuffling_weight_loader,
+    swizzle_router_weight_loader,
 )
+
+from vllm_neuron.parallel.neuron_parallel_state import shard_select
 
 from .config import GptOssConfig
 from .model_bf16 import _precompute_decode_attn_masks
@@ -407,10 +413,15 @@ class GptOssAttention(nn.Module):
         self.fp8_packed = False
 
         # KV cache quantization scales are set during weight loading.
+        # Register them as (non-persistent) buffers so model.to(device) — in
+        # particular the .to("meta") the CPU-compile runner applies after the
+        # lite weight load — relocates them alongside the activations. Bare
+        # attributes would stay on their load device (cpu) and collide with the
+        # meta decode graph (the (1,1)-on-cpu regression, PR #2506).
         # We also need floats since tensor.item() causes a graph break,
         # and kernels currently use floats for perf reasons.
-        self.k_scale = None
-        self.v_scale = None
+        self.register_buffer("k_scale", None, persistent=False)
+        self.register_buffer("v_scale", None, persistent=False)
         self.k_scale_float = 1.0
         self.v_scale_float = 1.0
 
@@ -597,6 +608,9 @@ class GptOssAttention(nn.Module):
         # (qkv_cte + swa_fused_cte + attention_segmented_cte all speak the same
         # 5D per-head packed layout that bind_kv_cache allocates).
         used_swa_fused = False
+        # True when attention returned [Nh, Dh, T] (tp_out=True) rather than
+        # [Nh, T, Dh]; selects the o_proj attention_layout below.
+        attn_out_is_d_major = False
         if kv_segment_size:
             # attention_segmented_cte cannot read a non-packed FP8 K cache;
             # fail fast on the unsupported combo (see helper for rationale).
@@ -702,12 +716,14 @@ class GptOssAttention(nn.Module):
                     # to a size-1 batch, tripping an out-of-bound slot_mapping
                     # access on the packed-FP8 prefill path.
                     slot_mapping=slot_mapping_clamped,
+                    # Emit Q as [B, N, S, d], the layout segmented_attention reads,
+                    # which deletes the relayout transpose below -- a full
+                    # [N, S, d] HBM round trip per dense layer.
+                    output_layout=QKVOutputLayout.BNSd,
                 )
-                q = (
-                    q.squeeze(0)
-                    .view(tokens, self.num_attention_heads_per_rank, self.head_dim)
-                    .transpose(0, 1)
-                )
+                # Already [B, N, S, d] with B == 1, which is the [Nh, T, Dh]
+                # attention wants -- no view/transpose needed.
+                q = q.squeeze(0)
 
                 # FP8 KV dequant for the segmented read: the in-kernel write
                 # stored K/s_ckpt (= K*self.k_scale, identical bytes to the old
@@ -729,9 +745,13 @@ class GptOssAttention(nn.Module):
                     sliding_window=self.sliding_window,
                     sink=self.sinks.unsqueeze(1),
                     tp_q=True,
+                    # Land O as [Nh, d, S] so normalize uses dma_transpose instead
+                    # of nc_transpose + a PSUM eviction. o_proj below switches to
+                    # BNdS to consume it.
                     tp_out=True,
                     fp8_packed=self.fp8_packed,
-                )  # [Nh, Dh, T]
+                )  # [Nh, Dh, T] because tp_out=True
+                attn_out_is_d_major = True
                 if self.v_scale_float != 1.0:
                     attn_output = attn_output / self.v_scale_float
         else:
@@ -774,16 +794,24 @@ class GptOssAttention(nn.Module):
                 sliding_window=self.sliding_window,
                 sink=self.sinks.unsqueeze(1),
                 tp_q=False,
-                tp_out=True,
-            )  # [Nh, Dh, T]
+                tp_out=False,
+            )  # [Nh, T, Dh]
 
         # The fused-SWA kernel already applied the output projection internally;
         # only the qkv+segmented and full-prefill paths need the external o_proj.
         if not used_swa_fused:
+            # The segmented path returns [Nh, Dh, T] when tp_out=True; the
+            # full-prefill flash path still returns [Nh, T, Dh]. This o_proj call
+            # serves both, so the layout has to follow whichever ran.
             attn_output = NF.o_proj(
                 attn_output.unsqueeze(0),
                 self.o_proj_weight,
                 self.o_proj_bias.unsqueeze(0),
+                attention_layout=(
+                    OProjAttentionLayout.BNdS
+                    if attn_out_is_d_major
+                    else OProjAttentionLayout.BNSd
+                ),
             ).squeeze(0)
 
         # >>> PARALLELISM: Reduce-scatter to return to SP layout <<<
@@ -908,7 +936,10 @@ class GptOssAttention(nn.Module):
         # in place and the FX aliasing pass threads the write back to the
         # K_cache/V_cache tensors passed in. With update_cache=True the API
         # returns only the attention output.
-        output = NF.attention_decode(
+        # The packed-fallback bucket hands the kernel a COMPUTED TEMPORARY, whose
+        # aliased in-kernel write is dropped; consume the alias OUTPUT instead.
+        _needs_k_back = self.fp8_packed and not use_packed_kernel
+        _decode_result = NF.attention_decode(
             X=X,
             X_hidden_dim_actual=self.unpadded_hidden_size,
             rmsnorm_X_enabled=False,
@@ -944,13 +975,27 @@ class GptOssAttention(nn.Module):
             if self.attention_dp_group
             else None,
             attention_dp_rank=self.attention_dp_rank,
+            # SPMD: also pass the stamped rank tensor so the KV-batch slice
+            # (`k[dp_rank*B_local:(dp_rank+1)*B_local]`) can be rewritten as
+            # `index_select(arange + dp_rank*B_local)` and stay rank-invariant.
+            attention_dp_rank_tensor=(
+                self.attention_dp_group.rank_in_group_tensor
+                if self.attention_dp_group is not None and self.attention_dp_size > 1
+                else None
+            ),
             kv_needs_a2a=self.kv_needs_a2a,
+            return_updated_kv=_needs_k_back,
         )
+        if _needs_k_back:
+            output, _k_updated, _v_updated = _decode_result
+        else:
+            output = _decode_result
 
         # Non-viable packed bucket: re-swizzle the updated standard-layout
         # buffer back into the packed cache.
-        if self.fp8_packed and not use_packed_kernel:
-            self.k_cache.copy_(_swizzle_packed_k(k_cache_arg))
+        # Use the kernel's RETURNED K: k_cache_arg is the PRE-kernel temp.
+        if _needs_k_back:
+            self.k_cache.copy_(_swizzle_packed_k(_k_updated))
 
         # >>> PARALLELISM: Sum O-proj partials across TP * attn_dp <<<
         # ReduceScatter[TP] (token-shard to [T/tp, H]) on the all2all path and on
@@ -1081,10 +1126,25 @@ class GptOssExperts(nn.Module):
 
         # >>> PARALLELISM: Router weights replicated on all ranks (NOT EP-sharded) <<<
         self.router_weight = nn.Parameter(
-            torch.empty(self.total_num_experts, self.hidden_size, dtype=torch.float16)
+            torch.empty(self.total_num_experts, self.hidden_size, dtype=torch.bfloat16)
         )
         self.router_bias = nn.Parameter(
-            torch.zeros(self.total_num_experts, dtype=torch.float16)
+            torch.zeros(self.total_num_experts, dtype=torch.bfloat16)
+        )
+
+        # Prefill-only weight copies in the FUSED rmsnorm_mx_prefill kernel's layout.
+        # The router weight and post-attn gamma are SHARED by prefill and decode, but the two
+        # paths want INCOMPATIBLE H layouts: decode (moe_block_tkg / rmsnorm_router_topk_tkg)
+        # reads the model's shuffled-H order (self.router_weight / post_attention_layernorm.weight);
+        # the fused prefill kernel wants the router in swizzle-H (h512*512+4p+q) and gamma in
+        # natural H. So load a second copy in the fused layout instead of re-permuting each prefill
+        # forward. The shuffled-H params stay untouched, so decode is bit-identical to the
+        # non-fused path.
+        self.router_weight_prefill = nn.Parameter(
+            torch.empty(self.total_num_experts, self.hidden_size, dtype=torch.bfloat16)
+        )
+        self.gamma_prefill = nn.Parameter(
+            torch.empty(self.hidden_size, dtype=config.torch_dtype)
         )
 
         # <-- MXFP4: Expert weights in tiled format (uint16 blocks + uint8 scales)
@@ -1166,7 +1226,10 @@ class GptOssExperts(nn.Module):
         # total_num_experts when ep_degree == 1).
         num_local_experts = len(local_expert_indices)
 
-        # Router and norm: shuffled hidden dim, no shard
+        # Router and norm: shuffled hidden dim, no shard. These SHARED params are consumed
+        # by the decode path (moe_block_tkg / rmsnorm_router_topk_tkg), which expects the
+        # model's shuffled-H order -- so they keep the base loaders. The fused prefill kernel
+        # reads its own natural/swizzle-H copies (router_weight_prefill / gamma_prefill) below.
         set_weight_loader(
             self.router_weight,
             shuffling_weight_loader(
@@ -1181,6 +1244,20 @@ class GptOssExperts(nn.Module):
                 shuffle_dim=0,
                 expected_shard_shape=(self.hidden_size,),
                 shard_spec=None,
+            ),
+        )
+        # Fused prefill copies: the rmsnorm_mx_prefill kernel wants the router weight in
+        # swizzle-H (h512*512+4p+q) and the post-attn gamma in natural H order.
+        set_weight_loader(
+            self.router_weight_prefill,
+            swizzle_router_weight_loader(
+                expected_shard_shape=(self.total_num_experts, self.hidden_size),
+            ),
+        )
+        set_weight_loader(
+            self.gamma_prefill,
+            natural_hidden_weight_loader(
+                expected_shard_shape=(self.hidden_size,),
             ),
         )
 
@@ -1282,13 +1359,51 @@ class GptOssExperts(nn.Module):
         )
         set_weight_loader(self.down_proj_bias, with_rank_override(down_bias, rank=_ro))
 
-    def forward(self, hidden_states, positions, is_decode, rank, rsag_dispatch=False):
+    def forward(
+        self,
+        hidden_states,
+        positions,
+        is_decode,
+        rank,
+        rsag_dispatch=False,
+        residual=None,
+    ):
         if is_decode:
             return self.forward_decode(hidden_states, rank, rsag_dispatch=rsag_dispatch)
         else:
-            return self.forward_prefill(hidden_states, positions, rank)
+            # residual set -> prefill fuses the post-attention add and returns (out, sum).
+            return self.forward_prefill(
+                hidden_states, positions, rank, residual=residual
+            )
 
-    def _run_moe_block_tkg(self, hidden_states):
+    def _ep_rank_id(self, rank):
+        """Return the ``[[ep_rank]]`` int32 kernel input as a runtime tensor.
+
+        Sourced from the EP process group's on-device ``rank_in_group_tensor``
+        (stamped by ``stamp_spmd_rank_tensors``), which is exactly
+        ``get_neuron_ep_rank()`` expressed as a graph input rather than a baked
+        Python constant — so the traced graph is identical across ranks (SPMD).
+
+        This deliberately does NOT derive the value from the model-forward
+        ``rank`` kwarg: that kwarg is the tensor-parallel-local rank (range
+        ``[0, tp_degree)``), from which the EP-partition index cannot be
+        recovered (``(tp_local % (ep*tp)) // tp`` collapses to 0). The EP group's
+        own rank tensor is the correct, group-local source. ``rank`` is accepted
+        for signature compatibility but unused.
+
+        With ``ep_degree == 1`` the EP group is single-rank, so this is a
+        constant ``[[0]]`` on every rank.
+        """
+        if self.ep_degree <= 1:
+            return torch.zeros(
+                (1, 1), dtype=torch.int32, device=self.gate_up_proj_weight.device
+            )
+        from vllm_neuron.parallel.neuron_parallel_state import get_neuron_ep_group
+
+        ep_rank_tensor = get_neuron_ep_group().rank_in_group_tensor
+        return ep_rank_tensor.reshape(1, 1).to(torch.int32)
+
+    def _run_moe_block_tkg(self, hidden_states, rank):
         """Run the fused MoE decode kernel.
 
         >>> PARALLELISM: use_all_experts and rank_id for EP <<<
@@ -1305,9 +1420,7 @@ class GptOssExperts(nn.Module):
         )
         rank_id = None
         if use_all_experts:
-            rank_id = torch.tensor(
-                [[self.ep_rank]], dtype=torch.int32, device=hidden_states.device
-            )
+            rank_id = self._ep_rank_id(rank)
 
         intermediate_size_per_partition = self.gate_up_proj_weight.shape[-1]
         num_I_TP_blocks = math.ceil(intermediate_size_per_partition / 512.0)
@@ -1342,13 +1455,13 @@ class GptOssExperts(nn.Module):
             gate_clamp_lower_limit=None,
             up_clamp_upper_limit=self.limit + 1,
             up_clamp_lower_limit=-self.limit + 1,
-            router_mm_dtype=nl.float16,
+            router_mm_dtype=nl.bfloat16,
             hidden_actual=self.unpadded_hidden_size,
             is_all_expert=use_all_experts,
             skip_router_logits=True,
         )
 
-    def _run_moe_tkg(self, hidden_states):
+    def _run_moe_tkg(self, hidden_states, rank):
         """Run the MoE expert MLP decode kernel.
 
         >>> PARALLELISM: is_all_expert, is_all_expert_dynamic for EP
@@ -1357,9 +1470,7 @@ class GptOssExperts(nn.Module):
         <-- MXFP4: Passes scale params to kernel
         """
         total_tokens = hidden_states.shape[0]
-        rank_id = torch.tensor(
-            [[self.ep_rank]], dtype=torch.int32, device=hidden_states.device
-        )
+        rank_id = self._ep_rank_id(rank)
 
         intermediate_size_per_partition = self.gate_up_proj_weight.shape[-1]
         num_I_TP_blocks = math.ceil(intermediate_size_per_partition / 512.0)
@@ -1428,7 +1539,7 @@ class GptOssExperts(nn.Module):
                     hidden_actual=self.unpadded_hidden_size,
                     # <-- MXFP4: Quantize to MXFP8 before all2all-v collective
                     quantization_type=QuantizationType.MX,
-                    router_mm_dtype=torch.float16,
+                    router_mm_dtype=torch.bfloat16,
                     router_act_fn=RouterActFnType.SOFTMAX,
                 )
             )
@@ -1449,7 +1560,7 @@ class GptOssExperts(nn.Module):
 
         # Dispatch to MoE kernel based on collective strategy
         moe_func = self._run_moe_tkg if self.use_all2all else self._run_moe_block_tkg
-        output = moe_func(hidden_states)
+        output = moe_func(hidden_states, rank)
 
         # >>> PARALLELISM: EP A2A-v combine + TopK reduction
         if self.use_all2all:
@@ -1462,30 +1573,46 @@ class GptOssExperts(nn.Module):
                 output = self.wide_ep_group.reduce_scatter(output, dim=0)
             else:
                 output = self.wide_ep_group.all_reduce(output)
-                dp_rank = self.dp_group.rank_in_group
-                tokens_per_dp = output.shape[0] // self.dp_size
-                output = output[dp_rank * tokens_per_dp : (dp_rank + 1) * tokens_per_dp]
+                # SPMD: shard_select keeps the per-DP-replica slice offset a
+                # runtime graph input.
+                output = shard_select(output, 0, self.dp_group, n_shards=self.dp_size)
         elif self.moe_group.world_size > 1:
             output = self.moe_group.all_reduce(output)
 
         return output
 
-    def forward_prefill(self, hidden_states, positions, rank):
-        hidden_states = self.post_attention_layernorm(hidden_states)
-
-        expert_affinities = NF.router(
+    def forward_prefill(self, hidden_states, positions, rank, residual=None):
+        # Fused RMSNorm + MX-quantize + router (gpt-oss mxfp4, Trn3+). The kernel takes natural-H
+        # hidden (de-interleaved) + swizzle-H router weight. It returns moe_hidden: the fp8 packed
+        # [hidden | scale | affinities] row VIEWED AS THE AFFINITIES DTYPE (bf16 here, since
+        # router_act_fn=SOFTMAX), so the affinity tail reads as a plain slice. pack_affinities
+        # folds the affinities into the row so one gather carries them. The post-attention residual
+        # add is fused INTO this launch: pass residual, and read the pre-norm sum from fused_out[2].
+        # gamma_prefill (natural-H) and router_weight_prefill (swizzle-H) are the fused-layout
+        # copies; the shared self.post_attention_layernorm.weight / self.router_weight stay in
+        # shuffled-H for the decode kernels (see __init__: incompatible-layout weight buffers).
+        fused_out = NF.rmsnorm_mx_prefill(
             hidden_states=hidden_states,
-            router_weights=self.router_weight.T,
-            top_k=self.num_experts_per_token,
+            hidden_interleaved=True,
+            gamma=self.gamma_prefill,
+            router_weights=self.router_weight_prefill.T,
             router_bias=self.router_bias,
-            activation="softmax",
-            computation_dtype=torch.float16,
+            eps=self.rms_norm_eps,
+            top_k=self.num_experts_per_token,
+            router_act_fn=RouterActFnType.SOFTMAX,
+            unpadded_hidden_size=self.unpadded_hidden_size,
+            pack_affinities=True,
+            residual=residual,
         )
+        moe_hidden = fused_out[0]
+        # Pre-norm sum (hidden + residual); the layer uses it as the next residual.
+        output_residual = fused_out[2] if residual is not None else None
+        # Affinities ride inside moe_hidden; sliced out after the gather below.
+        expert_affinities = None
 
-        # >>> PARALLELISM: All-gather from SP <<<
+        # >>> PARALLELISM: All-gather from SP <<< (one gather carries the affinity tail too)
         if self.tp_group.world_size > 1:
-            expert_affinities = self.tp_group.all_gather(expert_affinities, dim=0)
-            hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
+            moe_hidden = self.tp_group.all_gather(moe_hidden, dim=0)
 
         # Compute padding mask from positions (True = real token, False = padding).
         # Must be computed before cross-DP gather since positions from different
@@ -1498,18 +1625,52 @@ class GptOssExperts(nn.Module):
 
         # >>> PARALLELISM: Cross-DP EP gather — collect tokens from all DP replicas <<<
         if self.cross_dp_ep:
-            expert_affinities = self.dp_group.all_gather(expert_affinities, dim=0)
-            hidden_states = self.dp_group.all_gather(hidden_states, dim=0)
+            moe_hidden = self.dp_group.all_gather(moe_hidden, dim=0)
             if padding_mask is not None:
                 padding_mask = self.dp_group.all_gather(padding_mask, dim=0)
 
+        # Dense [T, E] affinity mask sliced from the gathered moe_hidden tail (no collective);
+        # build_blockwise_mapping only reads `!= 0` (moe_cte reads the values in-kernel).
+        expert_affinities = NF.slice_affinities_from_packed(
+            moe_hidden,
+            hidden_size=self.hidden_size,
+            num_experts=self.total_num_experts,
+        )
+
         # >>> PARALLELISM: Map global affinities to local experts <<<
+        # The in-kernel packed read indexes the tail by the LOCAL block_expert, but the tail
+        # holds GLOBAL affinities. The moe_cte kernel derives the global expert base on-device
+        # (global_expert = block_expert + ep_rank * num_local_experts) and REQUIRES the ep_rank
+        # tensor for EVERY packed-affinity call -- even at EP1, where it is rank 0. So build it
+        # unconditionally; only the affinity SLICING to this rank's experts is EP>1-only (at EP1
+        # all experts are local, so the dense tail is already this rank's affinities).
+        # Source the kernel input from the EP group's on-device rank tensor, not the Python
+        # ``self.ep_rank`` — a baked constant traces a different graph per rank.
+        ep_rank_tensor = self._ep_rank_id(rank)
         if self.ep_degree > 1:
-            local_expert_indices = torch.arange(
-                self.ep_rank * self.num_local_experts,
-                (self.ep_rank + 1) * self.num_local_experts,
-                device=hidden_states.device,
-                dtype=torch.int32,
+            # Local-expert base offset from the EP group's on-device
+            # rank_in_group_tensor (stamped SPMD tensor == get_neuron_ep_rank()),
+            # NOT the tp-local ``rank`` kwarg (from which the EP index can't be
+            # recovered). Keeps the traced graph identical across ranks.
+            #
+            # Keep ep_rank as a 1-D tensor (shape (1,)) — do NOT reshape to a
+            # 0-D scalar. Under chunked prefill (max_num_batched_tokens < max_model_len)
+            # dynamo constant-folds the 0-D reshape into a Python scalar and bakes
+            # ``torch.arange(k*N, (k+1)*N)`` into the FX graph per rank, splintering
+            # the compile cache. The 1-D form threads through arithmetic without
+            # collapsing, so all ranks trace one identical graph.
+            from vllm_neuron.parallel.neuron_parallel_state import (
+                get_neuron_ep_group,
+            )
+
+            ep_rank = get_neuron_ep_group().rank_in_group_tensor.to(torch.int32)
+            local_expert_indices = (
+                torch.arange(
+                    self.num_local_experts,
+                    device=hidden_states.device,
+                    dtype=torch.int32,
+                )
+                + ep_rank * self.num_local_experts
             )
             expert_affinities = NF.get_local_expert_affinities(
                 expert_affinities, local_expert_indices
@@ -1520,8 +1681,9 @@ class GptOssExperts(nn.Module):
         # the EP partition. For pure TP this is the full tp_group; for pure EP
         # it is a single-rank group (no sharding); for variable EP+TP it is
         # the TP sub-group within the EP partition.
+        # _expert_affinities_masked unused: moe_cte reads affinities from the packed tail.
         (
-            expert_affinities_masked,
+            _expert_affinities_masked,
             token_position_to_id,
             block_to_expert,
             conditions,
@@ -1542,12 +1704,15 @@ class GptOssExperts(nn.Module):
         num_I_TP_blocks = math.ceil(I_TP / 512)
         I_TP_block_size = I_TP // num_I_TP_blocks
 
-        # <-- MXFP4: shard_on_block_mx implementation with scale params
+        # <-- MXFP4: shard_on_block_mx. expert_affinities_masked=None selects the in-kernel
+        # packed-tail affinity read (moe_cte detects the packed path from the None).
         output = NF.moe_cte(
             implementation=MoECTEImplementation.shard_on_block_mx,
             conditions=conditions,
-            hidden_states=hidden_states,
-            expert_affinities_masked=expert_affinities_masked,
+            hidden_states=moe_hidden,
+            expert_affinities_masked=None,
+            # EP-rank tensor: the kernel derives the global expert base for the packed read.
+            ep_rank=ep_rank_tensor,
             gate_up_proj_weight=self.gate_up_proj_weight,
             down_proj_weight=self.down_proj_weight,
             gate_and_up_proj_bias=self.gate_up_proj_bias.reshape(
@@ -1578,28 +1743,29 @@ class GptOssExperts(nn.Module):
             # max(1, ceil(ceil(T*top_k / ep_degree) / block_size)).
             top_k=self.num_experts_per_token,
             ep_degree=self.ep_degree,
+            # use_packed_scales left default (False): our weight-scale loaders emit the
+            # standard layout; the hidden MX scales fold internally on the fp8-hidden path.
         )
 
         # >>> PARALLELISM: Cross-DP EP all-reduce and slice <<<
+        # SPMD: both slices go through shard_select, which derives the offset
+        # from the group's stamped rank tensor so per-DP-replica / per-TP-rank
+        # offsets stay runtime graph inputs (Python-int slices would splinter
+        # the compile cache into one NEFF per rank).
         if self.cross_dp_ep:
             # All-reduce across entire world (all TP and DP ranks)
             output = self.wide_ep_group.all_reduce(output)
-            # Slice to keep only this DP replica's tokens
-            dp_rank = self.dp_group.rank_in_group
-            tokens_per_dp = output.shape[0] // self.dp_size
-            start_idx = dp_rank * tokens_per_dp
-            end_idx = start_idx + tokens_per_dp
-            output = output[start_idx:end_idx]
-            # Slice to keep only this TP rank's SP chunk
-            tp_rank = self.moe_group.rank_in_group
-            tokens_per_tp = output.shape[0] // self.moe_group.world_size
-            start_idx = tp_rank * tokens_per_tp
-            end_idx = start_idx + tokens_per_tp
-            output = output[start_idx:end_idx]
+            # Keep only this DP replica's tokens, then this TP rank's SP chunk.
+            output = shard_select(output, 0, self.dp_group, n_shards=self.dp_size)
+            output = shard_select(output, 0, self.moe_group)
         # >>> PARALLELISM: Combine expert results and return to SP layout <<<
         elif self.moe_group.world_size > 1:
             output = self.moe_group.reduce_scatter(output, dim=0)
 
+        # output_residual is the fused pre-norm sum, still in this rank's SP token layout (the
+        # kernel ran before the all-gather), so it lines up with `output` after the combine.
+        if output_residual is not None:
+            return output, output_residual
         return output
 
 
@@ -1614,7 +1780,15 @@ class GptOssMLP(nn.Module):
         self.experts = GptOssExperts(config)
         self.dtype = config.torch_dtype
 
-    def forward(self, hidden_states, positions, is_decode, rank, rsag_dispatch=False):
+    def forward(
+        self,
+        hidden_states,
+        positions,
+        is_decode,
+        rank,
+        rsag_dispatch=False,
+        residual=None,
+    ):
         hidden_states = hidden_states.to(self.dtype)
         return self.experts(
             hidden_states,
@@ -1622,6 +1796,7 @@ class GptOssMLP(nn.Module):
             is_decode=is_decode,
             rank=rank,
             rsag_dispatch=rsag_dispatch,
+            residual=residual,
         )
 
 
@@ -1636,17 +1811,30 @@ def _dp_transition(
     target_group,
     dim: int = 0,
 ) -> torch.Tensor:
-    """Transition tensor between DP gathered states."""
+    """Transition tensor between DP gathered states.
+
+    SPMD: rank offsets are derived from the stamped ``rank_in_group_tensor``
+    and applied via ``index_select`` (narrow's start must be a Python int, so
+    a runtime-derived offset would splinter the compile cache).
+    """
     current_dp = current_group.world_size
     target_dp = target_group.world_size
     if current_dp == target_dp:
         return x
+    # 1-D rank tensor (shape (1,)) — do NOT ``.reshape(())`` to 0-D. Under
+    # chunked prefill dynamo constant-folds the 0-D scalar and bakes per-rank
+    # slices into the FX graph. Broadcasting through arange stays rank-invariant.
+    rank_tensor = current_group.rank_in_group_tensor.to(torch.int64)
     if current_dp > target_dp:
         per_dp = x.shape[dim] // current_dp
-        start = (current_group.rank_in_group // target_dp) * target_dp * per_dp
-        return x.narrow(dim, start, target_dp * per_dp)
+        length = target_dp * per_dp
+        start = (rank_tensor // target_dp) * target_dp * per_dp
+        idx = torch.arange(length, device=x.device, dtype=torch.int64) + start
+        return x.index_select(dim, idx)
     per_dp = x.shape[dim] // current_dp
-    x = x.narrow(dim, current_group.rank_in_group * per_dp, per_dp)
+    start = rank_tensor * per_dp
+    idx = torch.arange(per_dp, device=x.device, dtype=torch.int64) + start
+    x = x.index_select(dim, idx)
     return target_group.all_gather(x, dim=dim)
 
 
@@ -1725,12 +1913,19 @@ class GptOssDecoderLayer(nn.Module):
         attn_metadata=None,
         attn_mask=None,
         rank=None,
+        residual=None,
     ):
         is_decode = self._is_decode(attn_metadata)
 
         if not is_decode:
+            # Prefill returns (mlp_out, residual). Decode returns one tensor.
             return self._forward_prefill(
-                hidden_states, positions, position_embeddings, attn_metadata, rank
+                hidden_states,
+                positions,
+                position_embeddings,
+                attn_metadata,
+                rank,
+                residual=residual,
             )
 
         return self._forward_decode(
@@ -1775,12 +1970,12 @@ class GptOssDecoderLayer(nn.Module):
         )
 
         # rsag_dispatch: attention exits token-sharded [B_local*S/tp, H], so
-        # narrow the TP-replicated residual to this rank's matching token range
-        # (a plain slice, not reduce_scatter, which would sum the replicas).
+        # select this rank's matching token range out of the TP-replicated
+        # residual (a slice, not reduce_scatter, which would sum the replicas).
+        # shard_select derives the offset from tp_group's stamped rank tensor,
+        # so the offset is a runtime graph input rather than a baked constant.
         if rsag_dispatch:
-            tp_rank = self.tp_group.rank_in_group
-            per_rank = residual.shape[0] // self.world_size
-            residual = residual.narrow(0, tp_rank * per_rank, per_rank)
+            residual = shard_select(residual, 0, self.tp_group)
 
         hidden_states = residual + hidden_states
 
@@ -1806,25 +2001,61 @@ class GptOssDecoderLayer(nn.Module):
         return hidden_states
 
     def _forward_prefill(
-        self, hidden_states, positions, position_embeddings, attn_metadata, rank
+        self,
+        hidden_states,
+        positions,
+        position_embeddings,
+        attn_metadata,
+        rank,
+        residual=None,
     ):
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+        """Prefill. Returns ``(mlp_out, residual)``.
+
+        ``residual`` is the previous layer's residual, which this layer's norm adds. It is
+        None for the first layer, which has nothing to add. The caller adds the two return
+        values, or gives them to the next layer, which fuses the add into its norm.
+        """
+        if residual is None:
+            # Layer 0: no previous layer, so there is no add to fuse.
+            residual = hidden_states
+            hidden_states, _ = NF.rmsnorm_residual_prefill(
+                hidden_states,
+                gamma=self.input_layernorm.weight,
+                residual=None,
+                eps=self.input_layernorm.variance_epsilon,
+                unpadded_hidden_size=self.input_layernorm.unpadded_hidden_size,
+            )
+        else:
+            # The previous layer's post-MoE add is fused into this norm. The kernel returns
+            # the sum, which becomes this layer's residual.
+            hidden_states, residual = NF.rmsnorm_residual_prefill(
+                hidden_states,
+                gamma=self.input_layernorm.weight,
+                residual=residual,
+                eps=self.input_layernorm.variance_epsilon,
+                unpadded_hidden_size=self.input_layernorm.unpadded_hidden_size,
+            )
+
         hidden_states = self.self_attn(
             hidden_states=hidden_states,
             positions=positions,
             position_embeddings=position_embeddings,
             attn_metadata=attn_metadata,
         )
-        hidden_states = residual + hidden_states
 
-        residual = hidden_states
-        hidden_states = self.mlp(
-            hidden_states, positions=positions, is_decode=False, rank=rank
+        # The post-attention add is fused into the MoE's rmsnorm_mx_prefill launch: it adds
+        # residual before the norm on the DMA engine and returns the sum, which is both what the
+        # norm consumed and the residual for the post-MoE add. Prefill has no DP transition
+        # between the two, so nothing else needs the summed tensor first.
+        hidden_states, residual = self.mlp(
+            hidden_states,
+            positions=positions,
+            is_decode=False,
+            rank=rank,
+            residual=residual,
         )
-        hidden_states = residual + hidden_states
-
-        return hidden_states
+        # The post-MoE add is deferred, so the next layer's norm can fuse it.
+        return hidden_states, residual
 
 
 # =============================================================================
@@ -1854,6 +2085,7 @@ class GptOssModel(nn.Module):
         emb_tp_group = get_neuron_embedding_tp_group()
         emb_device_group = emb_tp_group.device_group
         self.embedding_dp_group = get_neuron_embedding_dp_group()
+        self.embedding_tp_group = emb_tp_group
         self.embedding_tp_rank = emb_tp_group.rank_in_group
         self.mlp_dp_group = get_neuron_mlp_dp_group()
 
@@ -1929,7 +2161,12 @@ class GptOssModel(nn.Module):
 
         emb_rank = rank
         if rank is not None and self.embedding_dp_size > 1:
-            emb_rank = rank + (self.embedding_tp_rank - self.rank)
+            # SPMD: use the stamped embedding_tp_group rank tensor directly. The
+            # emb_tp_group spans TP*embedding_dp_size, so its rank_in_group is
+            # the shard index the embedding module expects. A Python-int ``rank``
+            # bakes a per-rank constant, which the libtorch RankConstantCheckPass
+            # flags under NEURON_LIBTORCH_SPMD_STRICT=1.
+            emb_rank = self.embedding_tp_group.rank_in_group_tensor.to(rank.dtype)
         # SP-shard across tp_group on the all2all decode path (mirrors prefill); the matching AG is at end-of-forward.
         sp_sharded = is_prefill or self.use_all2all
         hidden_states = self.embed_tokens(
@@ -1993,21 +2230,42 @@ class GptOssModel(nn.Module):
             )
 
         aux_hidden_states = []
+        # Prefill defers each layer's post-MoE add so the next layer's norm can fuse it, so
+        # the residual travels between layers. Decode adds in the layer and leaves this None.
+        residual = None
         for idx, decoder_layer in enumerate(self.layers):
             if idx in self.aux_hidden_state_layers:
-                aux_hidden_states.append(hidden_states)
+                # Rebuild the residual-stream point, because the add is deferred.
+                aux_hidden_states.append(
+                    hidden_states if residual is None else hidden_states + residual
+                )
             # <-- MODEL-SPECIFIC: Sliding window on alternating (even) layers
             attn_mask = swa_mask if idx % 2 == 0 else full_mask
-            hidden_states = decoder_layer(
+            layer_out = decoder_layer(
                 hidden_states,
                 positions=positions,
                 position_embeddings=position_embeddings,
                 attn_mask=attn_mask,
                 attn_metadata=attn_metadata,
                 rank=rank,
+                residual=residual,
             )
+            if is_prefill:
+                hidden_states, residual = layer_out
+            else:
+                hidden_states = layer_out
 
-        hidden_states = self.norm(hidden_states)
+        # The last layer's add has no next layer, so fuse it into the final norm.
+        if residual is not None:
+            hidden_states, _ = NF.rmsnorm_residual_prefill(
+                hidden_states,
+                gamma=self.norm.weight,
+                residual=residual,
+                eps=self.norm.variance_epsilon,
+                unpadded_hidden_size=self.norm.unpadded_hidden_size,
+            )
+        else:
+            hidden_states = self.norm(hidden_states)
 
         # >>> PARALLELISM: SP all-gather <<<
         # All-gather the SP-sharded hidden_states so downstream (lm_head/sampler/Eagle3) sees the full sequence.
@@ -2029,6 +2287,10 @@ class GptOssModel(nn.Module):
 
 @async_speculative_decoding
 class GptOssForCausalLM(nn.Module, SupportsEagle3):
+    # The forward assembles the decode input_ids on the device, so the runner may send the
+    # in-graph reorder arguments. A model without this attribute keeps the host swap path.
+    supports_async_reorder = True
+
     def __init__(self, config: GptOssConfig, batch_size: int):
         super().__init__()
         self.config = config
@@ -2101,6 +2363,13 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
                 process_group=lm_head_device_group,
             )
 
+        # Synthetic rejection-sampling conditional rates (None => standard).
+        from vllm_neuron.nn.rejection_sampler import (
+            resolve_synthetic_conditional_rates,
+        )
+
+        self._synthetic_conditional_rates = resolve_synthetic_conditional_rates()
+
     @torch.no_grad()
     def forward(
         self,
@@ -2131,6 +2400,30 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
                 f"Prompt Length ({T}) must be > world_size ({self.world_size}) for SP."
             )
 
+        # Assemble the decode input_ids on the device.
+        #
+        # The runner gives the device future of the previous step, plus a permutation and a
+        # mask that it builds on the host from the request ids. A request that continues takes
+        # the reordered future. A new request, a resumed request, a row that still prefills,
+        # and a padded slot take the host input_ids. The host therefore does not read the
+        # sampled tokens of the previous step back.
+        #
+        # The arguments are absent on a step that does not use the reorder, and this block is
+        # then a no-op. Remove all three arguments in every case, so a later consumer of
+        # ``**kwargs`` never sees a partial set.
+        #
+        # Keep this block identical in every model that declares supports_async_reorder.
+        # test_async_reorder.py compares them and fails on a divergence.
+        async_reorder_perm = kwargs.pop("async_reorder_perm", None)
+        async_reorder_future = kwargs.pop("async_reorder_future", None)
+        async_reorder_mask = kwargs.pop("async_reorder_mask", None)
+        if async_reorder_perm is not None:
+            input_ids = torch.where(
+                async_reorder_mask,
+                input_ids,
+                torch.index_select(async_reorder_future, 0, async_reorder_perm),
+            )
+
         hidden_states, aux_hidden_states = self.model(
             input_ids,
             positions,
@@ -2141,13 +2434,11 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
         )
 
         # >>> PARALLELISM: Slice to local before sampling position selection <<<
-        mlp_dp = self.mlp_dp_group.world_size
-        if mlp_dp > 1:
-            local_size = hidden_states.shape[0] // mlp_dp
-            dp_rank = self.mlp_dp_group.rank_in_group
-            hidden_states = hidden_states[
-                dp_rank * local_size : (dp_rank + 1) * local_size
-            ]
+        # SPMD: shard_select keeps the DP scatter offset a runtime graph input
+        # (a Python-int slice would bake per-DP-replica constants, splintering
+        # the compile cache).
+        if self.mlp_dp_group.world_size > 1:
+            hidden_states = shard_select(hidden_states, 0, self.mlp_dp_group)
 
         hidden_states_for_logits = torch.index_select(
             hidden_states, dim=0, index=sampling_positions
@@ -2186,15 +2477,30 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
             gathered_logits = self.lm_head_tp_group.all_gather(logits, dim=1)
 
         # >>> PARALLELISM: Slice back to local batch <<<
+        # SPMD: use index_select with the stamped lm_head_dp rank tensor so the
+        # DP-scatter offset stays a runtime graph input (Python-int slice would
+        # bake per-DP-replica constants, splintering the compile cache).
         if self.lm_head_dp_size > 1:
             B_local = sampling_positions.shape[0]
-            dp_rank = self.lm_head_dp_group.rank_in_group
+            # 1-D rank tensor (shape (1,)) — do NOT ``.reshape(())`` to 0-D. Under
+            # chunked prefill dynamo constant-folds the 0-D scalar; the 1-D form
+            # broadcasts through arange and stays rank-invariant.
+            dp_rank_tensor = self.lm_head_dp_group.rank_in_group_tensor.to(torch.int64)
+            _dp_offset = dp_rank_tensor * B_local
             if self.on_device_sampling_config is None:
-                logits = logits[dp_rank * B_local : (dp_rank + 1) * B_local]
+                _idx = (
+                    torch.arange(B_local, device=logits.device, dtype=torch.int64)
+                    + _dp_offset
+                )
+                logits = logits.index_select(0, _idx)
             if gathered_logits is not None:
-                gathered_logits = gathered_logits[
-                    dp_rank * B_local : (dp_rank + 1) * B_local
-                ]
+                _idx_g = (
+                    torch.arange(
+                        B_local, device=gathered_logits.device, dtype=torch.int64
+                    )
+                    + _dp_offset
+                )
+                gathered_logits = gathered_logits.index_select(0, _idx_g)
 
         # EAGLE3 draft warmup traces auxiliary hidden states using the target
         # model dtype, so the draft NEFF's input dtype is fixed at trace time.
@@ -2214,7 +2520,11 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
 
         lm_head_rank = rank
         if rank is not None and self.lm_head_dp_size > 1:
-            lm_head_rank = rank + (self.lm_head_tp_rank - self.rank)
+            # SPMD: use the stamped lm_head_tp_group rank tensor directly (same
+            # rationale as emb_rank above). A Python-int ``rank`` bakes a per-rank
+            # constant, which the libtorch RankConstantCheckPass flags under
+            # NEURON_LIBTORCH_SPMD_STRICT=1.
+            lm_head_rank = self.lm_head_tp_group.rank_in_group_tensor.to(rank.dtype)
         sampled_tokens = self.sampler(
             logits, sampling_params, logit_mask=logit_mask, tp_rank=lm_head_rank
         )
@@ -2223,9 +2533,17 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
             # desynchronize SO masks from lm_head_dp-gathered logits.
             # spec_decode_metadata is local to this worker's input batch, so
             # rejection_sampler below also expects the local lm_head_dp row slice.
+            # SPMD: index_select with the stamped rank tensor (see logits slice above).
             B_local = sampling_positions.shape[0]
-            dp_rank = self.lm_head_dp_group.rank_in_group
-            sampled_tokens = sampled_tokens[dp_rank * B_local : (dp_rank + 1) * B_local]
+            # 1-D rank tensor (shape (1,)) — see rationale above; do NOT reshape to 0-D.
+            _dp_offset_s = (
+                self.lm_head_dp_group.rank_in_group_tensor.to(torch.int64) * B_local
+            )
+            _idx_s = (
+                torch.arange(B_local, device=sampled_tokens.device, dtype=torch.int64)
+                + _dp_offset_s
+            )
+            sampled_tokens = sampled_tokens.index_select(0, _idx_s)
 
         if spec_decode_metadata is not None:
             from vllm_neuron.nn.rejection_sampler import rejection_sampler
@@ -2233,6 +2551,9 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
             rejection_sampled_tokens = rejection_sampler(
                 spec_decode_metadata,
                 sampled_tokens,
+                synthetic_conditional_rates=getattr(
+                    self, "_synthetic_conditional_rates", None
+                ),
             )
             if aux_hidden_states_concat is not None:
                 return (
@@ -2260,6 +2581,14 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
             return tuple(self.model.aux_hidden_state_layers)
         num_layers = len(self.model.layers)
         return (2, num_layers // 2, num_layers - 3)
+
+    # >>> MXFP4: the hidden dim is deinterleaved by 4 after the tail pad <<<
+    # ``_shuffle_hidden_dim`` (weight_loaders_mxfp4.py) pads the hidden axis and
+    # then deinterleaves it by 4, so a hidden state carries 4 groups of
+    # unpadded_hidden_size // 4 real values, each followed by padding. An Eagle3
+    # draft reads these hidden states, so it must load its fc in the same layout.
+    def get_eagle3_hidden_pad_groups(self) -> int:
+        return 4
 
     # >>> PARALLELISM: KV spec uses per-rank head counts (TP-sharded) <<<
     def get_kv_spec(self):
@@ -2337,6 +2666,14 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
                 f"{prefix}.mlp.router.weight"
             )
             mappings[f"{prefix}.mlp.experts.router_bias"] = f"{prefix}.mlp.router.bias"
+            # Fused-prefill copies: same checkpoint source, different H layout applied by
+            # the loader (swizzle-H router / natural-H gamma) vs the shuffled-H decode copies.
+            mappings[f"{prefix}.mlp.experts.router_weight_prefill"] = (
+                f"{prefix}.mlp.router.weight"
+            )
+            mappings[f"{prefix}.mlp.experts.gamma_prefill"] = (
+                f"{prefix}.post_attention_layernorm.weight"
+            )
 
             # <-- MXFP4: Separate blocks and scales checkpoint keys
             mappings[f"{prefix}.mlp.experts.gate_up_proj_weight"] = (

@@ -14,9 +14,11 @@ from torch import Tensor
 from torch.distributed import ProcessGroup
 from torch.distributed._functional_collectives import all_gather_tensor
 import nki
+import nki.language as nl
 from nkilib.core.max.cascaded_max import cascaded_max
 from vllm_neuron import envs
 from torch_neuronx.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 cascaded_max_jit = nki.jit()(cascaded_max)
@@ -89,11 +91,26 @@ def argmax(
     if process_group is None:
         raise ValueError("process_group must be provided for distributed argmax")
 
+    # Normalize negative dims. torch 2.13's functional all_gather_tensor
+    # (_maybe_view_chunk_cat) miscomputes the view shape for negative
+    # gather_dim (shape[gather_dim + 1:] wraps around and re-appends the whole
+    # shape), crashing Dynamo fake-tensor tracing. dim must move with
+    # gather_dim so the `gather_dim == dim` sharding-offset checks below stay
+    # consistent.
+    dim = dim % tensor.dim()
+    gather_dim = gather_dim % tensor.dim()
+
     tp_degree = torch.distributed.get_world_size(group=process_group)
 
-    # Fast path for single device
+    # Preserve the original torch path when the NKI kernel cannot run.
     if tp_degree == 1:
-        return torch.argmax(tensor, dim=dim, keepdim=keepdim)
+        if not _can_use_nki_max(tensor, dim):
+            return torch.argmax(tensor, dim=dim, keepdim=keepdim)
+
+        _, local_index = _compute_local_max(tensor.to(torch.float32), dim)
+        if keepdim:
+            return local_index
+        return local_index.squeeze(dim)
 
     # TODO: Remove this upcast - NKI kernel and functional tests work with bfloat16, but E2E models show accuracy regression without it
     tensor = tensor.to(torch.float32)
@@ -112,6 +129,9 @@ def argmax(
 
     # Find global argmax and extract final indices
     global_argmax = torch.argmax(global_values, dim=dim, keepdim=True)
+    # Keep the indirect load in range. Neuron needs an explicit bound for the
+    # runtime index.
+    global_argmax = global_argmax.clamp(min=0, max=global_indices.shape[dim] - 1)
     final_indices = torch.gather(global_indices, dim, global_argmax)
 
     if not keepdim:
@@ -120,17 +140,23 @@ def argmax(
 
 
 def _compute_local_max(tensor: Tensor, dim: int) -> tuple[Tensor, Tensor]:
-    """Compute local max using NKI kernel when possible, otherwise torch.max."""
+    """Compute local max using the NKI kernel when possible, otherwise torch.max."""
     if _can_use_nki_max(tensor, dim):
         is_3d = len(tensor.shape) == 3
         input_tensor = tensor.squeeze(0) if is_3d else tensor
 
         cascaded_max_nki = wrap_nki(cascaded_max_jit)
-        value, index = cascaded_max_nki[2](input_tensor)
-        # NKI kernel returns uint32 indices; gloo all_gather doesn't support
-        # uint32, so cast to int64 (matching torch.max) in CPU mode.
-        if envs.VLLM_NEURON_CPU_MODE:
-            index = index.to(torch.int64)
+        # Grid must match the runtime lnc so the kernel's program sharding matches
+        # the cores the NEFF runs on; a mismatch leaves output shards unwritten.
+        grid = 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
+        value, index = cascaded_max_nki[grid](input_tensor)
+        # The NKI kernel returns uint32 indices. torch has no promotion rule for
+        # uint32, so the dtype after a later add is backend-dependent: the XLA
+        # uint32, so the dtype after a later add is backend-dependent.
+        # The XLA backend gives int64; the native backend keeps uint32. gloo all_gather
+        # also rejects uint32. Cast here to make the dtype the same as the
+        # torch.max fallback below.
+        index = index.to(torch.int64)
         # Restore dimension if squeezed
         if is_3d:
             value = value.unsqueeze(0)
@@ -149,6 +175,7 @@ def _can_use_nki_max(tensor: Tensor, dim: int) -> bool:
     - dim must be the last dimension (NKI kernel only supports this)
     - Tensor must be 2D or 3D with shape[0] == 1
     - Reduction dimension must have at least 128 elements
+    - Partition dimension (shape[-2]) must be <= nl.tile_size.pmax * grid
     """
     if not can_run_kernel(tensor):
         return False
@@ -165,7 +192,16 @@ def _can_use_nki_max(tensor: Tensor, dim: int) -> bool:
         return False
 
     # Check minimum reduction size
-    return not shape[dim] < 128
+    if shape[dim] < 128:
+        return False
+
+    # Check maximum partition size. The kernel shards the partition dim (BxS)
+    # across `grid` programs. Each program gets a maximum of pmax rows.
+    grid = 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
+    if shape[-2] > nl.tile_size.pmax * grid:
+        return False
+
+    return True
 
 
 def _apply_sharding_offset(

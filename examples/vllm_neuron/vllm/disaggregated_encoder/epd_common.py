@@ -21,22 +21,23 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 import requests
 
-from test.utils.network import wait_for_ports_released
-from test.utils.process import terminate_process_tree
+from .process_utils import terminate_process_tree, wait_for_ports_released
 
 
 _SUBPROC_ENV_OVERRIDES = {
     "FI_EFA_ENABLE_SHM_TRANSFER": "0",
     "FI_EFA_USE_DEVICE_RDMA": "1",
+    "TORCH_CACHING_PRECOMPILE": "0",
 }
 
 _DEFAULT_COMPILATION_TIMEOUT = "6000"
@@ -53,7 +54,7 @@ class EngineSpec:
         role: "ve" or "pd".
         index: 0-based index within its pool (VE-0, PD-3, …).
         tp: tensor-parallel size (== number of Neuron cores the engine binds).
-        dp: vision data-parallel size (VE only; PD leaves this 1).
+        dp: encoder data-parallel size (VE only; PD leaves this 1).
         port: HTTP port the engine's vllm serve binds.
         device_slice: NeuronCore ids this engine owns.
         engine_id: NIXL EC engine_id — MUST be distinct per VE.
@@ -93,13 +94,24 @@ class EPDTopology:
     router_port: int
     max_model_len: int
     max_num_seqs: int
-    vision_seq_len: int
+    encoder_seq_len: int
     num_images: int
     quantization: str = "bf16"
     # MXFP8 only: modules to leave in bf16 (e.g. ["mlp"] at TP64). Ignored for bf16.
     modules_to_not_convert: list[str] = field(default_factory=list)
     label: str | None = None
     logit_validation: bool = False
+    limit_mm_per_prompt: dict[str, int] = field(default_factory=dict)
+    neuron_config: dict[str, Any] | None = None
+    encoder_neuron_config: dict[str, Any] | None = None
+    # VE-only overlay. build_serve_cmd applies it after encoder_neuron_config,
+    # so it goes only into the command of a VE engine. Put the encoder-cache
+    # sizing here: only a VE keeps an encoded item until a remote PD pulls it,
+    # so only a VE needs a cache that is larger than one prefill batch.
+    ve_encoder_neuron_config: dict[str, Any] | None = None
+    # Extra Router-renderer kwargs keyed by CLI-flag name, e.g.
+    # {"media_io_kwargs": {"video": {"num_frames": 60}}, "mm_processor_kwargs": {...}}.
+    router_kwargs: dict[str, Any] | None = None
 
     @property
     def num_ve(self) -> int:
@@ -133,13 +145,18 @@ class EPDTopology:
         pd_tp: int,
         max_model_len: int,
         max_num_seqs: int,
-        vision_seq_len: int,
+        encoder_seq_len: int,
         num_images: int,
         ve_tp: int | None = None,
         quantization: str = "bf16",
         modules_to_not_convert: list[str] | None = None,
         label: str | None = None,
         logit_validation: bool = False,
+        limit_mm_per_prompt: dict[str, int] | None = None,
+        neuron_config: dict[str, Any] | None = None,
+        encoder_neuron_config: dict[str, Any] | None = None,
+        ve_encoder_neuron_config: dict[str, Any] | None = None,
+        router_kwargs: dict[str, Any] | None = None,
         base_device: int = 0,
         ve_port_base: int = 18300,
         pd_port_base: int = 18100,
@@ -156,7 +173,7 @@ class EPDTopology:
 
         ve_tp is the VE's vllm-level tensor-parallel size (== cores per VE;
         the worker asserts TP == len(NEURON_VISIBLE_DEVICES)). ve_dp is
-        the vision-encoder data-parallel degree inside vision_neuron_config.
+        the encoder data-parallel degree inside encoder_neuron_config.
         """
         ve_tp = ve_tp if ve_tp is not None else ve_dp
         ve: list[EngineSpec] = []
@@ -198,38 +215,47 @@ class EPDTopology:
             router_port=router_port,
             max_model_len=max_model_len,
             max_num_seqs=max_num_seqs,
-            vision_seq_len=vision_seq_len,
+            encoder_seq_len=encoder_seq_len,
             num_images=num_images,
             quantization=quantization,
             modules_to_not_convert=modules_to_not_convert or [],
             label=label,
             logit_validation=logit_validation,
+            limit_mm_per_prompt=limit_mm_per_prompt or {"image": num_images},
+            neuron_config=neuron_config,
+            encoder_neuron_config=encoder_neuron_config,
+            ve_encoder_neuron_config=ve_encoder_neuron_config,
+            router_kwargs=router_kwargs,
         )
 
 
 def build_serve_cmd(topo: EPDTopology, engine: EngineSpec) -> str:
     """Build the vllm serve command for one VE or PD engine."""
     neuron_cfg: dict = {
-        "quantization": topo.quantization,
         "num_batched_tokens_buckets": [topo.max_model_len],
         "on_device_sampling_config": {"all_greedy": True},
     }
+    encoder_cfg: dict = {
+        "num_encoder_input_buckets": [topo.encoder_seq_len],
+        "encoder_attention_block_size": 1024,
+        "encoder_cache_num_blocks": 128,
+    }
+    neuron_cfg.update(topo.neuron_config or {})
+    encoder_cfg.update(topo.encoder_neuron_config or {})
+    neuron_cfg["quantization"] = topo.quantization
+    encoder_cfg["dp_size"] = engine.dp
     # MXFP8: which modules stay bf16 (mirrors the monolith mxfp8 perf test's
     # modules_to_not_convert). Empty list = full-transformer MXFP8.
     if topo.quantization == "mxfp8":
         neuron_cfg["modules_to_not_convert"] = list(topo.modules_to_not_convert)
     if topo.logit_validation:
         neuron_cfg["max_logprobs"] = -1
-    vision_cfg: dict = {
-        "num_vision_tokens_buckets": [topo.vision_seq_len],
-        "vision_attention_block_size": 1024,
-        "dp_size": engine.dp,
-        "encoder_cache_num_blocks": 128,
-    }
-    ac: dict = {"neuron_config": neuron_cfg, "vision_neuron_config": vision_cfg}
+    ac: dict = {"neuron_config": neuron_cfg, "encoder_neuron_config": encoder_cfg}
 
     if engine.is_ve:
         neuron_cfg["num_seqs_buckets"] = [1]
+        # ac holds a reference to encoder_cfg, so this update reaches the command.
+        encoder_cfg.update(topo.ve_encoder_neuron_config or {})
         max_num_seqs = 1
     else:
         ac["mm_language_model_only"] = True
@@ -254,23 +280,26 @@ def build_serve_cmd(topo: EPDTopology, engine: EngineSpec) -> str:
         "--dtype",
         "bfloat16",
         "--limit-mm-per-prompt",
-        json.dumps({"image": topo.num_images}),
-        # Prefix caching off on PD: a KV prefix hit on tokens whose vision
-        # embedding hasn't been resolved short-circuits encoder-input
-        # scheduling and the EC connector never fires — PD would run the LM on
-        # stale/zero blocks. TODO: enable APC for EPD (#2689 follow-up).
+        json.dumps(topo.limit_mm_per_prompt),
+        # Prefix caching off on PD: Prefix cache hits are not guaranteed as PD
+        # nodes are scheduled in round robin fashion.
         "--no-enable-prefix-caching",
     ]
     if topo.logit_validation:
         # Full-vocab per-token logits for teacher-forced validation.
         parts += ["--max-logprobs", "-1", "--logprobs-mode", "raw_logits"]
     if engine.is_ve:
-        # TODO: validate with async off on VE
-        parts += ["--mm-encoder-only", "--no-async-scheduling"]
+        parts += ["--mm-encoder-only"]
+        if not topo.logit_validation:
+            # Enable async scheduling on the VE. The VE then defers the encoder
+            # cache drain to get_output(). The next request CPU work (block
+            # packing and host-to-device copy) overlaps the current encoder
+            # NEFF execution.
+            parts += ["--async-scheduling"]
     else:
         parts += ["--mm-processor-cache-gb", "0"]
-        if topo.logit_validation:
-            parts += ["--no-async-scheduling"]
+    if topo.logit_validation:
+        parts += ["--no-async-scheduling"]
     parts += ["--additional-config", json.dumps(ac)]
 
     ec_extra: dict = {"backends": ["LIBFABRIC"]}
@@ -306,6 +335,23 @@ def _engine_env(engine: EngineSpec) -> dict:
     env.update(_SUBPROC_ENV_OVERRIDES)
     env.setdefault("VLLM_NEURON_COMPILATION_TIMEOUT", _DEFAULT_COMPILATION_TIMEOUT)
     env["NEURON_VISIBLE_DEVICES"] = ",".join(str(d) for d in engine.device_slice)
+    # Give this engine its own PROMETHEUS_MULTIPROC_DIR. vllm_neuron/__init__.py
+    # sets the variable when the launcher imports the package, so every engine
+    # would otherwise inherit ONE directory. prometheus_client then merges the
+    # mmap files of every engine, and each /metrics endpoint answers with the
+    # sum over the whole stack. A per-engine directory keeps each endpoint to its
+    # own engine, so a reader can attribute a metric to the VE or to the PD.
+    # test/utils/simple_server.py applies the same override for the same reason.
+    env["PROMETHEUS_MULTIPROC_DIR"] = tempfile.mkdtemp(
+        prefix=f"epd_{engine.label}_prom_"
+    )
+    # Cap per-engine host threads. OpenMP defaults its pool to the physical core
+    # count while the cgroup grants only a few CPUs, so co-locating many engines
+    # (2 VE + N PD) on one node oversubscribes the CPU and thrashes host-side stages.
+    # Pinning OMP/MKL to 4 threads per engine matches the quota and is a large TTFT
+    # win on the workload (e.g. trn3 C32 image 10.7s -> 3.4s).
+    env["OMP_NUM_THREADS"] = "4"
+    env["MKL_NUM_THREADS"] = "4"
     return env
 
 
@@ -401,7 +447,7 @@ def _router_module_path() -> str:
     return _ROUTER_MODULE
 
 
-def _router_cmd(topo: EPDTopology) -> str:
+def _router_cmd(topo: EPDTopology, metrics_file: str | None = None) -> str:
     module = _router_module_path()
     parts = [
         sys.executable,
@@ -420,6 +466,16 @@ def _router_cmd(topo: EPDTopology) -> str:
     ]
     if topo.quantization and topo.quantization != "bf16":
         parts += ["--quantization", topo.quantization]
+    # Router-renderer kwargs by CLI-flag name (media_io_kwargs, mm_processor_kwargs).
+    router_kwargs = topo.router_kwargs or {}
+    for key, flag in (
+        ("media_io_kwargs", "--media-io-kwargs"),
+        ("mm_processor_kwargs", "--mm-processor-kwargs"),
+    ):
+        if router_kwargs.get(key):
+            parts += [flag, json.dumps(router_kwargs[key])]
+    if metrics_file:
+        parts += ["--metrics-file", metrics_file]
     for e in topo.ve:
         parts += ["--ve-endpoint", f"127.0.0.1:{e.port}"]
     for e in topo.pd:
@@ -510,14 +566,20 @@ def run_epd_single_node(
         _wait_all_ready(pending, engine_ready_timeout_s)
 
         r_env = os.environ.copy()
+        # Keep the Router out of the engines' metric directories too. See
+        # _engine_env for the reason.
+        r_env["PROMETHEUS_MULTIPROC_DIR"] = tempfile.mkdtemp(prefix="epd_router_prom_")
         if topo.logit_validation:
             r_env["VLLM_NEURON_DEBUG_MODE"] = "1"
         if router_env:
             r_env.update(router_env)
         router_log = os.path.join(artifacts_dir, "router.log")
+        # Per-request phase records land beside router.log, so the artifact
+        # upload carries them with no extra plumbing.
+        router_metrics = os.path.join(artifacts_dir, "router_metrics.jsonl")
         router_proc = stack.enter_context(
             _engine_proc(
-                _router_cmd(topo),
+                _router_cmd(topo, router_metrics),
                 env=r_env,
                 log_path=router_log,
                 label="router",

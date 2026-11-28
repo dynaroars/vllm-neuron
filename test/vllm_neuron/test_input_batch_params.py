@@ -151,14 +151,14 @@ class TestHeterogeneousGroups:
     def test_compressed_mla_groups_coexist(self, vllm_config):
         """c4 and c128 compressed latents alongside an uncompressed one.
 
-        ``compress_ratio`` is the 0.26 field DeepSeek-V4's compressed caches use.
+        ``tokens_per_state`` is the 0.26 field DeepSeek-V4's compressed caches use.
         The block table is sized in native token positions, so a compressed group
         does not shrink its row length -- asserted here so a future upstream
-        change that starts dividing by ``compress_ratio`` is caught rather than
+        change that starts dividing by ``tokens_per_state`` is caught rather than
         silently halving every compressed group's block table.
         """
         params = build_input_batch_group_params(
-            _config(_mla(32), _mla(32, compress_ratio=4), _mla(32, compress_ratio=128)),
+            _config(_mla(32), _mla(32, tokens_per_state=4), _mla(32, tokens_per_state=128)),
             vllm_config,
             MAX_MODEL_LEN,
         )
@@ -215,7 +215,7 @@ class TestAlignmentInvariant:
 
     @pytest.mark.parametrize("ratio", [1, 4, 128])
     def test_mla_is_one_physical_latent_with_compressed_storage(self, ratio):
-        spec = _mla(128, compress_ratio=ratio)
+        spec = _mla(128, tokens_per_state=ratio)
         shape = mla_cache_shape(spec, num_blocks=3)
         assert shape == (3, 1, 128 // ratio, 512)
         # No leading K/V dimension: allocation exactly matches spec accounting.
@@ -225,7 +225,7 @@ class TestAlignmentInvariant:
 
     def test_compression_ratio_must_divide_native_block(self):
         with pytest.raises(ValueError, match="must be divisible"):
-            mla_cache_shape(_mla(32, compress_ratio=128), num_blocks=1)
+            mla_cache_shape(_mla(32, tokens_per_state=128), num_blocks=1)
 
 
 class TestUpstreamAcceptsTheResult:

@@ -23,6 +23,7 @@ import math
 
 import torch
 from torch import nn
+from nkilib.core.utils.common_types import NormType
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.model_executor.models.interfaces import SupportsEagle3
 
@@ -32,6 +33,7 @@ from vllm_neuron.functional.attention.attention_decode import (
     _unswizzle_packed_k,
 )
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
+from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.dtype_utils import (
     FP8_CLAMP_MAX,
@@ -68,14 +70,27 @@ _DECODE_MASK_CACHE_KEY = "_cached_decode_mask"
 
 
 def _validate_dcp_prefill_kv_cache(
-    k_cache: torch.Tensor, v_cache: torch.Tensor
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    fp8_packed: bool = False,
 ) -> None:
     fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
-    if k_cache.dtype in fp8_dtypes or v_cache.dtype in fp8_dtypes:
+    k_is_fp8 = k_cache.dtype in fp8_dtypes
+    v_is_fp8 = v_cache.dtype in fp8_dtypes
+    # Absolute ranks, not a relative k.dim() == v.dim() + 1 test, so a future
+    # layout shifting both ranks cannot silently pass.
+    packed_layout = (
+        fp8_packed
+        and k_cache.dim() == 5
+        and v_cache.dim() == 4
+        and k_is_fp8
+        and v_is_fp8
+    )
+    if (k_is_fp8 or v_is_fp8) and not packed_layout:
         raise ValueError(
-            "Llama DCP prefill requires a non-FP8 KV cache because "
-            "segmented_attention_cp does not support FP8 KV dequantization; "
-            "use --kv-cache-dtype auto"
+            "Llama DCP prefill requires a non-FP8 KV cache unless the "
+            "static-FP8 path uses a packed FP8 K cache; use "
+            "--kv-cache-dtype auto or enable fp8_packed_kv"
         )
 
 
@@ -87,56 +102,45 @@ def _validate_dcp_decode_sequence_length(dcp_size: int, sequence_length: int) ->
         )
 
 
-def _shard_kv_by_dcp_rank(
-    kv: torch.Tensor, dcp_size: int, dcp_rank: int, block_size: int
-) -> torch.Tensor:
-    """Slice a [n_heads, tokens, head_dim] K/V projection to this DCP rank's
-    interleaved token shard (positions where (pos // block_size) % dcp_size ==
-    dcp_rank), returned contiguous as [n_heads, tokens // dcp_size, head_dim]."""
-    n_heads, tokens, head_dim = kv.shape
-    return (
-        kv.reshape(
-            n_heads, tokens // (dcp_size * block_size), dcp_size, block_size, head_dim
-        )[:, :, dcp_rank, :, :]
-        .reshape(n_heads, -1, head_dim)
-        .contiguous()
-    )
-
-
 def _segmented_attention_cp_prefill(
     q: torch.Tensor,
-    k_local: torch.Tensor,
-    v_local: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
     block_table: torch.Tensor,
     cached_seq_len: torch.Tensor | None,
     block_size: int,
     dcp_size: int,
-    dcp_rank: int,
+    dcp_rank: torch.Tensor,
     dcp_group: object,
     scale: float,
+    fp8_packed: bool = False,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """DCP prefill attention: AllGather head-sharded Q, attend against this
-    rank's local KV shard, LSE-correct across the group, ReduceScatter heads
-    back. prior_tokens is the cached prefix per rank (cached_seq_len // dcp_size)."""
+    rank's local KV shard (read from the paged cache — the current tokens were
+    already written there before this call), LSE-correct across the group,
+    ReduceScatter heads back. prior_tokens is the cached prefix per rank
+    (cached_seq_len // dcp_size). With fp8_packed, K is read from the packed
+    layout and k_scale/v_scale dequantize the cached KV."""
     local_prior = cached_seq_len // dcp_size if cached_seq_len is not None else None
     return NF.segmented_attention_cp(
         q=q,
-        k_local=k_local,
-        v_local=v_local,
         k_cache=k_cache,
         v_cache=v_cache,
         block_tables=block_table,
         prior_tokens=local_prior,
         block_size=block_size,
-        cp_rank=torch.full((1, 1), dcp_rank, dtype=torch.int32, device=q.device),
+        cp_rank=dcp_rank.reshape(1, 1).to(dtype=torch.int32, device=q.device),
         cp_world_size=dcp_size,
         cp_kv_cache_interleave_size=block_size,
         cp_group=dcp_group,
         scale=scale,
         tp_q=True,
         tp_out=True,
+        fp8_packed=fp8_packed,
+        k_scale=k_scale,
+        v_scale=v_scale,
     )
 
 
@@ -632,73 +636,50 @@ class LlamaAttention(nn.Module):
         if kv_segment_size and self.dcp_size <= 1:
             # attention_segmented_cte cannot read a non-packed FP8 K cache;
             # fail fast on the unsupported combo (see helper for rationale).
-            # Packed FP8 is allowed and handled via the explicit-scatter branch.
             validate_fp8_segmented_supported(kv_is_fp8, self.fp8_packed)
 
-            if not self.fp8_packed:
-                # bf16 (non-packed): fold the post-RoPE K/V cache write into the
-                # qkv kernel (in-kernel write threaded back to self.k_cache /
-                # self.v_cache via the FX aliasing pass for the downstream
-                # segmented_attention). The qkv kernel cannot emit the swizzled
-                # packed-FP8 K layout, so packed FP8 takes the branch below.
-                num_blocks_total = self.k_cache.shape[0]
-                max_slot = num_blocks_total * block_size
-                slot_mapping_clamped = torch.where(
-                    (slot_mapping < 0) | (slot_mapping >= max_slot),
-                    torch.zeros_like(slot_mapping),
-                    slot_mapping,
-                ).to(torch.int32)
+            # In-kernel post-RoPE K/V write for the bf16 and the packed-FP8 cache
+            # alike; segmented_attention below reads the cache.
+            # qkv_cte divides by the scale arg and self.k_scale is the pre-inverted
+            # 1/s_ckpt, so pass its reciprocal to store K*self.k_scale as decode does.
+            k_scale_write = (1.0 / self.k_scale) if kv_is_fp8 else None
+            v_scale_write = (1.0 / self.v_scale) if kv_is_fp8 else None
 
-                # In-kernel write is bf16-only (guarded above).
-                q_hbm, _, _ = NF.qkv_proj(
-                    hidden=hidden_states.unsqueeze(0),
-                    qkv_weights=self.qkv_proj_weight,
-                    bias=None,
-                    d_head=self.head_dim,
-                    cos_cache=cos_cache,
-                    sin_cache=sin_cache,
-                    num_q_heads=self.num_attention_heads_per_rank,
-                    num_kv_heads=self.num_kv_heads_for_weight,
-                    k_cache=self.k_cache,
-                    v_cache=self.v_cache,
-                    use_block_kv=True,
-                    block_size=block_size,
-                    slot_mapping=slot_mapping_clamped.unsqueeze(0),
-                )
-                q = (
-                    q_hbm.squeeze(0)
-                    .view(tokens, self.num_attention_heads_per_rank, self.head_dim)
-                    .transpose(0, 1)
-                )
-                k = v = None
-            else:
-                # Packed FP8 K cache: the qkv kernel cannot write the swizzled
-                # layout, so project + RoPE without the in-kernel write, then
-                # scatter K/V explicitly (un-swizzle K, scatter, re-swizzle).
-                # segmented_attention reads from the cache, so K/V locals are
-                # dropped after the write.
-                qkv = NF.qkv_proj(
-                    hidden=hidden_states.unsqueeze(0),
-                    qkv_weights=self.qkv_proj_weight,
-                    bias=None,
-                    d_head=self.head_dim,
-                    cos_cache=cos_cache,
-                    sin_cache=sin_cache,
-                    num_q_heads=self.num_attention_heads_per_rank,
-                    num_kv_heads=self.num_kv_heads_for_weight,
-                ).squeeze(0)
-                q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
-                q = q.view(
-                    tokens, self.num_attention_heads_per_rank, self.head_dim
-                ).transpose(0, 1)
-                k = k.view(
-                    tokens, self.num_key_value_heads_per_rank, self.head_dim
-                ).transpose(0, 1)
-                v = v.view(
-                    tokens, self.num_key_value_heads_per_rank, self.head_dim
-                ).transpose(0, 1)
-                _write_kv_cache(k, v, slot_mapping)
-                k = v = None
+            num_blocks_total = self.k_cache.shape[0]
+            max_slot = num_blocks_total * block_size
+            slot_mapping_clamped = torch.where(
+                (slot_mapping < 0) | (slot_mapping >= max_slot),
+                torch.zeros_like(slot_mapping),
+                slot_mapping,
+            ).to(torch.int32)
+
+            q_hbm, _, _ = NF.qkv_proj(
+                hidden=hidden_states.unsqueeze(0),
+                qkv_weights=self.qkv_proj_weight,
+                bias=None,
+                d_head=self.head_dim,
+                cos_cache=cos_cache,
+                sin_cache=sin_cache,
+                num_q_heads=self.num_attention_heads_per_rank,
+                num_kv_heads=self.num_kv_heads_for_weight,
+                k_cache=self.k_cache,
+                v_cache=self.v_cache,
+                k_scale=k_scale_write,
+                v_scale=v_scale_write,
+                fp8_max=FP8_CLAMP_MAX if kv_is_fp8 else None,
+                fp8_min=-FP8_CLAMP_MAX if kv_is_fp8 else None,
+                kv_dtype=self.k_cache.dtype if kv_is_fp8 else None,
+                use_block_kv=True,
+                fp8_packed=self.fp8_packed,
+                block_size=block_size,
+                slot_mapping=slot_mapping_clamped.unsqueeze(0),
+            )
+            q = (
+                q_hbm.squeeze(0)
+                .view(tokens, self.num_attention_heads_per_rank, self.head_dim)
+                .transpose(0, 1)
+            )
+            k = v = None
         else:
             qkv = NF.qkv_proj(
                 hidden=hidden_states.unsqueeze(0),
@@ -741,29 +722,24 @@ class LlamaAttention(nn.Module):
                 "packed FP8 KV cache is not supported with DCP prefill "
                 "(segmented_attention_cp cannot read the swizzled K layout)"
             )
-            k_local = _shard_kv_by_dcp_rank(
-                k, self.dcp_size, self.cp_chunk_idx, block_size
-            )
-            v_local = _shard_kv_by_dcp_rank(
-                v, self.dcp_size, self.cp_chunk_idx, block_size
-            )
-
-            # >>> PARALLELISM: KV cache write (per-rank owned slots) <<<
-            _write_kv_cache(k_local, v_local, slot_mapping)
+            # >>> PARALLELISM: write the FULL sequence to the per-rank cache.
+            # slot_mapping is full-length (owned interleaved tokens → real slots,
+            # non-owned → reserved null block 0), so the scatter drops non-owned
+            # tokens harmlessly. Attention reads this rank's owned KV from cache
+            # (segmented_attention_cp is cache-only). No K/V slicing. <<<
+            _write_kv_cache(k, v, slot_mapping)
 
             # >>> PARALLELISM: Segmented attention with head AllGather + LSE <<<
             # <-- MODEL-SPECIFIC: no sinks, no sliding window
             attn_output = _segmented_attention_cp_prefill(  # [Nh_q, Dh, S]
                 q=q,
-                k_local=k_local,
-                v_local=v_local,
                 k_cache=self.k_cache,
                 v_cache=self.v_cache,
                 block_table=block_table,
                 cached_seq_len=cached_seq_len,
                 block_size=block_size,
                 dcp_size=self.dcp_size,
-                dcp_rank=self.cp_chunk_idx,
+                dcp_rank=self.dcp_group.rank_in_group_tensor,
                 dcp_group=self.dcp_group,
                 scale=self.scaling,
             )
@@ -784,6 +760,7 @@ class LlamaAttention(nn.Module):
                 # Cache is in the decode-packed layout; segmented_attention
                 # converts internally. K-scale dequant stays fused into scale.
                 fp8_packed=self.fp8_packed,
+                allow_vector_exp=False,
             )  # [Nh, Dh, T]
         else:
             _write_kv_cache(k, v, slot_mapping)
@@ -803,6 +780,7 @@ class LlamaAttention(nn.Module):
                 scale=self.scaling,
                 tp_q=False,
                 tp_out=True,
+                allow_vector_exp=False,
             )  # [Nh, Dh, T]
 
         # ── Step 5: Output Projection ────────────────────────────────────
@@ -894,7 +872,7 @@ class LlamaAttention(nn.Module):
             # lines at bs>1). Mirrors model_static_fp8.forward_decode.
             n = positions.view(B_local, S_decode)[:, 0:1].to(torch.float32)
             W = self.dcp_size
-            R = self.dcp_group.rank_in_group
+            R = self.dcp_group.rank_in_group_tensor.to(torch.float32)
             vblock = block_size * W
 
             full_vblocks = torch.div(n, vblock, rounding_mode="trunc")
@@ -980,6 +958,11 @@ class LlamaAttention(nn.Module):
             if self.attention_dp_group
             else None,
             attention_dp_rank=self.attention_dp_rank,
+            attention_dp_rank_tensor=(
+                self.attention_dp_group.rank_in_group_tensor
+                if self.attention_dp_size > 1
+                else None
+            ),
             kv_needs_a2a=self.kv_needs_a2a,
             dcp_size=self.dcp_size if dcp_decode_active else 1,
             dcp_group=self.dcp_group if dcp_decode_active else None,
@@ -1023,19 +1006,24 @@ class LlamaMLP(nn.Module):
         self.rank = self.tp_group.rank_in_group
 
         # >>> PARALLELISM: MLP TP group (TP * mlp_dp_size) + DP column <<<
-        self.mlp_dp_size = (
-            config.neuron_config.mlp_dp_size if config.neuron_config else 1
-        )
         from vllm_neuron.parallel.neuron_parallel_state import (
+            get_neuron_draft_mlp_dp_group,
+            get_neuron_draft_mlp_tp_group,
             get_neuron_mlp_tp_group,
             get_neuron_mlp_dp_group,
         )
 
-        mlp_tp_group = get_neuron_mlp_tp_group()
+        if config.use_draft_mlp_groups:
+            mlp_tp_group = get_neuron_draft_mlp_tp_group()
+            mlp_dp_group = get_neuron_draft_mlp_dp_group()
+        else:
+            mlp_tp_group = get_neuron_mlp_tp_group()
+            mlp_dp_group = get_neuron_mlp_dp_group()
         self.mlp_tp_group = mlp_tp_group
         self.mlp_tp_size = mlp_tp_group.world_size
         self.mlp_tp_rank = mlp_tp_group.rank_in_group
-        self.mlp_dp_group = get_neuron_mlp_dp_group()
+        self.mlp_dp_group = mlp_dp_group
+        self.mlp_dp_size = mlp_dp_group.world_size
 
         self.hidden_size = config.hidden_size
         # >>> PARALLELISM: Intermediate dim sharded across TP * mlp_dp_size <<<
@@ -1088,30 +1076,62 @@ class LlamaMLP(nn.Module):
         set_weight_loader(self.up_proj_weight, gate_up_loader)
         set_weight_loader(self.down_proj_weight, down_loader)
 
-    def forward(self, hidden_states: torch.Tensor, is_prefill: bool) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        is_prefill: bool,
+        *,
+        ln_w: torch.Tensor | None = None,
+        eps: float = 1e-6,
+        fused_add_tensor: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
-        >>> PARALLELISM: SP all-gather/reduce-scatter for prefill,
-        TP supergroup all-reduce for decode. Caller handles DP batch transitions. <<<
+        >>> PARALLELISM: SP all-gather/reduce-scatter for prefill, TP supergroup
+        all-reduce for decode. Both paths use the MLP TP group (TP *
+        mlp_dp_size), because the intermediate dimension shards across that
+        group. Caller handles DP batch transitions. <<<
         """
-        # >>> PARALLELISM: All-gather from SP for full sequence <<<
-        if is_prefill and self.world_size > 1:
-            hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
+        if is_prefill and fused_add_tensor is not None:
+            raise ValueError("Fused MLP residual add is only supported for decode")
 
-        # <-- MODEL-SPECIFIC: SiLU gated MLP (gate * silu(up))
-        output = NF.mlp(
+        # >>> PARALLELISM: All-gather from SP for full sequence. Use the MLP TP
+        # group (TP * mlp_dp_size), because that is the group the intermediate
+        # dimension shards across. A gather over the plain TP group gives each
+        # rank only the rows of its own DP column, so the reduce-scatter below
+        # then sums a subset of the shards. A mlp_dp_size of 1 makes this group
+        # equal the plain TP group, which keeps the plain SP path. <<<
+        if is_prefill and self.mlp_tp_size > 1:
+            hidden_states = self.mlp_tp_group.all_gather(hidden_states, dim=0)
+
+        result = NF.mlp(
             hidden_states,
             self.gate_proj_weight,
             self.up_proj_weight,
             self.down_proj_weight,
+            eps=eps,
+            ln_w=ln_w.view(1, -1) if ln_w is not None else None,
+            norm_type=NormType.RMS_NORM if ln_w is not None else NormType.NO_NORM,
+            fused_add_tensor=fused_add_tensor,
+            store_fused_add_result=fused_add_tensor is not None,
         )
+        if fused_add_tensor is not None:
+            output, fused_add_result = result
+        else:
+            output = result
 
-        # >>> PARALLELISM: Combine TP (+ MLP DP) shards <<<
+        # >>> PARALLELISM: Combine TP (+ MLP DP) shards. Both branches reduce
+        # over the MLP TP group, because every rank in that group holds one
+        # shard of the intermediate dimension. The reduce-scatter returns the
+        # same row count that the all-gather above consumed, so the caller keeps
+        # its SP layout. <<<
         if is_prefill:
-            if self.world_size > 1:
-                output = self.tp_group.reduce_scatter(output, dim=0)
+            if self.mlp_tp_size > 1:
+                output = self.mlp_tp_group.reduce_scatter(output, dim=0)
         else:
             self.mlp_tp_group.all_reduce(output)
 
+        if fused_add_tensor is not None:
+            return output, fused_add_result
         return output
 
 
@@ -1141,19 +1161,21 @@ def _dp_transition(
     """
     current_dp = current_group.world_size
     target_dp = target_group.world_size
-    current_dp = current_group.world_size
-    target_dp = target_group.world_size
     if current_dp == target_dp:
         return x
+    rank_tensor = current_group.rank_in_group_tensor.to(torch.int64)
     if current_dp > target_dp:
-        # Down: slice to keep this rank's target sub-group batches.
         per_dp = x.shape[dim] // current_dp
-        start = (current_group.rank_in_group // target_dp) * target_dp * per_dp
-        return x.narrow(dim, start, target_dp * per_dp)
+        length = target_dp * per_dp
+        start = (rank_tensor // target_dp) * target_dp * per_dp
+        idx = torch.arange(length, device=x.device, dtype=torch.int64) + start
+        return x.index_select(dim, idx)
     # Up: go through local first to avoid duplicates from overlapping gathered state,
     # then all-gather to target.
     per_dp = x.shape[dim] // current_dp
-    x = x.narrow(dim, current_group.rank_in_group * per_dp, per_dp)
+    start = rank_tensor * per_dp
+    idx = torch.arange(per_dp, device=x.device, dtype=torch.int64) + start
+    x = x.index_select(dim, idx)
     return target_group.all_gather(x, dim=dim)
 
 
@@ -1208,11 +1230,15 @@ class LlamaDecoderLayer(nn.Module):
         # DP column groups for transitions
         from vllm_neuron.parallel.neuron_parallel_state import (
             get_neuron_attention_dp_group,
+            get_neuron_draft_mlp_dp_group,
             get_neuron_mlp_dp_group,
         )
 
         self.attn_dp_group = get_neuron_attention_dp_group()
-        self.mlp_dp_group = get_neuron_mlp_dp_group()
+        if config.use_draft_mlp_groups:
+            self.mlp_dp_group = get_neuron_draft_mlp_dp_group()
+        else:
+            self.mlp_dp_group = get_neuron_mlp_dp_group()
 
     def _is_decode(self, attn_metadata) -> bool:
         layer_name = f"layers.{self.layer_idx}.self_attn"
@@ -1381,6 +1407,7 @@ class LlamaModel(nn.Module):
         )
 
         emb_tp_group = get_neuron_embedding_tp_group()
+        self.embedding_tp_group = emb_tp_group
         emb_device_group = emb_tp_group.device_group
         self.embedding_dp_group = get_neuron_embedding_dp_group()
         self.embedding_tp_rank = emb_tp_group.rank_in_group
@@ -1450,7 +1477,7 @@ class LlamaModel(nn.Module):
         # CPU-mode unit tests that drive this forward directly.
         emb_rank = rank
         if rank is not None and self.embedding_dp_size > 1:
-            emb_rank = rank + (self.embedding_tp_rank - self.rank)
+            emb_rank = self.embedding_tp_group.rank_in_group_tensor.to(rank.dtype)
         hidden_states = self.embed_tokens(
             input_ids, scatter_tokens=is_prefill, rank=emb_rank
         )
@@ -1470,10 +1497,8 @@ class LlamaModel(nn.Module):
             and inputs_embeds is not None
             and is_token_ids is not None
         ):
-            local_len = hidden_states.shape[0]
-            start = self.rank * local_len
-            inputs_embeds = inputs_embeds[start : start + local_len]
-            is_token_ids = is_token_ids[start : start + local_len]
+            inputs_embeds = shard_select(inputs_embeds, 0, self.tp_group)
+            is_token_ids = shard_select(is_token_ids, 0, self.tp_group)
 
         # <-- MODEL-SPECIFIC: Llama uses hidden dim as-is, so no prompt-embed
         # dim padding step is needed before merge.
@@ -1649,13 +1674,8 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
 
         # >>> PARALLELISM: Slice to local before sampling position selection <<<
         # sampling_positions are local indices; hidden_states may be gathered at mlp_dp
-        mlp_dp = self.mlp_dp_group.world_size
-        if mlp_dp > 1:
-            local_size = hidden_states.shape[0] // mlp_dp
-            dp_rank = self.mlp_dp_group.rank_in_group
-            hidden_states = hidden_states[
-                dp_rank * local_size : (dp_rank + 1) * local_size
-            ]
+        if self.mlp_dp_group.world_size > 1:
+            hidden_states = shard_select(hidden_states, 0, self.mlp_dp_group)
 
         hidden_states_for_logits = torch.index_select(
             hidden_states, dim=0, index=sampling_positions
@@ -1700,13 +1720,23 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
         # >>> PARALLELISM: Slice back to local batch <<<
         if self.lm_head_dp_size > 1:
             B_local = sampling_positions.shape[0]
-            dp_rank = self.lm_head_dp_group.rank_in_group
+            dp_offset = (
+                self.lm_head_dp_group.rank_in_group_tensor.to(torch.int64) * B_local
+            )
             if self.on_device_sampling_config is None:
-                logits = logits[dp_rank * B_local : (dp_rank + 1) * B_local]
+                idx = (
+                    torch.arange(B_local, device=logits.device, dtype=torch.int64)
+                    + dp_offset
+                )
+                logits = logits.index_select(0, idx)
             if gathered_logits is not None:
-                gathered_logits = gathered_logits[
-                    dp_rank * B_local : (dp_rank + 1) * B_local
-                ]
+                idx = (
+                    torch.arange(
+                        B_local, device=gathered_logits.device, dtype=torch.int64
+                    )
+                    + dp_offset
+                )
+                gathered_logits = gathered_logits.index_select(0, idx)
 
         # ── No on-device sampling: return logits directly ────────────────
         if self.on_device_sampling_config is None:
@@ -1723,7 +1753,7 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
         # ── On-device sampling ───────────────────────────────────────────
         lm_head_rank = rank
         if rank is not None and self.lm_head_dp_size > 1:
-            lm_head_rank = rank + (self.lm_head_tp_rank - self.rank)
+            lm_head_rank = self.lm_head_tp_group.rank_in_group_tensor.to(rank.dtype)
         sampled_tokens = self.sampler(
             logits, sampling_params, logit_mask=logit_mask, tp_rank=lm_head_rank
         )
@@ -1733,8 +1763,14 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
             # spec_decode_metadata is local to this worker's input batch, so
             # rejection_sampler below also expects the local lm_head_dp row slice.
             B_local = sampling_positions.shape[0]
-            dp_rank = self.lm_head_dp_group.rank_in_group
-            sampled_tokens = sampled_tokens[dp_rank * B_local : (dp_rank + 1) * B_local]
+            dp_offset = (
+                self.lm_head_dp_group.rank_in_group_tensor.to(torch.int64) * B_local
+            )
+            idx = (
+                torch.arange(B_local, device=sampled_tokens.device, dtype=torch.int64)
+                + dp_offset
+            )
+            sampled_tokens = sampled_tokens.index_select(0, idx)
 
         # ── Speculative decoding: rejection sampling ─────────────────────
         if spec_decode_metadata is not None:

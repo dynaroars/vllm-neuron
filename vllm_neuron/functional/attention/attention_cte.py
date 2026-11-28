@@ -205,6 +205,7 @@ def flash_attention(
     prior_used_len: Optional[Tensor] = None,
     bound_min: Optional[Tensor] = None,
     bound_max: Optional[Tensor] = None,
+    allow_vector_exp: bool = True,
 ) -> Union[Tensor, Tuple[Tensor, Tensor, Tensor]]:
     """
     Flash Attention API using attention_cte kernel with automatic PyTorch fallback.
@@ -253,6 +254,8 @@ def flash_attention(
                      to attend to, with shape (batch, seqlen_q, 1).
         bound_max: Per-query upper bound (exclusive) of the KV range
                      to attend to, with shape (batch, seqlen_q, 1).
+        allow_vector_exp: Allow the Vector Engine exp on trn3. False uses the
+                     Scalar Engine exp, which is more accurate. Default: True
     Returns:
         Output tensor with attention results.
 
@@ -321,6 +324,7 @@ def flash_attention(
             cp_strided_q_slicing=cp_strided_q_slicing,
             bound_min=bound_min,
             bound_max=bound_max,
+            allow_vector_exp=allow_vector_exp,
         )
     else:
         return _torch_attention_impl(

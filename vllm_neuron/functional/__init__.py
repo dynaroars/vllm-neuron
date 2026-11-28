@@ -23,6 +23,10 @@ from .expert_parallel import (
     validate_expert_parallelism_config,
     get_local_expert_affinities,
 )
+from .gpt_oss_mega_decode import (
+    can_use_gpt_oss_mega_decode,
+    gpt_oss_mega_decode,
+)
 from .mlp import mlp
 from .moe.build_all2all_combine_metadata import build_all2all_combine_metadata
 from .moe.build_all2all_dispatch_metadata import build_all2all_dispatch_metadata
@@ -37,7 +41,12 @@ from .moe.moe_tkg import moe_tkg
 from .moe.moe_cte import moe_cte
 from .moe.pack_tokens import pack_tokens
 from .moe.permute_routed_tokens import permute_routed_tokens
+from .moe.rmsnorm_mx_prefill import (
+    rmsnorm_mx_prefill,
+    slice_affinities_from_packed,
+)
 from .moe.rmsnorm_router_topk_tkg import rmsnorm_router_topk_tkg
+from .rmsnorm_residual_prefill import rmsnorm_residual_prefill
 from .moe.router import router
 from .moe.topk_reduce import topk_reduce
 from .rmsnorm_quant import rmsnorm_quant
@@ -45,6 +54,7 @@ from .sampling import sample
 from .cumsum import cumsum
 from .prompt_embeds import merge_prompt_embeds
 from .process_groups import create_row_col_groups, get_group_slice_indices
+from .merge_multimodal_embeddings import merge_multimodal_embeddings
 
 
 # Alphabetical
@@ -59,15 +69,18 @@ __all__ = [
     "build_all_gatherv_metadata",
     "build_blockwise_mapping",
     "calculate_local_expert_indices",
+    "can_use_gpt_oss_mega_decode",
     "create_row_col_groups",
     "cumsum",
     "embedding",
     "flash_attention",
+    "gpt_oss_mega_decode",
     "gen_attention_decode_mask",
     "get_group_slice_indices",
     "get_local_expert_affinities",
     "hierarchical_all2all_combine_reduce",
     "hierarchical_all2all_dispatch_permute",
+    "merge_multimodal_embeddings",
     "merge_prompt_embeds",
     "mlp",
     "moe_block_tkg",
@@ -78,12 +91,15 @@ __all__ = [
     "permute_routed_tokens",
     "qkv_proj",
     "reduce_scatter_v",
+    "rmsnorm_mx_prefill",
     "rmsnorm_quant",
+    "rmsnorm_residual_prefill",
     "rmsnorm_router_topk_tkg",
     "router",
     "sample",
     "segmented_attention",
     "segmented_attention_cp",
+    "slice_affinities_from_packed",
     "swa_fused_attention",
     "topk_reduce",
     "validate_expert_parallelism_config",

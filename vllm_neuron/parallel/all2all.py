@@ -21,6 +21,7 @@ from vllm_neuron.parallel.neuron_parallel_state import (
     get_neuron_intranode_ep_group,
     get_neuron_internode_ep_group,
     get_node_group,
+    shard_select,
 )
 
 from ..functional.moe.permute_routed_tokens import _bitcast
@@ -128,7 +129,11 @@ class NeuronAll2AllManager(All2AllManagerBase):
             topk_weights (torch.Tensor): [T, E] bf16 expert affinities, with zeros for non-routed pairs.
             topk_ids (torch.Tensor): [T, K] int32 expert indices.
             is_sequence_parallel (bool): Whether dispatch() is being invoked with sequence parallel sharding.
-                Currently, only is_sequence_parallel=True is supported.
+                Currently, only is_sequence_parallel=True is supported. The token-permute
+                derives its per-rank token-id offset from the on-device
+                ``get_world_group().rank_in_group_tensor`` (stamped by
+                ``stamp_spmd_rank_tensors``), so the traced graph is identical
+                across ranks (SPMD).
 
         Returns:
             torch.Tensor: [T * world_size, num_dispatch_elements_per_tok], where each row is [hidden | affinities | tok_idx].
@@ -204,6 +209,9 @@ class NeuronAll2AllManager(All2AllManagerBase):
         """
         Input size: [T * K, num_dispatch_elements_per_tok]
         Output size: [T * all2all_group_size, num_dispatch_elements_per_tok]
+
+        permute_routed_tokens reads the per-rank token-id offset from the stamped
+        ``get_world_group().rank_in_group_tensor`` (SPMD).
         """
 
         assert get_neuron_ep_tp_group().world_size == 1, (
@@ -263,6 +271,9 @@ class NeuronAll2AllManager(All2AllManagerBase):
         Output size: []
 
         NOTE: need to distinguish between whether we are fusing EP+TP or not here
+
+        permute_routed_tokens reads the per-rank token-id offset from the stamped
+        ``get_world_group().rank_in_group_tensor`` (SPMD).
         """
 
         # Groups
@@ -425,7 +436,11 @@ class NeuronAll2AllManager(All2AllManagerBase):
 
         return output_final
 
-    def combine(self, hidden_states: torch.Tensor, is_sequence_parallel: bool = False):
+    def combine(
+        self,
+        hidden_states: torch.Tensor,
+        is_sequence_parallel: bool = False,
+    ):
         """
         EP combine with All2All-v.
 
@@ -435,7 +450,11 @@ class NeuronAll2AllManager(All2AllManagerBase):
             hidden_states (torch.Tensor): [T * all2all_group_size, H + 2] bf16 expert outputs,
                 with the last 2 columns containing int32 token indices.
             is_sequence_parallel (bool): Whether dispatch() is being invoked with sequence parallel sharding.
-                Currently, only is_sequence_parallel=True is supported.
+                Currently, only is_sequence_parallel=True is supported. The topk
+                reduce derives its per-rank token-id offset from the stamped
+                ``get_world_group().rank_in_group_tensor``, and the hierarchical
+                combine-reduce from ``get_node_group().rank_in_group_tensor``, so
+                the traced graph is identical across ranks (SPMD).
         Returns:
             torch.Tensor: [T, H] bf16.
 
@@ -469,6 +488,10 @@ class NeuronAll2AllManager(All2AllManagerBase):
         """
         Input size: [T * all2all_group_size, H + 2]
         Output size: [T * all2all_group_size, H + 2]
+
+        topk_reduce derives the per-rank token-id offset (rank * T) from the
+        stamped ``get_world_group().rank_in_group_tensor`` (SPMD), keeping the
+        traced graph identical across ranks.
         """
 
         assert get_neuron_ep_tp_group().world_size == 1, (
@@ -523,6 +546,9 @@ class NeuronAll2AllManager(All2AllManagerBase):
         Output size:
 
         NOTE: need to distinguish between whether we are fusing EP+TP or not here
+
+        The hierarchical combine-reduce derives its per-rank token-id base from
+        the stamped ``get_node_group().rank_in_group_tensor`` (SPMD).
         """
 
         # Groups
@@ -541,10 +567,7 @@ class NeuronAll2AllManager(All2AllManagerBase):
         # We want to reduce over the hidden portion, and preserve the unreduced indices
         input_tokens, H_concat = hidden_states.shape
         local_tokens = input_tokens // tp_group.world_size
-        local_rank = tp_group.rank_in_group
-        local_indices = hidden_states[
-            local_rank * local_tokens : (local_rank + 1) * local_tokens, -2:
-        ]
+        local_indices = shard_select(hidden_states, 0, tp_group)[:, -2:]
 
         output_tp = tp_group.reduce_scatter(hidden_states[:, : H_concat - 2], dim=0)
         output_tp = torch.concat([output_tp, local_indices], dim=1)
@@ -592,12 +615,19 @@ class NeuronAll2AllManager(All2AllManagerBase):
             recv_displs=None,
         )
         # Reduce across top-K, permute for inter-server all2all-v.
+        # SPMD: token_base_index is a runtime tensor (rank_in_group_tensor * T + 1)
+        # read from the stamped node group, threaded end-to-end through
+        # hierarchical_all2all_combine_reduce -> _hierarchical_all2all_combine_reduce_nki
+        # -> _topk_reduce_nki (which loads it into SBUF and broadcast-adds it),
+        # so the traced graph is identical across ranks — no baked
+        # get_node_group().rank_in_group constant.
         output_node = NF.hierarchical_all2all_combine_reduce(
             input=output_recv,
             # T_max represents the maximum number of unique global token ids, not the maximum id.
             T_max=self.num_tokens * get_neuron_internode_ep_group().world_size,
             # base index: intra-server rank * T/world + 1 (tok ids are 1-indexed)
-            token_base_index=get_node_group().rank_in_group * self.num_tokens + 1,
+            token_base_index=get_node_group().rank_in_group_tensor * self.num_tokens
+            + 1,
             # stride: ranks/server
             token_group_stride=get_node_group().world_size,
             # group size: T/world

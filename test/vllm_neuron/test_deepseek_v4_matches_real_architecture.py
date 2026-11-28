@@ -721,7 +721,7 @@ def test_attention_matches_real_module_after_swa_eviction_past_one_window(real_a
         max_model_len=256,
         scheduler_block_size=block_size,
         hash_block_size=block_size,
-        max_num_batched_tokens=128,
+        max_in_flight_tokens=128,
         enable_caching=False,
     )
     req = Request("swa_evict", [1] * chunk1_len, SamplingParams(max_tokens=8), None)

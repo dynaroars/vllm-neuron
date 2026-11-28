@@ -19,7 +19,10 @@ Supports all DCP DI topologies via unified head_ratio / seq_ratio math:
 
 from __future__ import annotations
 
+import inspect
 import logging
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -43,6 +46,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
 )
 from vllm.logger import init_logger
 
+from vllm_neuron import envs
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
@@ -54,18 +59,265 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Serialises the binding swap below, which is process-global for the length of one block. Two
+# connectors built at once would otherwise each restore the other's wrapper.
+_NIXL_AGENT_SWAP_LOCK = threading.Lock()
+
+
+@contextmanager
+def _nixl_agent_config_overrides():
+    """Build NIXL's agent with Neuron's config overrides, for the duration of this block.
+
+    Two fields of ``nixlAgentConfig`` are set here, because ``nixl._api.nixl_agent.__init__``
+    fills the config itself and the base worker passes no argument that reaches either one. The
+    config object, at the moment NIXL consumes it, is the only place left.
+
+    Thread sync (``VLLM_NEURON_NIXL_THREAD_SYNC_RW``, on by default). The base worker builds the
+    agent without a ``sync_mode``, so NIXL picks ``NIXL_THREAD_SYNC_NONE`` and takes no lock of
+    its own. Two threads use the agent anyway: the handshake executor loads each new remote
+    (``loadRemoteMD``, ``prepXferDlist``) while the main thread posts reads (``postXferReq``,
+    which releases the GIL). The remote-agent map is then read during a rehash, and the lookup
+    either fails with ``NIXL_ERR_NOT_FOUND`` or segfaults the worker. ``RW`` takes a writer lock
+    for the metadata calls and a reader lock for the transfer calls. A mode NIXL already picked
+    for itself (``STRICT``, with a listen thread) is kept.
+
+    Progress-thread delay (``VLLM_NEURON_NIXL_PROGRESS_THREAD_DELAY_US``, off by default).
+    NIXL's libfabric progress thread loops ``progressActiveRails(); sleep_for(pthrDelay)``, and
+    NIXL defaults ``pthrDelay`` to 0, so it never sleeps: an agent holds a core even with no
+    transfers posted. There is one agent per rank, so a wide deployment asks for close to a core
+    per rank, which on a GPT-OSS 120B decode engine at DP16 x TP8 is most of the host. A small
+    delay still reaps far more often than once a step. It is opt-in for a performance run, not a
+    service default.
+
+    Yields:
+        None.
+
+    Example:
+        >>> with _nixl_agent_config_overrides():  # doctest: +SKIP
+        ...     super().__init__(vllm_config, engine_id, kv_cache_config)
+    """
+    delay_us = envs.VLLM_NEURON_NIXL_PROGRESS_THREAD_DELAY_US
+    sync_rw = envs.VLLM_NEURON_NIXL_THREAD_SYNC_RW
+    if delay_us <= 0 and not sync_rw:
+        yield
+        return
+
+    try:
+        from nixl import _api as nixl_api
+
+        bindings = nixl_api.nixlBind
+        if not hasattr(bindings, "nixlAgent"):
+            raise AttributeError("nixlBind exposes no nixlAgent")
+    except Exception as exc:
+        logger.warning(
+            "Neuron: cannot set the NIXL agent config (%s). The agent keeps NIXL's defaults: "
+            "no thread sync, and a progress thread that holds a core for each rank.",
+            exc,
+        )
+        yield
+        return
+
+    sync_none = getattr(bindings, "NIXL_THREAD_SYNC_NONE", None)
+    sync_rw_mode = getattr(bindings, "NIXL_THREAD_SYNC_RW", None)
+    if sync_rw and (sync_none is None or sync_rw_mode is None):
+        logger.warning(
+            "Neuron: this NIXL has no NIXL_THREAD_SYNC_RW, so the agent keeps NIXL's own "
+            "thread sync."
+        )
+        sync_rw = False
+        if delay_us <= 0:
+            yield
+            return
+
+    built: list[str] = []
+    synced: list[str] = []
+
+    with _NIXL_AGENT_SWAP_LOCK:
+        # Capture the original inside the lock and close over it. Reading it outside would let
+        # a second connector record this block's wrapper as its own original.
+        original_agent_cls = bindings.nixlAgent
+
+        def agent_with_overrides(agent_name, agent_config):
+            if delay_us > 0:
+                agent_config.pthrDelay = delay_us
+            if sync_rw and agent_config.syncMode == sync_none:
+                agent_config.syncMode = sync_rw_mode
+                synced.append(agent_name)
+            built.append(agent_name)
+            return original_agent_cls(agent_name, agent_config)
+
+        bindings.nixlAgent = agent_with_overrides
+        try:
+            yield
+        finally:
+            bindings.nixlAgent = original_agent_cls
+
+    if not built:
+        # Silence would hide the overrides becoming a no-op if upstream stops building the
+        # agent inside __init__.
+        logger.warning(
+            "Neuron: no NIXL agent was built while the agent config overrides were set, so "
+            "they did NOT take effect."
+        )
+        return
+    if synced:
+        logger.info("Neuron: NIXL thread sync set to RW for %d agent(s).", len(synced))
+    if delay_us > 0:
+        logger.info(
+            "Neuron: NIXL progress-thread delay set to %d us for %d agent(s).",
+            delay_us,
+            len(built),
+        )
+
+
+def dcp_seq_ratio_fragments(
+    local_groups: list[list[int]],
+    remote_groups: list[list[int]],
+    group_decode_block_sizes: list[int],
+    group_prefill_block_sizes: list[int],
+    prefill_dcp: int,
+    local_dcp: int,
+    local_dcp_rank: int,
+    num_tokens: int,
+    num_computed_tokens: int = 0,
+) -> dict[int, list[tuple[int, int, int, int, int, int]]]:
+    """Heterogeneous-block-size (prefill_bs != decode_bs) DCP-prefill read map,
+    for dense / full-KV-retention models (no sliding window).
+
+    When the decode per-rank block_size ``dbs`` is a multiple ``R = dbs // pbs`` of
+    the prefill per-rank block_size ``pbs`` (prefill DCP > decode DCP, matched
+    effective blocks), a single decode block is NOT a whole prefill block: its
+    ``dbs`` tokens are assembled from ``R`` token-fragments of ``pbs`` tokens each,
+    scattered across the ``G = prefill_dcp // local_dcp`` prefill ranks this decode
+    rank reads from.
+
+    decode rank ``dr`` owns global decode-vblocks ``{v : v % local_dcp == dr}`` in
+    ascending order; its (possibly APC-trimmed) local block ``L`` is the
+    ``(dec_skip_vb + L)``-th such, i.e. global decode-vblock
+    ``vbd = (dec_skip_vb + L) * local_dcp + dr``, covering global tokens
+    ``[vbd*dbs, vbd*dbs+dbs)``. ``dec_skip_vb = (num_computed_tokens // dbs) //
+    local_dcp`` counts the cached decode-vblocks this rank owns on an APC prefix
+    hit (0 on cold / full-miss warm); it offsets the trimmed local list back onto
+    its true global decode-vblocks. Without it a partial-hit warm read maps the
+    tail blocks onto PREFIX logical blocks, corrupting the leading decode tokens.
+    APC hashes on a ``dbs * local_dcp``-token granularity, so num_computed_tokens
+    is always a multiple of it and dec_skip_vb is exact + identical across ranks.
+
+    For each token ``t`` in a decode block: prefill rank = ``(t // pbs) % P``,
+    prefill logical block = ``t // (pbs * P)``, prefill offset 0 (whole block),
+    decode offset = ``t % dbs``. Tokens sharing (prefill rank, logical) are a
+    contiguous ``pbs``-run, so each fragment is a whole prefill block copied into
+    a ``pbs``-wide slice of the decode block.
+
+    ``num_tokens`` (the prompt length) bounds the read so trailing fragments of a
+    partial last decode block -- which cover tokens the prefill never stored -- are
+    skipped.
+
+    Returns ``frags_by_rank``: ``{prefill_rank: [(gi, local_block_id, local_tok_off,
+    remote_block_id, remote_tok_off, n_tok), ...]}`` with ``n_tok == pbs`` and
+    ``remote_tok_off == 0``; ``gi`` is the KV-cache group index (the reader keys
+    per-group byte geometry off it).
+
+    Example:
+        prefill_dcp=8, local_dcp=4, local_dcp_rank=0, dbs=8, pbs=2 (R=4). A cold
+        read of one decode block (physical id 100) whose 8 tokens are the four
+        pbs=2 fragments scattered across prefill ranks 0..3, all in prefill
+        logical block 0:
+
+        >>> dcp_seq_ratio_fragments(
+        ...     local_groups=[[100]],
+        ...     remote_groups=[[0]],
+        ...     group_decode_block_sizes=[8],
+        ...     group_prefill_block_sizes=[2],
+        ...     prefill_dcp=8,
+        ...     local_dcp=4,
+        ...     local_dcp_rank=0,
+        ...     num_tokens=8,
+        ... )
+        {0: [(0, 100, 0, 0, 0, 2)],
+         1: [(0, 100, 2, 0, 0, 2)],
+         2: [(0, 100, 4, 0, 0, 2)],
+         3: [(0, 100, 6, 0, 0, 2)]}
+    """
+    P = prefill_dcp
+    frags_by_rank: dict = {}
+    n_g = len(local_groups)
+    for gi in range(n_g):
+        lgroup = local_groups[gi]
+        rgroup = remote_groups[gi]
+        nloc = len(lgroup)
+        nrem = len(rgroup)
+        dbs = group_decode_block_sizes[gi]
+        pbs = group_prefill_block_sizes[gi]
+        R = dbs // pbs
+        pblk = pbs * P
+        # APC cached-prefix offset: skip the leading decode-vblocks this rank owns
+        # that were already cached (the base scheduler trimmed them off the local
+        # list). 0 on cold / full-miss.
+        dec_skip_vb = (num_computed_tokens // dbs) // local_dcp
+        for L in range(nloc):
+            vbd = (dec_skip_vb + L) * local_dcp + local_dcp_rank
+            for r in range(R):  # R fragments per decode block
+                gtok = vbd * dbs + r * pbs  # global token at fragment start
+                if gtok >= num_tokens:
+                    # Fragment lies past the prompt end (trailing pbs-fragments of
+                    # the last partial decode block cover never-stored tokens).
+                    continue
+                logical = gtok // pblk  # remote-list position
+                pr = (gtok // pbs) % P  # prefill rank owning the token
+                if logical < 0 or logical >= nrem:
+                    continue  # out of advertised range
+                frags_by_rank.setdefault(pr, []).append(
+                    (gi, lgroup[L], r * pbs, rgroup[logical], 0, pbs)
+                )
+    return frags_by_rank
+
 
 @dataclass
 class NeuronNixlAgentMetadata(NixlAgentMetadata):
-    """Extended metadata with Neuron DCP info.
+    """Pass-through of the upstream handshake metadata.
 
-    The prefill advertises its DCP degree so the decode can compute
-    correct remote rank mappings without user config.
+    0.29 carries every field Neuron needs natively, so this adds nothing;
+    it keeps call sites on a Neuron-owned name in case fields return later
+    (a wire-visible field also needs the base-module rebind back).
     """
 
-    dcp_size: int = 0
-    physical_blocks_per_logical_kv_block: int = 1
-    attn_backend_name: str = "neuron"
+
+def _agent_metadata_kwargs(**kwargs) -> dict:
+    """Return the subset of ``kwargs`` the installed ``NeuronNixlAgentMetadata`` declares.
+    A field a release removed raises ``TypeError`` in the dataclass constructor.
+    """
+    declared = getattr(NeuronNixlAgentMetadata, "__struct_fields__", None)
+    if declared is None:
+        declared = getattr(NeuronNixlAgentMetadata, "__dataclass_fields__", None)
+    if not declared:
+        return dict(kwargs)
+    known = set(declared)
+    dropped = sorted(k for k in kwargs if k not in known)
+    if dropped:
+        logger.info(
+            "[GK-NIXL] this vLLM's agent metadata does not declare %s; not sending it",
+            ", ".join(dropped),
+        )
+    return {k: v for k, v in kwargs.items() if k in known}
+
+
+def _supported_kwargs(fn, **kwargs) -> dict:
+    """Return the subset of ``kwargs`` that ``fn`` accepts.
+    Passing an argument a release removed raises ``TypeError`` deep in the handshake or heartbeat loop.
+    """
+    accepted = inspect.signature(fn).parameters
+    # A ``**kwargs`` catch-all takes every name, so drop nothing.
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in accepted.values()):
+        return dict(kwargs)
+    dropped = sorted(k for k in kwargs if k not in accepted)
+    if dropped:
+        logger.info(
+            "[GK-NIXL] %s does not take %s; not passing it",
+            getattr(fn, "__name__", fn),
+            ", ".join(dropped),
+        )
+    return {k: v for k, v in kwargs.items() if k in accepted}
 
 
 class NeuronNixlConnectorWorker(NixlConnectorWorker):
@@ -79,30 +331,26 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
     """
 
     def __init__(self, *args, **kwargs):
-        # NixlBaseConnectorWorker._nixl_handshake (in nixl.base_worker) builds
-        # msgspec.msgpack.Decoder(NixlAgentMetadata), resolving NixlAgentMetadata
-        # from base_worker's own module namespace, where it was bound at import
-        # via `from ...metadata import NixlAgentMetadata`. Rebinding the attribute
-        # on the metadata module alone does NOT change that already-imported name,
-        # so the decoder keeps using the base class and our `dcp_size` field is
-        # dropped. Rebind it on base_worker (where the decoder resolves it) so the
-        # prefill's dcp_size is decoded, and also on the metadata module for any
-        # consumer that resolves it there.
-        import vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata as _nixl_mod
-        import vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker as _nixl_base_worker
-
-        if _nixl_mod.NixlAgentMetadata is not NeuronNixlAgentMetadata:
-            _nixl_mod.NixlAgentMetadata = NeuronNixlAgentMetadata
-        if _nixl_base_worker.NixlAgentMetadata is not NeuronNixlAgentMetadata:
-            _nixl_base_worker.NixlAgentMetadata = NeuronNixlAgentMetadata
-
-        super().__init__(*args, **kwargs)
+        # NIXL builds the agent, and starts its progress thread, inside this call.
+        with _nixl_agent_config_overrides():
+            super().__init__(*args, **kwargs)
         self._local_dcp_size: int = 1
         self._local_dcp_rank: int = 0
         self._remote_dcp: dict[str, int] = {}
         self._head_ratio: dict[str, float] = {}
+        # Remote (prefill) per-rank page size in tokens. The read path derives the
+        # page ratio R = decode_bs // prefill_bs from this to route whole-block vs
+        # token-fragment reads when prefill DCP > decode DCP.
+        self._remote_prefill_bs: dict[str, int] = {}
         self._remote_tp_size: dict[str, int] = {}
         self._inverse_handle_cache: dict[str, list] = {}
+        # Decode-side cache {remote_engine_id: {producer_rank R: fan_in(R)}}, where
+        # fan_in(R) = the number of decode ranks that read from (and therefore
+        # notify) producer rank R. A pure function of the P/D topology, so it is
+        # computed once per remote engine and is identical on every decode rank;
+        # passed to the base read as expected_consumers, which puts it on the wire
+        # so the producer frees on the true per-rank reader count.
+        self._producer_fanin: dict[str, dict[int, int]] = {}
         # Per-engine remote geometry for our DCP paths. add_remote_agent fully
         # replaces the base (no super()), so we own these dicts and their
         # cleanup (see _cleanup_remote_engine).
@@ -112,15 +360,148 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
     # ── Override: register_kv_caches ─────────────────────────────────────
 
     def register_kv_caches(self, kv_caches):
+        """Register Neuron KV caches as two NIXL regions per layer (K, V).
+
+        The base connector assumes one blocks-first region per layer with
+        K/V packed into the content dim. Neuron allocates
+        (2, num_blocks, heads, block_size, head_size) with K and V as two
+        separate num_blocks-sized slabs, so one logical block spans two
+        non-contiguous byte ranges and cannot be described by a single NIXL
+        descriptor. Registering each slab as its own region keeps every
+        descriptor a single contiguous span; all downstream desc-id math
+        (region * num_blocks + block) is region-count generic on both ends.
+        """
         import msgspec
+        from vllm.distributed.kv_transfer.kv_connector.utils import (
+            TransferTopology,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+            compute_nixl_compatibility_hash,
+        )
+        from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
-        super().register_kv_caches(kv_caches)
+        assert not self._has_mamba, "Neuron K/V-slab registration: no mamba support"
+        assert not self.use_host_buffer, (
+            "Neuron K/V-slab registration assumes device buffers "
+            f"(kv_buffer_device={self.kv_buffer_device!r})"
+        )
 
-        dcp = self.vllm_config.parallel_config.decode_context_parallel_size
-        is_prefill = self.kv_transfer_config.kv_role == "kv_producer"
+        first_cache = next(iter(kv_caches.values()))
+        self.transfer_topo = TransferTopology(
+            tp_rank=self.tp_rank,
+            tp_size=self.world_size,
+            block_size=self.block_size,
+            engine_id=self.engine_id,
+            is_mla=self.use_mla,
+            total_num_kv_heads=self.model_config.get_total_num_kv_heads(),
+            attn_backends=self.attn_backends,
+            # Per-slab shape: ONE K (or V) slab, 4-D blocks-first
+            # (num_blocks, num_kv_heads, block_size, head_size). K and V are
+            # separate slabs, each registered as its own NIXL region (see
+            # register_kv_caches).
+            tensor_shape=first_cache[0].shape,
+            is_mamba=False,
+        )
+        # ``cross_layers_blocks`` became a required argument in a later vLLM, so pass it only when
+        # the installed one takes it. False, because this backend registers one slab for each K and V.
+        _compat_kwargs = {"transfer_mode": self._TRANSFER_MODE}
+        if (
+            "cross_layers_blocks"
+            in inspect.signature(compute_nixl_compatibility_hash).parameters
+        ):
+            _compat_kwargs["cross_layers_blocks"] = False
+        self.compat_hash = compute_nixl_compatibility_hash(
+            self.vllm_config,
+            self.backend_name,
+            **_compat_kwargs,
+        )
 
-        if dcp > 1 and is_prefill:
-            agent_meta = NeuronNixlAgentMetadata(
+        # A later vLLM keeps ``block_len_per_layer`` and no longer creates
+        # ``block_stride_per_layer``. Create whichever is absent, and never overwrite the base's.
+        for _attr in ("block_len_per_layer", "block_stride_per_layer"):
+            if not hasattr(self, _attr):
+                setattr(self, _attr, [])
+
+        caches_data = []
+        seen_base_addresses: list[int] = []
+        slab_size_bytes = None
+
+        for layer_name, cache in kv_caches.items():
+            # _layer_specs is populated by NixlBaseConnectorWorker.__init__
+            # (from the KV cache specs at worker construction), not by the
+            # base register_kv_caches -- safe to read without super().
+            layer_spec = self._layer_specs.get(layer_name)
+            if layer_spec is None:
+                # Layer shares its KV cache tensor with another layer.
+                continue
+            if isinstance(layer_spec, UniformTypeKVCacheSpecs):
+                layer_spec = layer_spec.kv_cache_specs[layer_name]
+
+            assert cache.dim() == 5 and cache.shape[0] == 2, (
+                f"Expected (2, num_blocks, ...) Neuron KV cache for "
+                f"{layer_name}, got shape {tuple(cache.shape)}"
+            )
+            assert cache.shape[1] == self.num_blocks, (
+                f"KV cache num_blocks mismatch for {layer_name}: "
+                f"expected {self.num_blocks}, got shape {tuple(cache.shape)}"
+            )
+            # One K (or V) slab per block; page_size_bytes covers K+V.
+            half_page = layer_spec.page_size_bytes // 2
+
+            for slab in (cache[0], cache[1]):
+                base_addr = slab.data_ptr()
+                if base_addr in seen_base_addresses:
+                    # Pooled tensor shared across layers: register once.
+                    continue
+                seen_base_addresses.append(base_addr)
+                self.block_len_per_layer.append(half_page)
+                self.block_stride_per_layer.append(half_page)
+                self._region_is_mla.append(False)
+
+                curr_size_bytes = self.num_blocks * half_page
+                if slab_size_bytes is None:
+                    slab_size_bytes = curr_size_bytes
+                assert slab_size_bytes == curr_size_bytes, (
+                    "All K/V slabs must have the same size"
+                )
+                self.device_id = max(cache.get_device(), 0)
+                caches_data.append((base_addr, curr_size_bytes, self.device_id, ""))
+
+        self.kv_caches_base_addr[self.engine_id][self.tp_rank] = seen_base_addresses
+        self.num_regions = len(caches_data)
+        self.num_descs = self.num_regions * self.num_blocks
+
+        if self.pp_size > 1:
+            start_layer, end_layer = self.model_config.get_layers_start_end_indices(
+                self.vllm_config.parallel_config
+            )
+            num_local_layers = end_layer - start_layer
+            assert num_local_layers > 0 and self.num_regions % num_local_layers == 0
+            self._remote_region_offset = (
+                self.num_regions // num_local_layers
+            ) * start_layer
+
+        descs = self.nixl_wrapper.get_reg_descs(caches_data, self.nixl_memory_type)
+        self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+        self._registered_descs.append(descs)
+        logger.info(
+            "Registered %d K/V slab regions (%d layers x 2) with %d descs",
+            self.num_regions,
+            self.num_regions // 2,
+            self.num_descs,
+        )
+
+        self.device_kv_caches = kv_caches
+        self.dst_num_blocks[self.engine_id] = self.num_blocks
+
+        # Local/src descriptors for NIXL xfer.
+        (
+            self.src_xfer_handles_by_block_size[self.block_size],
+            self.src_blocks_data,
+        ) = self.register_local_xfer_handler(self.block_size)
+
+        agent_metadata = NeuronNixlAgentMetadata(
+            **_agent_metadata_kwargs(
                 engine_id=self.engine_id,
                 agent_metadata=self.nixl_wrapper.get_agent_metadata(),
                 device_id=self.device_id,
@@ -129,14 +510,47 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
                 ],
                 num_blocks=self.num_blocks,
                 block_lens=self.block_len_per_layer,
-                kv_cache_layout=self.kv_cache_layout
-                if not self.use_host_buffer
-                else self.host_buffer_kv_cache_layout,
+                block_strides=self.block_stride_per_layer,
+                kv_cache_layout=self.kv_cache_layout,
                 block_size=self.block_size,
                 ssm_sizes=self._mamba_ssm_size,
-                attn_backend_name="neuron",
-                physical_blocks_per_logical_kv_block=1,
-                dcp_size=dcp,
+                attn_backend_name=self.backend_name,
+                physical_blocks_per_logical_kv_block=(
+                    self._physical_blocks_per_logical_kv_block
+                ),
+            )
+        )
+        assert self.compat_hash is not None
+        encoder = msgspec.msgpack.Encoder()
+        self.xfer_handshake_metadata = NixlHandshakePayload(
+            compatibility_hash=self.compat_hash,
+            agent_metadata_bytes=encoder.encode(agent_metadata),
+        )
+
+        dcp = self.vllm_config.parallel_config.decode_context_parallel_size
+        is_prefill = self.kv_transfer_config.kv_role == "kv_producer"
+
+        if dcp > 1 and is_prefill:
+            agent_meta = NeuronNixlAgentMetadata(
+                **_agent_metadata_kwargs(
+                    engine_id=self.engine_id,
+                    agent_metadata=self.nixl_wrapper.get_agent_metadata(),
+                    device_id=self.device_id,
+                    kv_caches_base_addr=self.kv_caches_base_addr[self.engine_id][
+                        self.tp_rank
+                    ],
+                    num_blocks=self.num_blocks,
+                    block_lens=self.block_len_per_layer,
+                    block_strides=self.block_stride_per_layer,
+                    kv_cache_layout=self.kv_cache_layout
+                    if not self.use_host_buffer
+                    else self.host_buffer_kv_cache_layout,
+                    block_size=self.block_size,
+                    ssm_sizes=self._mamba_ssm_size,
+                    attn_backend_name="neuron",
+                    physical_blocks_per_logical_kv_block=1,
+                    dcp_size=dcp,
+                )
             )
             encoder = msgspec.msgpack.Encoder()
             self.xfer_handshake_metadata = NixlHandshakePayload(
@@ -145,12 +559,17 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
             )
             logger.info("DCP NIXL: prefill metadata tagged with dcp_size=%d", dcp)
         else:
-            # Decode: store local DCP rank for block filtering.
+            # Decode: store local DCP rank for block filtering. The DCP group
+            # may not be initialized on non-DCP deployments.
             from vllm.distributed.parallel_state import get_dcp_group
 
-            g = get_dcp_group()
-            self._local_dcp_size = g.world_size
-            self._local_dcp_rank = g.rank_in_group
+            try:
+                g = get_dcp_group()
+                self._local_dcp_size = g.world_size
+                self._local_dcp_rank = g.rank_in_group
+            except AssertionError:
+                self._local_dcp_size = 1
+                self._local_dcp_rank = 0
 
         # Patch tp_ratio to always return 1, preventing upstream from
         # applying its own head splitting logic. We handle all DCP
@@ -171,6 +590,24 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
     def _validate_remote_agent_handshake(self, nixl_agent_meta, remote_tp_size):
         """Skip upstream strict validation for all DCP topologies as the upstream doesn't consider DCP configs."""
         assert self.transfer_topo is not None
+        # Upstream's handshake rejects prefill TP > decode TP (fractional
+        # tp_ratio). This worker replaces that validation to admit DCP
+        # topologies (where prefill TP legitimately exceeds decode TP, e.g.
+        # tp32/dcp4 -> tp8), so the plain-TP downshift must be re-rejected
+        # here: without DCP the extra prefill ranks have no reader and the
+        # deployment half-works before dying mid-serve.
+        remote_dcp = getattr(nixl_agent_meta, "dcp_size", 0) or 1
+        if (
+            remote_dcp == 1
+            and self._local_dcp_size == 1
+            and remote_tp_size > self.world_size
+        ):
+            raise RuntimeError(
+                f"Unsupported DI topology: prefill TP ({remote_tp_size}) > "
+                f"decode TP ({self.world_size}) without decode-context "
+                "parallelism. Use prefill TP <= decode TP, or shard the "
+                "prefill KV with DCP."
+            )
         # both should have num_kv_cache_groups entres
         assert len(nixl_agent_meta.kv_caches_base_addr) == len(
             self.block_len_per_layer
@@ -192,18 +629,44 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
 
     # ── Override: add_remote_agent ────────────────────────────────────────
 
-    def add_remote_agent(self, nixl_agent_meta, remote_tp_rank=0, remote_tp_size=1):
+    def add_remote_agent(
+        self,
+        nixl_agent_meta,
+        remote_tp_rank=0,
+        remote_tp_size=1,
+        remote_dcp_size=None,
+    ):
         """Register remote agent with head_ratio-aware descriptors."""
+        # This override fully replaces the base's add_remote_agent, so the
+        # base's call to _validate_remote_agent_handshake never runs on this
+        # path. Invoke the hook here, before any per-engine state is written,
+        # so a rejected handshake (e.g. plain-TP downshift) fails fast and
+        # leaves no partial registration behind.
+        self._validate_remote_agent_handshake(nixl_agent_meta, remote_tp_size)
         eid = nixl_agent_meta.engine_id
-        remote_dcp = getattr(nixl_agent_meta, "dcp_size", 0) or 1
+        # ``dcp_size`` is not a field of every metadata type that reaches this. 1 is the right
+        # default, because no DCP means one decode-context-parallel rank.
+        remote_dcp = remote_dcp_size or getattr(nixl_agent_meta, "dcp_size", 0) or 1
         remote_block_len = nixl_agent_meta.block_lens[0]
         local_block_len = self.block_len_per_layer[0]
 
-        head_ratio = remote_block_len / local_block_len
+        # Decompose the raw block-length ratio into the head/dtype factor and the
+        # page-size factor. block_len = block_size * n_kv_heads * d_head * dtype, so
+        # a pure page-size mismatch (decode_bs = R * prefill_bs, e.g. prefill DCP >
+        # decode DCP with matched effective blocks) would otherwise masquerade as a
+        # head split/merge. Normalize each side to its per-TOKEN length so
+        # head_ratio reflects ONLY the head/dtype layout; the page ratio
+        # R = decode_bs // prefill_bs is handled in the read path.
+        remote_bs = getattr(nixl_agent_meta, "block_size", 0) or 1
+        local_bs = self.block_size or 1
+        remote_per_token = max(1, remote_block_len // remote_bs)
+        local_per_token = max(1, local_block_len // local_bs)
+        head_ratio = remote_per_token / local_per_token
 
         if eid not in self._remote_dcp:
             self._remote_dcp[eid] = remote_dcp
             self._head_ratio[eid] = head_ratio
+            self._remote_prefill_bs[eid] = remote_bs
             self._remote_tp_size[eid] = remote_tp_size
             # Seed an inert tp_mappings[eid] (we never read it) so the base's
             # unguarded `del tp_mappings[eid]` on TTL eviction doesn't KeyError —
@@ -333,26 +796,29 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
         finally:
             super()._cleanup_remote_engine(engine_id, *args, **kwargs)
             self._inverse_handle_cache.pop(engine_id, None)
+            self._producer_fanin.pop(engine_id, None)
             self._remote_dcp.pop(engine_id, None)
             self._head_ratio.pop(engine_id, None)
+            self._remote_prefill_bs.pop(engine_id, None)
             self._remote_tp_size.pop(engine_id, None)
             self._tp_size.pop(engine_id, None)
             self._block_size.pop(engine_id, None)
 
     # ── Override: _nixl_handshake ─────────────────────────────────────────
 
-    def _nixl_handshake(self, host, port, remote_tp_size, expected_engine_id):
-        """Connect to all remote ranks unconditionally.
-
-        We cannot know the remote's DCP degree before the handshake, so
-        always register all remote ranks. The read logic selects the
-        correct subset at transfer time.
+    def _nixl_handshake(self, *args, **kwargs):
+        """Connect to all remote ranks unconditionally, since the remote DCP degree is unknown here.
+        Binds ``*args`` to the BASE signature. A fixed list gives a positional the wrong
+        name when vLLM drops one.
         """
-        self.transfer_topo.handshake_target_ranks = lambda rtp: list(range(rtp))
+        base = super()._nixl_handshake
+        bound = inspect.signature(base).bind(*args, **kwargs)
+        bound.apply_defaults()
+
+        # ``handshake_target_ranks`` takes the remote TP size on every version seen so far.
+        self.transfer_topo.handshake_target_ranks = lambda rtp, rdcp=1: list(range(rtp))
         try:
-            result = super()._nixl_handshake(
-                host, port, remote_tp_size, expected_engine_id
-            )
+            result = base(*bound.args, **bound.kwargs)
         finally:
             if "handshake_target_ranks" in self.transfer_topo.__dict__:
                 del self.transfer_topo.__dict__["handshake_target_ranks"]
@@ -378,7 +844,20 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
             # through; skip sending while it is still pending.
             if (
                 self._ensure_handshake(
-                    engine_id, hb_info.host, hb_info.port, hb_info.tp_size
+                    engine_id,
+                    hb_info.host,
+                    hb_info.port,
+                    hb_info.tp_size,
+                    # ``dcp_size`` is gone from HeartbeatInfo and from the base signature in vLLM
+                    # 0.28. 1 is the right default, because no DCP means one such rank.
+                    **_supported_kwargs(
+                        self._ensure_handshake,
+                        dcp_size=getattr(hb_info, "dcp_size", 0) or 1,
+                        pp_size=hb_info.pp_size,
+                        notif_agents_only=(
+                            self._hb_handshake_notif_only and hb_info.pp_size > 1
+                        ),
+                    ),
                 )
                 is not None
             ):
@@ -401,6 +880,12 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
         """Unified DCP-aware block reading using head topology and seq_ratio."""
         assert meta.remote is not None and self.transfer_topo is not None
         eid = meta.remote.engine_id
+        # Per-producer-rank fan-in this decode rank hands the base read as
+        # expected_consumers, so the producer frees the KV once all real readers
+        # finish (see _producer_fanin_map). fanin_map[p_rank_id] is always
+        # present: p_rank_id is a rank THIS decode rank reads from, hence in the
+        # enumerated union by construction.
+        fanin_map = self._producer_fanin_map(eid)
 
         P_DCP = self._remote_dcp.get(eid, 1)
         D_DCP = self._local_dcp_size
@@ -408,6 +893,25 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
 
         P_TP = self._remote_tp_size[eid]
         seq_ratio = P_DCP / D_DCP
+
+        # Heterogeneous page size (prefill DCP > decode DCP): decode block_size =
+        # R * prefill block_size, so one decode block is assembled from R prefill-
+        # block fragments scattered across DCP ranks, the whole-block map below
+        # cannot express it. Route to the fragment reader. head_ratio is already
+        # normalized to the pure head/dtype factor (see add_remote_agent), so R is
+        # the isolated page ratio here.
+        prefill_bs = self._remote_prefill_bs.get(eid) or self.block_size
+        page_R = self.block_size // prefill_bs if prefill_bs else 1
+        if seq_ratio > 1 and page_R > 1:
+            if head_ratio != 1:
+                raise NotImplementedError(
+                    "het-page DCP read (page_R>1) with head split/merge "
+                    f"(head_ratio={head_ratio}) is not supported"
+                )
+            self._read_blocks_dcp_prefill_hetbs(
+                req_id, meta, eid, P_DCP, D_DCP, prefill_bs, page_R, fanin_map
+            )
+            return
 
         D_rank = self.tp_rank
         D_DCP_rank = self._local_dcp_rank
@@ -474,6 +978,12 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
                         remote_xfer_side_handle=self.dst_xfer_side_handles[eid][
                             p_rank_id
                         ],
+                        # ``expected_consumers`` tells the producer how many decode ranks read from
+                        # it. Pass it only where the installed vLLM accepts it.
+                        **_supported_kwargs(
+                            self._read_blocks,
+                            expected_consumers=fanin_map[p_rank_id],
+                        ),
                     )
             return
 
@@ -573,6 +1083,18 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
                 ]
                 for g in range(num_groups)
             ]
+            # This override does its own prefix-cache trimming above, so the base
+            # _read_blocks skipping _apply_prefix_caching when DCP is active is
+            # expected. Nothing downstream re-checks the per-group pairing, so
+            # assert it here: a mismatch would post unequal descriptor counts.
+            assert all(
+                len(local_block_ids[g]) == len(remote_block_ids[g])
+                for g in range(num_groups)
+            ), (
+                f"per-group block count mismatch for req={req_id} p_dcp_rank="
+                f"{p_dcp_rank}: local={[len(b) for b in local_block_ids]} "
+                f"remote={[len(b) for b in remote_block_ids]}"
+            )
 
             for j, p_kv_head_rank in enumerate(P_kv_head_ranks_to_read):
                 p_rank_id = get_p_rank_id(p_dcp_rank, p_kv_head_rank)
@@ -594,6 +1116,12 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
                     remote_request_id=meta.remote.request_id,
                     local_xfer_side_handle=cur_local_handle,
                     remote_xfer_side_handle=remote_xfer_side_handle,
+                    # ``expected_consumers`` tells the producer how many decode ranks read from
+                    # it. Pass it only where the installed vLLM accepts it.
+                    **_supported_kwargs(
+                        self._read_blocks,
+                        expected_consumers=fanin_map[p_rank_id],
+                    ),
                 )
 
         # When D_DCP > P_DCP a short prompt can leave some decode DCP ranks with
@@ -606,6 +1134,113 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
         # path, so it can't reintroduce the DP>1 assert this used to trip.
         if req_id in self._recving_metadata and req_id not in self._recving_transfers:
             self._recving_transfers[req_id] = []
+
+    def _read_blocks_dcp_prefill_hetbs(
+        self, req_id, meta, eid, P_DCP, D_DCP, prefill_bs, page_R, fanin_map
+    ):
+        """DCP-prefill read when decode block_size = page_R * prefill block_size
+        (prefill DCP > decode DCP). A decode block holds ``page_R`` token-fragments
+        of ``prefill_bs`` tokens each, scattered across the prefill DCP ranks; each
+        fragment is a WHOLE prefill block copied into the r-th ``prefill_bs``-token
+        slice of the decode block.
+
+        Reuses the head-merge local-split machinery: ``_get_or_create_inverse_handles
+        (eid, page_R)`` yields ``page_R`` local descriptors, handle ``r`` targeting
+        decode-block byte offset ``r * (local_block_len // page_R)``, exactly the
+        r-th fragment slice. head_ratio == 1 on this route (the fragment gate), so
+        add_remote_agent registered whole prefill blocks (the merge/match branch),
+        which match the fragment length.
+
+        Requires matched effective blocks (``page_R == seq_ratio``, i.e.
+        ``d_bs * D_DCP == p_bs * P_DCP``): then each decode rank reads the contiguous
+        prefill-rank block ``{dr*R .. dr*R+R-1}`` and every prefill rank has fan-in 1.
+        Non-matched effective blocks are not yet supported.
+        """
+        seq_ratio = P_DCP // D_DCP
+        if page_R != seq_ratio:
+            raise NotImplementedError(
+                "DCP het-page read requires matched effective blocks "
+                f"(page_R == seq_ratio); got page_R={page_R}, seq_ratio={seq_ratio}. "
+                "Set decode/prefill block_size so d_bs*D_DCP == p_bs*P_DCP."
+            )
+
+        dr = self._local_dcp_rank
+        groups = self.kv_cache_config.kv_cache_groups
+        n_g = len(meta.local_physical_block_ids)
+        decode_block_sizes = [
+            groups[gi].kv_cache_spec.block_size if gi < len(groups) else self.block_size
+            for gi in range(n_g)
+        ]
+        # Same page ratio across groups (both sides rescale block_size by the same
+        # n_kv*d_head factor), so per-group prefill_bs = decode_bs // page_R.
+        prefill_block_sizes = [bs // page_R for bs in decode_block_sizes]
+
+        num_tokens = getattr(meta.remote, "num_tokens", 0)
+        num_computed_tokens = getattr(meta.remote, "num_computed_tokens", 0)
+
+        frags_by_rank = dcp_seq_ratio_fragments(
+            local_groups=meta.local_physical_block_ids,
+            remote_groups=meta.remote.block_ids,
+            group_decode_block_sizes=decode_block_sizes,
+            group_prefill_block_sizes=prefill_block_sizes,
+            prefill_dcp=P_DCP,
+            local_dcp=D_DCP,
+            local_dcp_rank=dr,
+            num_tokens=num_tokens,
+            num_computed_tokens=num_computed_tokens,
+        )
+
+        # page_R local sub-descriptors: handle[r] -> decode-block offset r*prefill_bs.
+        split_local_handles = self._get_or_create_inverse_handles(eid, page_R)
+
+        # ``pr`` from the fragment map is a prefill DCP rank in [0, P_DCP). Map it to
+        # the full NIXL rank id, adding this decode rank's KV-head-group offset
+        # (head_ratio == 1 here, so decode kv-head-rank maps to the same prefill
+        # kv-head-rank; replica 0).
+        num_kv_heads = self.vllm_config.model_config.get_total_num_kv_heads()
+        P_TP = self._remote_tp_size[eid]
+        P_num_kv_replica = max(1, (P_TP // P_DCP) // num_kv_heads)
+        D_num_kv_replica = max(1, (self.world_size // D_DCP) // num_kv_heads)
+        D_kv_head_rank = self.tp_rank // (D_DCP * D_num_kv_replica)
+
+        def p_rank_of(p_dcp):
+            return D_kv_head_rank * (P_DCP * P_num_kv_replica) + p_dcp
+
+        # Touch the recv-transfers key so a short prompt that produces no fragments
+        # still registers.
+        if req_id in self._recving_metadata and req_id not in self._recving_transfers:
+            self._recving_transfers[req_id] = []
+
+        # Group fragments by (prefill_rank, fragment slot r), then per group build
+        # matched local/remote block-id lists and issue one read per (pr, r). The
+        # local handle[r] carries the intra-decode-block byte offset; the remote
+        # handle is the whole prefill block on rank pr.
+        for pr, frags in frags_by_rank.items():
+            p_rank_id = p_rank_of(pr)
+            by_r: dict[int, list] = {}
+            for gi, lblk, loff, rblk, _roff, _ntok in frags:
+                r = loff // prefill_block_sizes[gi]
+                per_group = by_r.setdefault(r, [([], []) for _ in range(n_g)])
+                per_group[gi][0].append(lblk)
+                per_group[gi][1].append(rblk)
+            for r, per_group in by_r.items():
+                local_block_ids = [lg for (lg, _rg) in per_group]
+                remote_block_ids = [rg for (_lg, rg) in per_group]
+                if not any(local_block_ids):
+                    continue
+                self._read_blocks(
+                    read_spec=ReadSpec(
+                        remote_rank=p_rank_id,
+                        local_block_ids=local_block_ids,
+                        remote_block_ids=remote_block_ids,
+                    ),
+                    dst_engine_id=eid,
+                    request_id=req_id,
+                    remote_request_id=meta.remote.request_id,
+                    local_xfer_side_handle=split_local_handles[r],
+                    remote_xfer_side_handle=self.dst_xfer_side_handles[eid][p_rank_id],
+                    expected_consumers=fanin_map[p_rank_id],
+                )
 
     def _get_or_create_inverse_handles(self, eid, inverse_head_ratio):
         """Create local split handles for merge (inverse_head_ratio > 1)."""
@@ -629,6 +1264,66 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
             split_handles.append(handle)
         self._inverse_handle_cache[eid] = split_handles
         return split_handles
+
+    # ── Override: producer-side early-free (DCP/replica-correct notif accounting) ──
+
+    def _producer_fanin_map(self, eid: str) -> dict[int, int]:
+        """``{producer_rank R: number of decode ranks that read from R}`` -- how
+        many read-done notifs R must see before freeing a request's KV.
+
+        Base derives this from ``tp_ratio`` (TP world sizes only), blind to DCP,
+        KV-head replication, and head split/merge (and this connector monkeypatches
+        it to 1 on the read path), so it frees too early (corruption) or never (30s
+        lease) on those topologies. Instead we replay the exact producer-rank routing
+        of ``_read_blocks_for_req`` per decode rank and tally each producer rank's
+        notifs, so the fan-in can't drift from the reads issued. Pure topology ->
+        computed once per engine, identical on every decode rank (which embeds
+        ``fan_in(R)`` in its notif to R).
+        """
+        cached = self._producer_fanin.get(eid)
+        if cached is not None:
+            return cached
+
+        P_TP = self._remote_tp_size[eid]
+        P_DCP = self._remote_dcp.get(eid, 1)
+        D_TP = self.world_size  # full decode TP (DCP is nested within TP)
+        D_DCP = self._local_dcp_size
+        head_ratio = self._head_ratio.get(eid, 1.0)
+        seq_ratio = P_DCP / D_DCP
+        # Page ratio: >1 means the fragment read (decode block = page_R prefill
+        # blocks). It reads a different prefill-rank set than the whole-block map,
+        # so the fan-in replay below must match it.
+        prefill_bs = self._remote_prefill_bs.get(eid) or self.block_size
+        page_R = self.block_size // prefill_bs if prefill_bs else 1
+        num_kv_heads = self.vllm_config.model_config.get_total_num_kv_heads()
+        D_num_kv_replica = max(1, (D_TP // D_DCP) // num_kv_heads)
+        P_num_kv_replica = max(1, (P_TP // P_DCP) // num_kv_heads)
+
+        fanin: dict[int, int] = {}
+        for d in range(D_TP):
+            D_kv_head_rank = d // (D_DCP * D_num_kv_replica)
+            D_DCP_rank = d % D_DCP
+            if head_ratio >= 1:
+                p_kv_head_ranks = [D_kv_head_rank // int(head_ratio)]
+            else:
+                inv = int(1 / head_ratio)
+                p_kv_head_ranks = [D_kv_head_rank * inv + j for j in range(inv)]
+            if seq_ratio > 1 and page_R > 1:
+                # Fragment read (matched effective blocks, page_R == seq_ratio):
+                # decode rank dr reads the contiguous prefill-DCP-rank block
+                # {dr*R .. dr*R+R-1}, so each prefill rank has exactly one reader.
+                p_dcp_ranks = [D_DCP_rank * page_R + r for r in range(page_R)]
+            elif seq_ratio > 1:
+                p_dcp_ranks = [D_DCP_rank + i * D_DCP for i in range(int(seq_ratio))]
+            else:
+                p_dcp_ranks = [D_DCP_rank % P_DCP]
+            for p_dcp in p_dcp_ranks:
+                for p_kv in p_kv_head_ranks:
+                    R = p_kv * (P_DCP * P_num_kv_replica) + p_dcp
+                    fanin[R] = fanin.get(R, 0) + 1
+
+        self._producer_fanin[eid] = fanin
+        return fanin
 
 
 class NeuronNixlConnectorScheduler(NixlConnectorScheduler):
@@ -672,6 +1367,11 @@ class NeuronNixlConnectorScheduler(NixlConnectorScheduler):
         from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
         self._null_block_id = NULL_BLOCK_ID
+        # req_id -> locally-cached prefix length (num_new_local_computed_tokens),
+        self._num_computed_by_req: dict[str, int] = {}
+        # req_id -> full prompt length, so fragmented read can skip trailing
+        # fragments past the prompt end.
+        self._num_tokens_by_req: dict[str, int] = {}
         if self._has_swa:
             logger.info(
                 "NeuronNixlConnectorScheduler: sliding-window DI truncation active "
@@ -708,6 +1408,8 @@ class NeuronNixlConnectorScheduler(NixlConnectorScheduler):
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
         params = request.kv_transfer_params
+        self._num_computed_by_req[request.request_id] = num_computed_tokens
+        self._num_tokens_by_req[request.request_id] = request.num_prompt_tokens
 
         # The prefill-side pop now happens in on_new_request (before the base's
         # prefix-cache hit is computed), so nothing to truncate here.
@@ -753,6 +1455,34 @@ class NeuronNixlConnectorScheduler(NixlConnectorScheduler):
 
         return count, load_async
 
+    def build_connector_meta(self, scheduler_output):
+        """Stamp the locally-cached prefix length onto each recv RemoteMeta.
+
+        On a decode-side APC hit the base scheduler trims the recv local block
+        list to the uncached TAIL, while the remote (prefill) block list stays
+        the full logical table. The DCP fragment read (prefill DCP > decode DCP)
+        needs ``num_computed_tokens`` to offset the trimmed list back onto its
+        true global decode-vblocks (``dec_skip_vb``). The count is captured in
+        ``get_num_new_matched_tokens`` and dropped at the base metadata boundary,
+        so re-attach it here. ReqMeta / RemoteMeta are in-process plain
+        dataclasses (bind_connector_metadata just assigns the object, no
+        serialization), so adding the attribute is safe. Defaults to 0 when
+        absent so the worker falls back to the full-read map (cold behavior).
+        """
+        meta = super().build_connector_meta(scheduler_output)
+        for req_id, req_meta in meta.reqs_to_recv.items():
+            if req_meta.remote is not None:
+                req_meta.remote.num_computed_tokens = self._num_computed_by_req.get(
+                    req_id, 0
+                )
+                req_meta.remote.num_tokens = self._num_tokens_by_req.get(req_id, 0)
+        # Drop entries for reqs whose recv meta is now emitted; keep the dicts
+        # from growing unbounded.
+        for req_id in meta.reqs_to_recv:
+            self._num_computed_by_req.pop(req_id, None)
+            self._num_tokens_by_req.pop(req_id, None)
+        return meta
+
     def _strip_leading_null_blocks(self, blocks: list[int]) -> list[int]:
         """Drop the leading run of null blocks from one SWA group's clipped list.
 
@@ -771,12 +1501,14 @@ class NeuronNixlConnectorScheduler(NixlConnectorScheduler):
                 break
         return blocks[n_leading_null:] if n_leading_null else blocks
 
-    def get_sw_clipped_blocks(self, block_ids: "BlockIds") -> "BlockIds":
+    def get_exchange_clipped_blocks(
+        self, block_ids: BlockIds, clip_ssm: bool = True
+    ) -> BlockIds:
         """Base SWA unpad, then strip any leading null it left behind (see
         ``_strip_leading_null_blocks``). No-op for full-attn groups and the
         untruncated path, which have no leading null.
         """
-        clipped = super().get_sw_clipped_blocks(block_ids)
+        clipped = super().get_exchange_clipped_blocks(block_ids, clip_ssm=clip_ssm)
         if not self._has_swa:
             return clipped
         return tuple(self._strip_leading_null_blocks(list(group)) for group in clipped)

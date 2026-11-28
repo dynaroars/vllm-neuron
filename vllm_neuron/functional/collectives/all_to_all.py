@@ -38,6 +38,7 @@ def all_to_all(
     split_dim: int,
     concat_dim: int,
     group: Optional[ProcessGroup] = None,
+    rank: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """All-to-all collective that redistributes tensor across ranks.
 
@@ -49,6 +50,8 @@ def all_to_all(
         split_dim: Dimension to split for sending.
         concat_dim: Dimension to concatenate received pieces.
         group: Process group for the collective. If None, uses default group.
+        rank: Runtime rank tensor for the all-gather fallback. If None, uses
+            the process group rank.
 
     Returns:
         Redistributed tensor with split_dim reduced and concat_dim increased by group_size.
@@ -68,7 +71,7 @@ def all_to_all(
     # trn2 fallback: all_gather + slice (ENC lacks Mesh for all_to_all)
     if _USE_ALLGATHER_FALLBACK:
         return _allgather_slice_fallback(
-            tensor, split_dim, concat_dim, group, group_size
+            tensor, split_dim, concat_dim, group, group_size, rank
         )
 
     # Special case: split and concat on same dimension
@@ -138,8 +141,8 @@ def _all_to_all_single_dim0(
     Returns:
         Output tensor after all_to_all_single.
     """
+    split_size = tensor.shape[0] // group_size
     if envs.VLLM_NEURON_CPU_MODE:
-        split_size = tensor.shape[0] // group_size
         output = torch.empty(
             [split_size * group_size] + list(tensor.shape[1:]),
             dtype=tensor.dtype,
@@ -148,7 +151,11 @@ def _all_to_all_single_dim0(
         torch.distributed.all_to_all_single(output, tensor, group=group)
         return output
     else:
-        return torch.ops._c10d_functional.all_to_all_single(tensor, [], [], group_name)
+        # Match PyTorch's public wrapper so FakeTensor sees the equal-split shape.
+        splits = [split_size] * group_size
+        return torch.ops._c10d_functional.all_to_all_single(
+            tensor, splits, splits, group_name
+        )
 
 
 def _allgather_slice_fallback(
@@ -157,6 +164,7 @@ def _allgather_slice_fallback(
     concat_dim: int,
     group: Optional[ProcessGroup],
     group_size: int,
+    rank: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Emulate all_to_all via all_gather + slice for trn2.
 
@@ -168,7 +176,9 @@ def _allgather_slice_fallback(
     supported cross-device on trn2, unlike the Mesh algorithm needed
     for native all_to_all.
     """
-    rank = torch.distributed.get_rank(group)
+    rank_value = rank
+    if rank_value is None:
+        rank_value = torch.distributed.get_rank(group)
     group_name = _resolve_group_name(group, "")
 
     # all_gather along concat_dim: transpose to dim 0, gather, transpose back
@@ -185,6 +195,23 @@ def _allgather_slice_fallback(
     if concat_dim != 0:
         gathered = gathered.transpose(0, concat_dim)
 
+    return _slice_allgathered_for_rank(
+        gathered,
+        split_dim,
+        concat_dim,
+        group_size,
+        rank_value,
+    )
+
+
+def _slice_allgathered_for_rank(
+    gathered: torch.Tensor,
+    split_dim: int,
+    concat_dim: int,
+    group_size: int,
+    rank: int | torch.Tensor,
+) -> torch.Tensor:
+    """Select the local all-to-all result with a runtime rank."""
     # ``gathered`` stacks ``group_size`` source blocks along split_dim, one per
     # source rank, each holding that rank's full split_dim extent.
     block_size = gathered.shape[split_dim] // group_size
@@ -197,14 +224,21 @@ def _allgather_slice_fallback(
         # native all_to_all's split_dim == concat_dim behavior.
         chunk_size = block_size // group_size
         offset = rank * chunk_size
-        pieces = [
-            gathered.narrow(split_dim, b * block_size + offset, chunk_size)
-            for b in range(group_size)
-        ]
+        pieces = []
+        for block in range(group_size):
+            indices = (
+                torch.arange(chunk_size, device=gathered.device, dtype=torch.int64)
+                + block * block_size
+                + offset
+            )
+            pieces.append(gathered.index_select(split_dim, indices))
         return torch.cat(pieces, dim=concat_dim).contiguous()
 
     # split_dim != concat_dim: gather and slice act on independent axes, so
     # keeping this rank's contiguous chunk along split_dim reproduces the
     # exchange.
     start = rank * block_size
-    return gathered.narrow(split_dim, start, block_size).contiguous()
+    indices = (
+        torch.arange(block_size, device=gathered.device, dtype=torch.int64) + start
+    )
+    return gathered.index_select(split_dim, indices).contiguous()

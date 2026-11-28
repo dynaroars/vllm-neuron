@@ -45,6 +45,13 @@ class EagleProposer:
         self.device = device
         self.on_device_sampling = on_device_sampling
         self.num_speculative_tokens = self.speculative_config.num_speculative_tokens
+        # A pure kv_producer only fills the draft KV cache for the transfer; the
+        # consumer never sees its drafts. kv_both decodes locally, so it keeps the
+        # full pass.
+        kv_cfg = vllm_config.kv_transfer_config
+        self.kv_fill_only = bool(
+            kv_cfg is not None and kv_cfg.is_kv_producer and not kv_cfg.is_kv_consumer
+        )
 
         self.attn_layer_names: list[str] = []
         self.compiled_warmup_model = None
@@ -102,12 +109,19 @@ class EagleProposer:
             "req_indices_per_token": req_indices_per_token,
         }
 
-    def load_model(self, target_hidden_size: int) -> None:
+    def load_model(
+        self,
+        target_hidden_size: int,
+        target_hidden_pad_groups: int = 1,
+        compile_options: dict | None = None,
+    ) -> None:
         # Load draft model
         target_num_layers = self.vllm_config.model_config.hf_config.num_hidden_layers
         self.model = self.compile_and_load_draft_model(
             start_layer_idx=target_num_layers,
             target_hidden_size=target_hidden_size,
+            target_hidden_pad_groups=target_hidden_pad_groups,
+            compile_options=compile_options,
         )
         logger.info("Completed compilation for draft model.")
 
@@ -145,14 +159,27 @@ class EagleProposer:
             device = self.device
         hidden_size = self.model.config.hidden_size
 
+        # A decode step gives every request one accepted token plus the
+        # speculated tokens. A prefill step gives one column. Both the sampled
+        # token shape and the aux hidden state row count depend on this.
+        is_decode_shape = num_tokens == num_reqs * (1 + self.num_speculative_tokens)
+
         # Create synthetic inputs
         target_token_ids = torch.ones(num_tokens, dtype=torch.int32).to(device)
 
         # Uses safe position values (zeros) to avoid KV cache overflow during recurrent passes.
         target_positions = torch.zeros(num_tokens, dtype=torch.long).to(device)
 
+        # >>> PARALLELISM: on decode the draft slices the aux hidden states over
+        # the TARGET MLP DP column, so size the synthetic tensor from that degree
+        # and not the draft's. Too few rows and warmup compiles a shape the busy
+        # ranks never dispatch. Prefill gets full rows, so it needs no scale. <<<
+        target_mlp_dp_size = getattr(self.model, "target_mlp_dp_size", 1)
+        hidden_state_rows = (
+            num_tokens * target_mlp_dp_size if is_decode_shape else num_tokens
+        )
         target_hidden_states = torch.ones(
-            num_tokens, hidden_size * 3, dtype=torch.bfloat16
+            hidden_state_rows, hidden_size * 3, dtype=torch.bfloat16
         ).to(device)
 
         # last_token_indices: index of last token for each request
@@ -164,7 +191,7 @@ class EagleProposer:
         # raw_sampled_token_ids must be passed during
         # warmup so torch.compile traces the same code path as runtime.
         # Shape must match runtime: [num_reqs, 1] for prefill, [num_reqs, num_spec+1] for decode.
-        if num_tokens == num_reqs * (1 + self.num_speculative_tokens):
+        if is_decode_shape:
             raw_sampled_cols = self.num_speculative_tokens + 1
         else:
             raw_sampled_cols = 1
@@ -227,6 +254,42 @@ class EagleProposer:
                 if torch.is_tensor(out):
                     out.cpu()
 
+    def dummy_draft_dispatch(
+        self,
+        num_tokens: int,
+        num_reqs: int,
+        attn_metadata: AttentionMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Dispatch the draft NEFF with synthetic inputs, without a readback.
+
+        Run this on a DP rank that would otherwise not run the draft (idle, or a
+        request that skips propose). It keeps the draft cross-DP collectives in
+        lockstep with the busy ranks. This runs on the real step path, so it
+        calls ``propose`` with ``is_warmup=False``: the call increments the NEFF
+        execution metric and enters ``model_forward_context`` itself, the same
+        as the real proposal. Unlike ``warmup``, it skips the blocking
+        device-to-host ``.cpu()``, so it is safe on the async step path. The
+        collective runs on dispatch, so the readback is not needed for lockstep.
+
+        Keep the returned reference alive until the next execute. The value is
+        the only live reference to the NEFF future, so a dropped reference frees
+        the in-flight NRT input slices.
+
+        Args:
+            num_tokens: Total number of tokens.
+            num_reqs: Number of requests in the batch.
+            attn_metadata: Full attention metadata.
+
+        Returns:
+            The proposal output (device tensor futures under async scheduling).
+
+        Example:
+            >>> keepalive = proposer.dummy_draft_dispatch(16, 2, attn_metadata)
+        """
+        assert self.model is not None
+        kwargs = self._build_synthetic_inputs(num_tokens, num_reqs)
+        return self.propose(attn_metadata=attn_metadata, is_warmup=False, **kwargs)
+
     def graph_extract(
         self,
         num_tokens: int,
@@ -282,10 +345,27 @@ class EagleProposer:
         self,
         start_layer_idx: int,
         target_hidden_size: int,
+        target_hidden_pad_groups: int = 1,
+        compile_options: dict | None = None,
     ) -> nn.Module:
-        # TODO registry should examine and make sure EAGLE3 is prepended.
+        # Detect P-EAGLE vs EAGLE3 based on checkpoint config.
+        # P-EAGLE checkpoints have ptd_token_id; EAGLE3 ones don't.
+        draft_hf_config = self.draft_model_config.hf_config
+        is_peagle = hasattr(draft_hf_config, "ptd_token_id") and (
+            draft_hf_config.ptd_token_id is not None
+        )
+
         draft_model_arch = self.draft_model_config.architecture
-        if self.method == "eagle3" and not draft_model_arch.startswith("Eagle3"):
+        if is_peagle:
+            # Strip any existing prefix and use PEagle
+            base_arch = draft_model_arch.removeprefix("Eagle3")
+            draft_model_arch = f"PEagle{base_arch}"
+            logger.info(
+                "Detected P-EAGLE draft model (ptd_token_id=%d, %d layers)",
+                draft_hf_config.ptd_token_id,
+                draft_hf_config.num_hidden_layers,
+            )
+        elif self.method == "eagle3" and not draft_model_arch.startswith("Eagle3"):
             draft_model_arch = f"Eagle3{draft_model_arch}"
 
         # Use vLLM Neuron's model registry to get the vLLM Neuron-specific model implementation
@@ -304,12 +384,26 @@ class EagleProposer:
         draft_hf_config.unpadded_hidden_size = draft_hf_config.hidden_size
         if target_hidden_size != draft_hf_config.hidden_size:
             draft_hf_config.hidden_size = target_hidden_size
+        # The draft reads the target's aux hidden states, so its fc (and the
+        # optional input_norm) must use the target's padding layout. A wrong
+        # value scrambles every input feature and the draft proposes noise.
+        draft_hf_config.target_hidden_pad_groups = target_hidden_pad_groups
+        logger.info(
+            "Draft hidden layout: unpadded=%d padded=%d target_hidden_pad_groups=%d",
+            draft_hf_config.unpadded_hidden_size,
+            draft_hf_config.hidden_size,
+            target_hidden_pad_groups,
+        )
 
         # Override to greedy sampling for draft model.
         on_device_sampling_config = None
         if self.on_device_sampling:
             on_device_sampling_config = OnDeviceSamplingConfig(all_greedy=True)
 
+        # The draft reuses the process-wide DP groups that the target sets up
+        # and derives its embedding, lm_head, and mlp DP sizes from those groups
+        # (see Eagle3LlamaModel). So the draft NeuronConfig does not carry the DP
+        # sizes.
         neuron_config = NeuronConfig(
             on_device_sampling_config=on_device_sampling_config,
         )
@@ -323,6 +417,7 @@ class EagleProposer:
                 neuron_config=neuron_config,
             )
         self.model.num_speculative_tokens = self.num_speculative_tokens
+        self.model.kv_fill_only = self.kv_fill_only
         load_start = time.perf_counter()
         if not cpu_compile:
             self.model.load_weights(

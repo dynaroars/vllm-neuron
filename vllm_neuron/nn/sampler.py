@@ -121,8 +121,6 @@ class Sampler(torch.nn.Module):
                         "tp_rank tensor must contain exactly one element. "
                         f"Got shape={tuple(tp_rank.shape)}."
                     )
-                tp_rank_tensor = tp_rank_tensor.reshape(())
-
                 # Build indices as tensors so torch.compile doesn't extract scalars
                 shard_indices = (
                     torch.arange(

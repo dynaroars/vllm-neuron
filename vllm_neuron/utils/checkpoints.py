@@ -22,6 +22,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Retry configuration for the page-cache read loop. A read from a network file
+# system (for example FSx or Lustre) can fail with a transient OSError, for
+# example "Broken pipe".
+_PAGE_CACHE_READ_MAX_ATTEMPTS = 4
+_PAGE_CACHE_READ_BASE_BACKOFF_S = 1.0
+_PAGE_CACHE_READ_MAX_BACKOFF_S = 8.0
+
 
 class CheckpointLoadResult(NamedTuple):
     """Result of loading a sharded checkpoint, modeled after torch's load_state_dict.
@@ -548,15 +555,14 @@ class SafetensorsCheckpoint:
                     return
 
                 if idx % world_size == rank:
-                    # Download file if needed, then get local path
+                    # Download the file if needed, then get the local path.
                     self._source.download_file(file_name)
                     file_path = self._source.get_file_path(file_name)
 
-                    # Read through file to load it into OS page cache
-                    chunk_size = 4 * 1024 * 1024  # 4 MB
-                    with open(file_path, "rb") as f:
-                        while chunk := f.read(chunk_size):
-                            pass
+                    # Read the file into the OS page cache with retries.
+                    # A shutdown signal during a retry stops this rank early.
+                    if not self._read_file_into_page_cache(file_path, shutdown_event):
+                        return
 
                     # Add to distributed store so other threads/processes know this file is ready
                     cached_files_store.add(store_prefix + file_name, 1)
@@ -569,6 +575,60 @@ class SafetensorsCheckpoint:
         logger.info(
             f"Finished populating page cache files {cached_files}: {time.perf_counter() - start_time}"
         )
+
+    def _read_file_into_page_cache(
+        self, file_path: str, shutdown_event: threading.Event
+    ) -> bool:
+        """Read a checkpoint file into the OS page cache with retry.
+
+        Retry the local read of the file with exponential backoff. A network
+        file system (for example FSx or Lustre) can drop a read with an OSError,
+        for example "Broken pipe". A retry reads the file again, which is safe.
+
+        Args:
+            file_path: Local path of the checkpoint file to read into the page
+                cache.
+            shutdown_event: Event that signals an early stop. The method stops
+                between retry attempts if the event is set.
+
+        Returns:
+            True if the read succeeded. False if a shutdown stopped the method
+            during a retry backoff.
+
+        Raises:
+            OSError: The read did not succeed after the maximum number of attempts.
+        """
+        chunk_size = 4 * 1024 * 1024  # 4 MB
+        backoff_s = _PAGE_CACHE_READ_BASE_BACKOFF_S
+        for attempt in range(1, _PAGE_CACHE_READ_MAX_ATTEMPTS + 1):
+            try:
+                # Read through the file to load it into the OS page cache.
+                with open(file_path, "rb") as f:
+                    while chunk := f.read(chunk_size):
+                        pass
+                return True
+            except OSError as e:
+                if attempt >= _PAGE_CACHE_READ_MAX_ATTEMPTS:
+                    logger.error(
+                        "Failed to read file %s into the page cache after %d attempts: %s",
+                        file_path,
+                        attempt,
+                        e,
+                    )
+                    raise
+                logger.warning(
+                    "Cannot read file %s into the page cache (attempt %d/%d): %s. "
+                    "Retry in %.1f seconds.",
+                    file_path,
+                    attempt,
+                    _PAGE_CACHE_READ_MAX_ATTEMPTS,
+                    e,
+                    backoff_s,
+                )
+                # Stop early if another thread signals a shutdown.
+                if shutdown_event.wait(timeout=backoff_s):
+                    return False
+                backoff_s = min(_PAGE_CACHE_READ_MAX_BACKOFF_S, backoff_s * 2)
 
     def _process_param(
         self,

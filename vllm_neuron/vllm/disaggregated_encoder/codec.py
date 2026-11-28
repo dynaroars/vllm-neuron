@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.v1.engine.detokenizer import detokenize_incrementally
 
-from vllm_neuron import envs
 from vllm_neuron.vllm.disaggregated_encoder.protocol import (
     PreprocessedItem,
     PreprocessedRequest,
@@ -81,50 +80,62 @@ def align_placeholders_to_tokens(
     return replace(pre, prompt_token_ids=override, items=new_items)
 
 
-def build_renderer(model: str, quantization: str | None = None) -> "BaseRenderer":
+def build_renderer(
+    model: str,
+    renderer_num_workers: int,
+    quantization: str | None = None,
+    *,
+    media_io_kwargs: Mapping[str, Any] | None = None,
+    mm_processor_kwargs: Mapping[str, Any] | None = None,
+) -> "BaseRenderer":
     """Build a vLLM renderer for HF preprocessing.
 
     Builds a VllmConfig from the model id and hands it to renderer_from_config, which
-    loads the tokenizer + HF multimodal processor (no model weights). Run once at
+    loads the tokenizer + HF multimodal processor. Run once at
     startup; call render_request per request.
 
     Args:
         model: HF model id / path (must match the VE/PD model so mm_hash and the
             preprocessed tensors are exactly what the VE expects).
+        renderer_num_workers: Size of the renderer's HF-preprocessing thread pool.
         quantization: the PD/VE neuron_config.quantization (e.g. "mxfp8"). The
-            renderer loads no weights, but a quantized checkpoint's HF
             quantization_config is rejected by the Neuron platform validator
             unless the CPU-dequant quantization is declared here.
+        media_io_kwargs: Per-modality media-loader kwargs forwarded to the HF
+            media loader, e.g. {"video": {"num_frames": 60}}.
+        mm_processor_kwargs: Extra kwargs for the HF multimodal processor, e.g.
+            {"max_pixels": 262144} to cap per-frame resolution so a high-res input
+            fits the VE's compiled num_encoder_input_buckets.
 
     Returns:
         A constructed BaseRenderer.
     """
     from vllm.engine.arg_utils import EngineArgs
+    from vllm.multimodal import MULTIMODAL_REGISTRY
     from vllm.renderers.registry import renderer_from_config
 
-    # mm_processor_cache_gb=0: the processor cache returns data=None on a cache HIT, since
-    # it assumes a single-process engine whose worker already holds the data. The Router
-    # is a separate process and must forward the real pixel_values on EVERY request, so
-    # the cache must be off.
-    # enable_prefix_caching=True: when cache==0 AND prefix-caching off, vLLM switches to
-    # per-request uuids, so keeping prefix caching on preserves identical media →
-    # identical mm_hash.
-    engine_kwargs: dict = dict(
-        model=model,
-        mm_processor_cache_gb=0,
-        enable_prefix_caching=True,
-    )
+    engine_kwargs: dict = dict(model=model)
     if quantization:
         engine_kwargs["additional_config"] = {
             "neuron_config": {"quantization": quantization}
         }
+    if media_io_kwargs:
+        engine_kwargs["media_io_kwargs"] = dict(media_io_kwargs)
+    if mm_processor_kwargs:
+        engine_kwargs["mm_processor_kwargs"] = dict(mm_processor_kwargs)
     engine_args = EngineArgs(**engine_kwargs)
     vllm_config = engine_args.create_engine_config()
     # Offload HF preprocessing across threads (native decode/transform release the GIL).
-    vllm_config.model_config.renderer_num_workers = (
-        envs.VLLM_NEURON_EPD_RENDERER_WORKERS
-    )
-    return renderer_from_config(vllm_config)
+    vllm_config.model_config.renderer_num_workers = renderer_num_workers
+    renderer = renderer_from_config(vllm_config)
+
+    # Force a local "processor_only" cache: the default single-process "lru" cache drops pixel_values on a hit, but the Router must forward pixels to the VE every request.
+    mm_processor = getattr(renderer, "mm_processor", None)
+    if mm_processor is not None:
+        mm_processor.cache = MULTIMODAL_REGISTRY.processor_only_cache_from_config(
+            vllm_config
+        )
+    return renderer
 
 
 async def render_request(
@@ -150,6 +161,12 @@ async def render_request(
     from vllm.renderers.params import ChatParams
 
     chat_params = ChatParams(chat_template_kwargs=dict(chat_template_kwargs or {}))
+    mm_config = getattr(renderer.model_config, "multimodal_config", None)
+    if mm_config is not None:
+        chat_params = chat_params.with_defaults(
+            default_media_io_kwargs=getattr(mm_config, "media_io_kwargs", None),
+            default_mm_processor_kwargs=getattr(mm_config, "mm_processor_kwargs", None),
+        )
     _conversations, eng_prompts = await renderer.render_chat_async(
         [list(messages)], chat_params
     )
@@ -186,6 +203,7 @@ async def render_request(
                     mm_kwargs_item=kwargs_item,
                     offset=placeholder.offset,
                     length=placeholder.length,
+                    modality=modality,
                 )
             )
     return PreprocessedRequest(prompt_token_ids=token_ids, items=items)

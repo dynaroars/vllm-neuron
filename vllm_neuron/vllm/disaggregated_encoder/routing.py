@@ -84,7 +84,8 @@ class VeRegistry:
 
     ids() is the single source of truth for both the HRW candidate set and the
     per-id endpoint lookup, so the routing decision and the HTTP target can never
-    drift apart.
+    drift apart. Media items are HRW-routed per mm_hash (see hrw_pick); items
+    landing on the same VE are batched into one /encode POST.
 
     Example:
         >>> reg = VeRegistry([Endpoint("ve-0", "h", 8300), Endpoint("ve-1", "h", 8301)])

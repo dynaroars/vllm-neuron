@@ -160,9 +160,9 @@ def main():
                     "all_greedy": True,
                 },
             },
-            "vision_neuron_config": {
-                "num_vision_tokens_buckets": [vision_bucket],
-                "vision_attention_block_size": vision_bucket,
+            "encoder_neuron_config": {
+                "num_encoder_input_buckets": [vision_bucket],
+                "encoder_attention_block_size": vision_bucket,
             },
         },
     )

@@ -28,14 +28,11 @@ bf16 activation and handle fp8 quant/dequant internally using
 ``input_layernorm`` in bf16 and passes the result straight to
 ``self_attn`` — there is no pre-attention ``rmsnorm_quant``.
 
-:class:`LlamaMLP` owns **both the post-attention RMSNorm and the MLP**
-on the prefill path: its ``forward`` internally calls
-:func:`NF.rmsnorm_quant` (fused RMSNorm + static fp8 quant) to produce
-fp8 activations for :func:`NF.mlp`, using a ``ln_w`` supplied by the
-decoder layer. The decoder layer must therefore **skip** its plain
-``post_attention_layernorm`` on prefill when dispatching to this MLP.
-On decode this module is MLP-only — the attention megakernel already
-emits bf16 and the MLP kernel handles the static re-quant internally.
+:class:`LlamaMLP` owns **both the post-attention RMSNorm and the MLP**.
+Prefill uses :func:`NF.rmsnorm_quant` before :func:`NF.mlp` because the
+norm must run inside the sequence-parallel region; decode passes the
+norm to :func:`NF.mlp`, which places it. The decoder layer supplies
+``ln_w`` and must not apply ``post_attention_layernorm`` separately.
 
 ANNOTATION GUIDE:
   # >>> PARALLELISM: ... <<<   Parallelism code; matches the bf16 sibling.
@@ -47,7 +44,6 @@ import logging
 
 from torch import nn
 from vllm.distributed.parallel_state import get_dcp_group, get_tp_group
-from nkilib.core.mlp.mlp_parameters import TKG_BS_SEQLEN_THRESHOLD
 from nkilib.core.utils.common_types import NormType, QuantizationType
 
 import torch
@@ -75,7 +71,6 @@ from .config import LlamaConfig
 from .model import (
     _DECODE_MASK_CACHE_KEY,
     _segmented_attention_cp_prefill,
-    _shard_kv_by_dcp_rank,
     _validate_dcp_decode_sequence_length,
     _validate_dcp_prefill_kv_cache,
 )
@@ -151,8 +146,15 @@ _FP8_SCALE_COMPENSATION = _FP8_E4M3FN_MAX / _FP8_E4M3_MAX
 
 
 def _needs_downscale() -> bool:
-    """Return True on trn2 where the STATIC kernel uses legacy 240-range fp8."""
-    return get_platform_target() == "trn2"
+    """Return True on trn2, where the STATIC kernel uses legacy 240-range fp8.
+
+    Prefix-matched on purpose: ``get_platform_target()`` may return a revision-suffixed
+    target, and an exact test silently skipped the downscale on ``trn2-rev1`` — which
+    does not raise, it just feeds the kernel weights in the wrong range. The trailing
+    hyphen keeps a hypothetical ``trn2pre`` out, as in ``_target_supports_fused_decode_norm``.
+    """
+    target = get_platform_target()
+    return target == "trn2" or target.startswith("trn2-")
 
 
 def _downscale_fp8_weight(w_fp8: torch.Tensor) -> torch.Tensor:
@@ -320,7 +322,6 @@ class LlamaAttention(nn.Module):
         dcp_group = get_dcp_group()
         self.dcp_size = dcp_group.world_size
         self.dcp_group = dcp_group if self.dcp_size > 1 else None
-        self.dcp_rank = dcp_group.rank_in_group if self.dcp_size > 1 else 0
 
         # >>> PARALLELISM: Dependent DP setup (decode-only Q/O sharding across DP) <<<
         self.attention_dp_size = (
@@ -592,7 +593,11 @@ class LlamaAttention(nn.Module):
         if attn_metadata is None:
             return torch.zeros_like(hidden_states)
         if self.dcp_size > 1:
-            _validate_dcp_prefill_kv_cache(self.k_cache, self.v_cache)
+            _validate_dcp_prefill_kv_cache(
+                self.k_cache,
+                self.v_cache,
+                fp8_packed=self.fp8_packed,
+            )
 
         # <-- STATIC-FP8: bf16 input; the STATIC qkv kernel quantizes internally.
         hidden_states = hidden_states.to(self.dtype)
@@ -691,6 +696,7 @@ class LlamaAttention(nn.Module):
                 tp_q=True,
                 tp_out=True,
                 fp8_packed=self.fp8_packed,
+                allow_vector_exp=False,
             )  # [Nh, Dh, T]
             if self.v_scale_float != 1.0:
                 attn_output = attn_output / self.v_scale_float
@@ -724,16 +730,11 @@ class LlamaAttention(nn.Module):
                 0, 1
             )
 
-            # Runner slot_mapping covers only this DCP rank's interleaved token
-            # slice, so shard the KV write to the same positions.
+            # DCP prefill writes the FULL sequence: slot_mapping is full-length
+            # (owned interleaved tokens → real slots, non-owned → reserved null
+            # block 0), so the scatter drops non-owned tokens harmlessly. No K/V
+            # slicing; attention reads owned KV back from the cache.
             k_write, v_write = k, v
-            if self.dcp_size > 1:
-                k_write = _shard_kv_by_dcp_rank(
-                    k, self.dcp_size, self.dcp_rank, block_size
-                )
-                v_write = _shard_kv_by_dcp_rank(
-                    v, self.dcp_size, self.dcp_rank, block_size
-                )
 
             if kv_is_fp8:
                 k_flat = (
@@ -786,19 +787,37 @@ class LlamaAttention(nn.Module):
                 self.k_cache.index_put_(index, k_flat)
 
             if self.dcp_size > 1:
+                # The kernel wants reciprocal (dequantizing) scales; k_scale /
+                # v_scale hold the quantizing direction used for the writes above.
+                k_dequant_scale = None
+                v_dequant_scale = None
+                if kv_is_fp8:
+                    k_dequant_scale = torch.full(
+                        (_PMAX, 1),
+                        1.0 / self.k_scale_float,
+                        dtype=torch.float32,
+                        device=q.device,
+                    )
+                    v_dequant_scale = torch.full(
+                        (_PMAX, 1),
+                        1.0 / self.v_scale_float,
+                        dtype=torch.float32,
+                        device=q.device,
+                    )
                 attn_output = _segmented_attention_cp_prefill(
                     q=q,
-                    k_local=k_write,
-                    v_local=v_write,
                     k_cache=self.k_cache,
                     v_cache=self.v_cache,
                     block_table=block_table,
                     cached_seq_len=cached_seq_len,
                     block_size=block_size,
                     dcp_size=self.dcp_size,
-                    dcp_rank=self.dcp_rank,
+                    dcp_rank=self.dcp_group.rank_in_group_tensor,
                     dcp_group=self.dcp_group,
                     scale=self.scaling,
+                    fp8_packed=self.fp8_packed,
+                    k_scale=k_dequant_scale,
+                    v_scale=v_dequant_scale,
                 )
             else:
                 k = k.repeat_interleave(self.num_key_value_groups, dim=0)
@@ -811,6 +830,7 @@ class LlamaAttention(nn.Module):
                     scale=self.scaling,
                     tp_q=False,
                     tp_out=True,
+                    allow_vector_exp=False,
                 )
 
         # ── Step 5: Output Projection (STATIC) ──────────────────────────
@@ -900,15 +920,16 @@ class LlamaAttention(nn.Module):
                 n, virtual_block_size, rounding_mode="trunc"
             )
             remaining = n - full_virtual_blocks * virtual_block_size
+            dcp_rank = self.dcp_group.rank_in_group_tensor.to(torch.float32)
             local_filled = full_virtual_blocks * block_size + torch.clamp(
-                remaining - self.dcp_rank * block_size,
+                remaining - dcp_rank * block_size,
                 min=0,
                 max=block_size,
             )
             owner = (
                 torch.div(remaining, block_size, rounding_mode="trunc") % self.dcp_size
             )
-            dcp_active_mask = (owner == self.dcp_rank).float()
+            dcp_active_mask = (owner == dcp_rank).float()
 
         # Resolve effective packing first so mask selection and dispatch agree.
         # Fused DCP uses rank-local fills plus an owner gate; external masks remain
@@ -960,7 +981,10 @@ class LlamaAttention(nn.Module):
             _unswizzle_packed_k(self.k_cache) if packed_fallback else self.k_cache
         )
 
-        output = NF.attention_decode(
+        # The packed-fallback bucket hands the kernel a COMPUTED TEMPORARY, whose
+        # aliased in-kernel write is dropped; consume the alias OUTPUT instead.
+        _needs_k_back = packed_fallback
+        _decode_result = NF.attention_decode(
             X=X,
             X_hidden_dim_actual=self.hidden_size,
             rmsnorm_X_enabled=ln_w is not None,
@@ -1001,18 +1025,29 @@ class LlamaAttention(nn.Module):
             if self.attention_dp_group
             else None,
             attention_dp_rank=self.attention_dp_rank,
+            attention_dp_rank_tensor=(
+                self.attention_dp_group.rank_in_group_tensor
+                if self.attention_dp_group is not None and self.attention_dp_size > 1
+                else None
+            ),
             kv_needs_a2a=self.kv_needs_a2a,
             dcp_size=self.dcp_size,
             dcp_group=self.dcp_group,
             dcp_active_owner=dcp_active_mask,
             fp8_fused_mask_allowed=fuse_mask,
+            return_updated_kv=_needs_k_back,
         )
+        if _needs_k_back:
+            output, _k_updated, _v_updated = _decode_result
+        else:
+            output = _decode_result
 
         # Non-viable packed bucket: the unpacked kernel updated the temporary
         # standard-layout K buffer in place; re-swizzle it back into the packed
         # cache so the next decode step reads the correct layout.
+        # Use the kernel's RETURNED K: k_cache_arg is the PRE-kernel temp.
         if packed_fallback:
-            self.k_cache.copy_(_swizzle_packed_k(k_cache_arg))
+            self.k_cache.copy_(_swizzle_packed_k(_k_updated))
 
         # O-projection TP all-reduce follows the DCP attention combine.
         self.attn_tp_group.all_reduce(output)
@@ -1029,11 +1064,10 @@ class LlamaMLP(nn.Module):
     (static FP8).
 
     Unlike the bf16 sibling (which is MLP-only), this module owns **both
-    the post-attention RMSNorm and the MLP** on the prefill path: the
-    RMSNorm is fused with static fp8 quant via :func:`NF.rmsnorm_quant`
-    inside ``forward`` to produce fp8 activations for :func:`NF.mlp`.
-    The decoder layer must skip its plain ``post_attention_layernorm``
-    on prefill and instead pass that norm's ``weight`` and
+    the post-attention RMSNorm and the MLP**. Depending on stage and
+    platform, normalization and static fp8 quantization run in
+    :func:`NF.rmsnorm_quant` or are fused into :func:`NF.mlp`.
+    The decoder layer passes the norm's ``weight`` and
     ``config.rms_norm_eps`` into this module's ``forward``.
 
     Differs from :class:`vllm_neuron.model.llama3.model.LlamaMLP`:
@@ -1061,11 +1095,9 @@ class LlamaMLP(nn.Module):
         well would double-apply RMSNorm.
 
     Decoder-layer contract (decode):
-      * Unchanged. The preceding :class:`LlamaAttention.forward_decode`
-        fused megakernel already emits bf16; the MLP kernel handles
-        the static re-quantization of that bf16 input via
-        ``gate_up_input_scale``. ``ln_w`` / ``eps`` are ignored on
-        decode.
+      * The preceding :class:`LlamaAttention.forward_decode` megakernel
+        emits bf16. This module applies post-attention RMSNorm and static
+        quantization, so the decoder layer passes ``ln_w`` and ``eps``.
     """
 
     def __init__(self, config: LlamaConfig):
@@ -1076,19 +1108,24 @@ class LlamaMLP(nn.Module):
         self.world_size = self.tp_group.world_size
         self.rank = self.tp_group.rank_in_group
 
-        self.mlp_dp_size = (
-            config.neuron_config.mlp_dp_size if config.neuron_config else 1
-        )
         from vllm_neuron.parallel.neuron_parallel_state import (
+            get_neuron_draft_mlp_dp_group,
+            get_neuron_draft_mlp_tp_group,
             get_neuron_mlp_tp_group,
             get_neuron_mlp_dp_group,
         )
 
-        mlp_tp_group = get_neuron_mlp_tp_group()
+        if config.use_draft_mlp_groups:
+            mlp_tp_group = get_neuron_draft_mlp_tp_group()
+            mlp_dp_group = get_neuron_draft_mlp_dp_group()
+        else:
+            mlp_tp_group = get_neuron_mlp_tp_group()
+            mlp_dp_group = get_neuron_mlp_dp_group()
         self.mlp_tp_group = mlp_tp_group
         self.mlp_tp_size = mlp_tp_group.world_size
         self.mlp_tp_rank = mlp_tp_group.rank_in_group
-        self.mlp_dp_group = get_neuron_mlp_dp_group()
+        self.mlp_dp_group = mlp_dp_group
+        self.mlp_dp_size = mlp_dp_group.world_size
 
         self.hidden_size = config.hidden_size
         self.intermediate_size_per_rank = config.intermediate_size // self.mlp_tp_size
@@ -1208,22 +1245,16 @@ class LlamaMLP(nn.Module):
     ) -> torch.Tensor:
         """Run the pre-MLP RMSNorm + static-FP8 MLP.
 
-        The norm is fused with the static fp8 quant. The fusion happens in
-        different places on prefill vs decode (to match the reference):
+        The norm is fused with static fp8 quant. Where it runs depends on
+        the execution stage only:
 
         * **Prefill:** explicit :func:`NF.rmsnorm_quant` before
-          :func:`NF.mlp`; kernel is called with ``norm_type=NO_NORM``
-          since the norm already ran. Required because CTE mode
-          (large-seqlen path) does not support fused norm+quant inside
-          :func:`NF.mlp`.
-        * **Large-batch decode** (``T > TKG_BS_SEQLEN_THRESHOLD``):
-          NF.mlp routes to the same CTE path as prefill, which likewise
-          cannot fuse norm+quant, so this case mirrors prefill —
-          explicit :func:`NF.rmsnorm_quant` then ``norm_type=NO_NORM``.
-        * **Small-batch decode:** :func:`NF.mlp` with
-          ``norm_type=RMS_NORM`` and ``ln_w=ln_w.view(1, -1)``. TKG mode
-          (small-B×S path) fuses the norm and the static quant in one
-          kernel.
+          :func:`NF.mlp`, which receives ``norm_type=NO_NORM``. The norm
+          has to run inside the sequence-parallel region, before the
+          all-gather, so it cannot move into :func:`NF.mlp`.
+        * **Decode:** :func:`NF.mlp` receives ``norm_type=RMS_NORM`` and
+          the gamma at every batch size, and decides for itself whether
+          to fuse the norm into the kernel or pre-quantize first.
 
         Either way, the decoder layer must **skip** its plain
         ``post_attention_layernorm`` and forward the norm weight and eps
@@ -1236,8 +1267,8 @@ class LlamaMLP(nn.Module):
             is_prefill: Prefill vs decode path selector (matches the
                 bf16 sibling).
             ln_w: ``post_attention_layernorm.weight`` from the decoder
-                layer. Required on both paths now.
-            eps: RMSNorm epsilon. Required on both paths.
+                layer. Required on both paths.
+            eps: RMSNorm epsilon.
         """
         if ln_w is None:
             raise ValueError(
@@ -1248,7 +1279,9 @@ class LlamaMLP(nn.Module):
 
         if is_prefill:
             # <-- STATIC-FP8 (prefill): rmsnorm_quant in SP region, then gather.
-            # Each rank normalizes+quantizes its local tokens before all-gather.
+            # Each rank normalizes+quantizes its local tokens before all-gather,
+            # so the collective moves fp8 and each rank norms its own SP slice.
+            # NF.mlp runs after the gather and cannot host a pre-gather step.
             hidden_states = NF.rmsnorm_quant(
                 hidden_states,
                 ln_w=ln_w,
@@ -1256,26 +1289,16 @@ class LlamaMLP(nn.Module):
                 eps=eps,
                 quantization_type=QuantizationType.STATIC,
             )
-            # >>> PARALLELISM: All-gather from SP after rmsnorm_quant <<<
-            if self.world_size > 1:
-                hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
-            mlp_norm_type = NormType.NO_NORM
-            mlp_ln_w = None
-        elif hidden_states.shape[0] > TKG_BS_SEQLEN_THRESHOLD:
-            # Large-batch decode routes to CTE, which needs an already-fp8 hidden
-            # (it won't quantize bf16 before its PE transpose). Mirror prefill:
-            # explicit rmsnorm_quant -> fp8, then NF.mlp with NO_NORM.
-            hidden_states = NF.rmsnorm_quant(
-                hidden_states,
-                ln_w=ln_w,
-                input_dequant_scale=self.gate_up_input_scale,
-                eps=eps,
-                quantization_type=QuantizationType.STATIC,
-            )
+            # >>> PARALLELISM: All-gather from SP after rmsnorm_quant. Use the
+            # MLP TP group (TP * mlp_dp_size), because that is the group the
+            # intermediate dimension shards across. See LlamaMLP.forward. <<<
+            if self.mlp_tp_size > 1:
+                hidden_states = self.mlp_tp_group.all_gather(hidden_states, dim=0)
             mlp_norm_type = NormType.NO_NORM
             mlp_ln_w = None
         else:
-            # Small-batch decode: TKG fuses RMSNorm + static quant in-kernel.
+            # Decode hands NF.mlp the raw activation and the gamma at every batch
+            # size; it fuses the norm into the kernel or pre-quantizes internally.
             mlp_norm_type = NormType.RMS_NORM
             mlp_ln_w = ln_w.view(1, -1)
 
@@ -1297,10 +1320,12 @@ class LlamaMLP(nn.Module):
             output_dtype="bfloat16",
         )
 
-        # >>> PARALLELISM: Combine TP (+ MLP DP) shards <<<
+        # >>> PARALLELISM: Combine TP (+ MLP DP) shards. Both branches reduce
+        # over the MLP TP group, because every rank in that group holds one
+        # shard of the intermediate dimension. See LlamaMLP.forward. <<<
         if is_prefill:
-            if self.world_size > 1:
-                output = self.tp_group.reduce_scatter(output, dim=0)
+            if self.mlp_tp_size > 1:
+                output = self.mlp_tp_group.reduce_scatter(output, dim=0)
         else:
             self.mlp_tp_group.all_reduce(output)
 

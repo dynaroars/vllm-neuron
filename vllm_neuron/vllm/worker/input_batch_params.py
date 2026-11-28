@@ -22,7 +22,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpecKind,
     get_kv_cache_spec_kind,
 )
-from vllm.v1.worker.cp_utils import get_total_cp_world_size
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -75,12 +74,12 @@ def mla_cache_shape(spec, num_blocks: int) -> tuple[int, int, int, int]:
     """
     if num_blocks < 0:
         raise ValueError("num_blocks must be non-negative")
-    if spec.block_size % spec.compress_ratio:
+    if spec.block_size % spec.tokens_per_state:
         raise ValueError(
             f"MLA block_size={spec.block_size} must be divisible by "
-            f"compress_ratio={spec.compress_ratio}"
+            f"compress_ratio={spec.tokens_per_state}"
         )
-    storage_block_size = spec.storage_block_size
+    storage_block_size = spec.num_states
     page_size_padded = getattr(spec, "page_size_padded", None)
     if page_size_padded is not None:
         bytes_per_row = spec.num_kv_heads * spec.head_size * spec.dtype.itemsize
@@ -124,11 +123,6 @@ def build_input_batch_group_params(
     one model, so these lists genuinely differ element to element instead of
     being one value repeated.
 
-    ``vllm_config`` is currently unread -- vLLM 0.24 derives the CP world size
-    from the live process groups rather than from config -- but is kept in the
-    signature because it is the input 0.26's
-    ``KVCacheSpec.max_num_blocks_per_req(vllm_config, max_len)`` takes, so a
-    later move onto that API needs no call-site change.
     """
     if is_encoder_decoder:
         raise NotImplementedError(
@@ -141,12 +135,10 @@ def build_input_batch_group_params(
     kernel_block_sizes: list[int] = []
     max_num_blocks: list[int] = []
 
-    # vLLM 0.24 has no ``KVCacheSpec.max_num_blocks_per_req`` (added in 0.26), so
-    # the row length is derived here with the same formula
-    # ``MultiGroupBlockTable`` uses for its own default -- see
-    # ``vllm/v1/worker/block_table.py``. ``get_total_cp_world_size()`` reports 1
-    # when DCP/PCP are uninitialised, so this stays callable off-device.
-    total_cp_world_size = get_total_cp_world_size()
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    total_cp_world_size = getattr(
+        parallel_config, "decode_context_parallel_size", 1
+    ) * getattr(parallel_config, "prefill_context_parallel_size", 1)
 
     for group in kv_cache_config.kv_cache_groups:
         spec = group.kv_cache_spec

@@ -14,30 +14,39 @@ urllib3>=2.6.0
 # does transitively for every model, text-only included). setup_venv.sh
 # handles this automatically.
 
+# Neuron toolchain (compiler/kernels)
+neuronx-cc
+nki
+
 # vLLM installation
-vllm==0.24.0
+vllm==0.29.0
 
 # Pin <0.137: 0.137's `_IncludedRouter` breaks prometheus-fastapi-instrumentator
 fastapi[standard]>=0.115.0,<0.137
 
-# Force transformers v5 upgrade.
-# Floor: 5.5.1 is vLLM 0.24's requirement.
-# Ceiling: 5.15.0 is the newest version the DeepSeek-V4 config normalizer and
-# component oracles have actually been exercised against
-# (test/vllm_neuron/test_deepseek_v4_{config,component}_oracle.py). An open
-# <6.0.0 range would let a minor release change config normalization or model
-# defaults with no signal -- the drift the patch tripwires exist to catch.
-# Raise the ceiling deliberately, after re-running those suites.
-transformers>=5.5.1,<5.16
+# Ceiling only: the floor comes transitively from vllm's own requirement.
+# Majors break silently (v4->v5 moved rope config keys -> garbage logits,
+# see #2164), so block the next one from being resolved in unreviewed.
+# vllm 0.29.0 sets no ceiling. transformers 5.19.0 changes the video
+# processor mapping values from strings to dicts, and vllm 0.29.0 cannot
+# read a dict value, so each video request fails. Use the vllm 0.31.0
+# ceiling until the vllm pin includes the fix (vllm PR #60381).
+transformers<5.18.0
 
 # Prometheus metrics
 prometheus_client
 
+# Manifest + encoder-router schema models
+pydantic>=2
+
 # NKI CPU simulator dtype support
 ml_dtypes
 
-# NIXL KV transfer (disaggregated inference)
-nixl==1.3.2
+# NIXL KV transfer (disaggregated inference). Pinned below 1.4.0: that release
+# reworks the LIBFABRIC write path (stride descriptors, pre-connection
+# handshake, FI_MORE flush) and degrades multi-node KV-transfer accuracy and
+# throughput on EFA. Re-evaluate the pin on the next nixl release.
+nixl<1.4.0
 
 # benchmark dependency
 psutil

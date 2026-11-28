@@ -2,8 +2,9 @@
 """Data transfer objects for the EPD Router.
 
 Inherits field shapes of upstream vLLM's disaggregated DTOs
-(vllm.entrypoints.serve.disagg.protocol): per-modality items are positionally
-aligned and tensor payloads cross the wire as base64 strings via mm_serde.
+(vllm.entrypoints.scale_out.token_in_token_out.protocol): per-modality items
+are positionally aligned and tensor payloads cross the wire as base64 strings
+via mm_serde.
 """
 
 from __future__ import annotations
@@ -22,15 +23,22 @@ class PreprocessedItem:
         mm_hash: Content hash of the item. The routing key and the embedding cache key
             downstream.
         mm_kwargs_item: The preprocessed tensors the VE encodes (pixel_values +
-            image_grid_thw).
+            {image,video}_grid_thw).
         offset: Placeholder start offset in the token sequence (from PlaceholderRange).
         length: Placeholder token count (== merged-token count for this item).
+        modality: The renderer's modality key for this item ("image" / "video").
+        pixel_descriptor: Wire payload for this item's pixel_values from the preproc
+            pool -- normally an EPDSHM1 shm handle. If the worker's shm segment is
+            full, the item falls back to a base64-encoded blob passed inline over
+            HTTP instead.
     """
 
     mm_hash: str
     mm_kwargs_item: MultiModalKwargsItem
     offset: int
     length: int
+    modality: str
+    pixel_descriptor: str | None = None
 
 
 @dataclass(frozen=True)
@@ -40,10 +48,17 @@ class PreprocessedRequest:
     Args:
         prompt_token_ids: The prompt token ids with vision placeholders expanded.
         items: Per-media-item records, each independently routable to a VE.
+        preproc_timing: The worker's own timing of this render, in milliseconds:
+            {"render_ms", "stage_ms"}. The preprocessing pool cannot report the
+            queue wait from the caller side, so the worker reports the work
+            instead. The Router subtracts the work from the span it observes, and
+            the remainder is the wait. The field is None when no worker reported
+            a timing, for example on the in-process render path.
     """
 
     prompt_token_ids: list[int]
     items: list[PreprocessedItem]
+    preproc_timing: dict[str, float] | None = None
 
 
 @dataclass(frozen=True)

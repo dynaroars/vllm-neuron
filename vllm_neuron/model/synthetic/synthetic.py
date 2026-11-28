@@ -19,9 +19,10 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-
+from vllm.distributed.parallel_state import get_tp_group
 
 from vllm_neuron.model.kv_cache import CacheKind, KVSpec, LayerSpec
+from vllm_neuron.parallel.neuron_parallel_state import shard_select
 
 SYNTHETIC_MODEL_PATH = str(Path(__file__).parent / "synthetic_config")
 
@@ -182,22 +183,28 @@ class SyntheticNeuronModel(nn.Module):
     # ── Forward ──────────────────────────────────────────────────
 
     def forward(
-        self, input_ids: torch.Tensor, positions: torch.Tensor, **kwargs: Any
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        attn_metadata: dict | None = None,
+        sampling_params: torch.Tensor | None = None,
+        rank: torch.Tensor | None = None,
+        **kwargs: Any,
     ) -> torch.Tensor:
         from vllm_neuron.model.synthetic.sharding import (
             get_kv_heads_for_rank,
-            prefill_fill_kv,
         )
 
         # TODO: ODS detection is incorrect — sampling_params presence doesn't
         # reliably indicate ODS mode. Low harm for now.
-        self._ods_mode = kwargs.get("sampling_params") is not None
-        attn_metadata = kwargs.get("attn_metadata")
+        self._ods_mode = sampling_params is not None
 
-        assert self._kv_caches, "bind_kv_cache() must be called before forward()"
-        assert attn_metadata, (
-            "attn_metadata is required for SyntheticNeuronModel forward()"
-        )
+        if len(self._kv_caches) == 0:
+            raise RuntimeError("The KV cache is not bound. Call bind_kv_cache().")
+        if attn_metadata is None or len(attn_metadata) == 0:
+            raise RuntimeError(
+                "The attention metadata is not available. Provide attn_metadata."
+            )
 
         first_meta = next(iter(attn_metadata.values()))
         # Prefill detection: max_query_len > 1 means multiple tokens in the query.
@@ -205,7 +212,7 @@ class SyntheticNeuronModel(nn.Module):
         # Proper fix: scheduler passes is_prefill flag in attn_metadata.
         is_prefill = first_meta.get("max_query_len", 0) > 1
 
-        tp_rank, tp_size = self._get_tp_info()
+        tp_rank, tp_size = self._get_tp_info(rank)
         head_start, num_heads = get_kv_heads_for_rank(
             tp_rank,
             tp_size,
@@ -213,9 +220,10 @@ class SyntheticNeuronModel(nn.Module):
         )
 
         if is_prefill:
-            fill_positions = self._dcp_slice_positions(positions)
+            from vllm_neuron.model.synthetic.sharding import prefill_fill_kv
+
             prefill_fill_kv(
-                self._kv_caches, fill_positions, attn_metadata, head_start, num_heads
+                self._kv_caches, positions, attn_metadata, head_start, num_heads
             )
             return self._make_logits(input_ids, TOKEN_EMPTY)
 
@@ -228,7 +236,6 @@ class SyntheticNeuronModel(nn.Module):
         """Apply DCP interleave slice to positions (mirrors slot_mapping slice in model runner)."""
         from vllm.distributed.parallel_state import (
             get_dcp_group,
-            get_tensor_model_parallel_rank,
         )
 
         try:
@@ -240,9 +247,6 @@ class SyntheticNeuronModel(nn.Module):
         if W <= 1:
             return positions
 
-        tp_rank = get_tensor_model_parallel_rank()
-        R = tp_rank % W
-
         S = positions.shape[0]
         # I = interleave_size = block_size (enforced by DI+DCP constraint)
         # k_cache shape: [num_blocks, num_heads, block_size, head_dim]
@@ -252,25 +256,25 @@ class SyntheticNeuronModel(nn.Module):
             f"DCP positions slice requires S={S} divisible by W*I={W}*{I}={W * I}"
         )
 
-        return (
-            positions.cpu()
-            .view(S // (W * I), W, I)[:, R, :]
-            .contiguous()
-            .reshape(-1)
-            .to(positions.device)
-        )
+        positions_by_rank = positions.view(S // (W * I), W, I)
+        return shard_select(positions_by_rank, 1, dcp_group).contiguous().reshape(-1)
 
-    def _get_tp_info(self) -> tuple[int, int]:
+    def _get_tp_info(
+        self, rank: torch.Tensor | None = None
+    ) -> tuple[int | torch.Tensor, int]:
         try:
             from vllm.distributed.parallel_state import (
-                get_tensor_model_parallel_rank,
                 get_tensor_model_parallel_world_size,
             )
 
-            tp_rank = get_tensor_model_parallel_rank()
             tp_size = get_tensor_model_parallel_world_size()
 
-            return (tp_rank, tp_size)
+            if rank is not None:
+                return get_tp_group().rank_in_group_tensor.to(rank.dtype), tp_size
+
+            from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
+
+            return get_tensor_model_parallel_rank(), tp_size
         except (RuntimeError, ValueError, ImportError):
             return 0, 1
 
@@ -358,7 +362,13 @@ class SyntheticNeuronModel(nn.Module):
             for idx, bid in enumerate(raw_ids):
                 if bid == 0:
                     continue  # null block or unallocated
-                if k_cache[bid, 0, 0, 0].item() != 0.0:
+                # Packed FP8 K (5-D) leaves a trailing size-2 pack axis; probe
+                # the first sub-slot. Our fill writes [1,255], so zero means
+                # untransferred.
+                probe = k_cache[bid, 0, 0, 0]
+                if probe.numel() > 1:
+                    probe = probe[0]
+                if probe.item() != 0.0:
                     verified_block_ids.append(bid)
                     if first_valid_index is None:
                         first_valid_index = idx

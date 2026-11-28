@@ -83,9 +83,9 @@ def main():
                     "capture_dir": args.capture_dir,
                 },
             },
-            "vision_neuron_config": {
-                "num_vision_tokens_buckets": [4096],
-                "vision_attention_block_size": 2048,
+            "encoder_neuron_config": {
+                "num_encoder_input_buckets": [4096],
+                "encoder_attention_block_size": 2048,
             },
         },
     )

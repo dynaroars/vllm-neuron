@@ -29,6 +29,30 @@ class ECLoadFailure(RuntimeError):
         )
 
 
+class EncoderCacheReadError(RuntimeError):
+    """Raised in the monolithic path when a scheduled vision item cannot be read.
+
+    When the scheduler admitted and scheduled the item, its embedding must be resident
+    and correctly sized by the time the prefill gather runs. A miss or a size mismatch
+    here means a bug (or corruption), not a recoverable transport condition — so it fails
+    loud rather than letting the compiled model run on unfilled placeholder positions and
+    return a silently wrong answer.
+
+    Args:
+        missed: ``(mm_hash, reason)`` pairs for every item that could not be read.
+        context: Optional human-readable diagnostic context (req_id, scheduling
+            window, cache-state snapshot) appended to the message.
+    """
+
+    def __init__(self, missed: list[tuple[str, str]], context: str = ""):
+        self.missed = missed
+        detail = "; ".join(f"{h}: {reason}" for h, reason in missed)
+        msg = f"Encoder-cache read failed for scheduled vision item(s): {detail}"
+        if context:
+            msg = f"{msg}\n{context}"
+        super().__init__(msg)
+
+
 class NeuronECConnectorModelRunnerMixin(ECConnectorModelRunnerMixin):
     """EC mixin for NeuronModelRunner: inherits upstream's EC hooks, adds the wait.
 

@@ -146,17 +146,9 @@ def get_local_expert_affinities(
     if local_expert_indices.numel() == 0:
         raise ValueError("local_expert_indices cannot be empty")
 
-    T = expert_affinities.shape[0]
-    num_experts = local_expert_indices.shape[0]
-
-    # Broadcast local expert indices to match token dimension: [T, num_experts]
-    broadcasted_local_expert_indices = local_expert_indices.unsqueeze(0).expand(
-        T, num_experts
-    )
-
-    # Use gather to extract routing weights for local experts
-    local_expert_affinities = torch.gather(
-        expert_affinities, dim=1, index=broadcasted_local_expert_indices
+    # Select the routing weights of the local experts: [T, num_experts].
+    local_expert_affinities = torch.index_select(
+        expert_affinities, dim=1, index=local_expert_indices
     )
 
     return local_expert_affinities

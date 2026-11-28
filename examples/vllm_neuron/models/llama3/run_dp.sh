@@ -8,8 +8,8 @@
 
 if [ "$1" == "server" ]; then
     # If downloading checkpoint from HF (default behavior), consider setting the download_dir param below
-    # to download the checkpoint to SSD (this may speed up the download). On trn2 cluster, you can set 
-    # download_dir="/kaena/hf/"
+    # to download the checkpoint to SSD (this may speed up the download). For example, set
+    # download_dir="/path/to/local/ssd"
     vllm serve meta-llama/Llama-3.1-8B-Instruct \
         --max-num-seqs 1 \
         --max-model-len 256 \

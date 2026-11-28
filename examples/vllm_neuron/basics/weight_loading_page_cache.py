@@ -30,7 +30,7 @@ import threading
 
 
 WORLD_SIZE = 16
-MODEL_PATH = "/kaena/llama70b/"
+MODEL_PATH = "/path/to/llama-3.1-70b"
 QUEUE_END_SIGNAL = "STOP"
 
 

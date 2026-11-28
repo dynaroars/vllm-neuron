@@ -31,7 +31,7 @@ def cache_manager(num_blocks=256):
             num_kv_heads=1,
             head_size=512,
             dtype=torch.bfloat16,
-            compress_ratio=4,
+            tokens_per_state=4,
             model_version="deepseek_v4",
         ),
         MLAAttentionSpec(
@@ -39,7 +39,7 @@ def cache_manager(num_blocks=256):
             num_kv_heads=1,
             head_size=512,
             dtype=torch.bfloat16,
-            compress_ratio=128,
+            tokens_per_state=128,
             model_version="deepseek_v4",
         ),
         # Compressor carry state deliberately uses SWA lifecycle semantics.
@@ -64,7 +64,7 @@ def cache_manager(num_blocks=256):
         max_model_len=2048,
         scheduler_block_size=128,
         hash_block_size=32,
-        max_num_batched_tokens=128,
+        max_in_flight_tokens=128,
         enable_caching=False,
     )
 

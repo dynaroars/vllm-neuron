@@ -26,7 +26,49 @@ from nkilib.core.utils.allocator import SbufManager
 from nkilib.core.utils.common_types import QuantizationType
 
 from torch_neuronx.nki_hop import wrap_nki
+from vllm_neuron import envs
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
+
+
+def _pv_swapped_layout_admit_d128(atp, cfg, sbm, fa_ctx, TC):
+    # Mirror of nkilib _use_pv_swapped_layout, but admit d_head 128. The nkilib
+    # PV-swap body is d_head-generic; only the gate limits it to d_head 64.
+    # Keep this in sync with nkilib until the gate change lands in the wheel.
+    col_tile_width = TC.sbuf_quadrant_size
+    if col_tile_width % atp.s_active_qh != 0:
+        return False
+    fold_pack = col_tile_width // atp.s_active_qh
+    batch_tile = TC.p_max // col_tile_width
+    if fold_pack * cfg.d_head > TC.psum_f_max:
+        return False
+    if atp.qk_swapped and atp.s_active_bqh_remainder != 0:
+        return False
+    return (
+        sbm.is_auto_alloc()
+        and atp.is_block_kv
+        and cfg.out_in_sb
+        and cfg.curr_sprior >= 8192
+        and atp.sprior_n_prgs == 1
+        and cfg.d_head in (64, 128)
+        and atp.d_tile_size == cfg.d_head
+        and atp.n_d_tiles == 1
+        and atp.block_len == 16
+        and atp.bs % batch_tile == 0
+        and fa_ctx.tile_n_sprior % fold_pack == 0
+    )
+
+
+def _maybe_enable_pv_swap_mm2():
+    # Override the nkilib gate to admit d_head 128 when the flag is on.
+    if not envs.VLLM_NEURON_ATTN_PV_SWAP:
+        return
+    import nkilib.core.attention.attention_tkg as _tkg
+
+    _tkg._use_pv_swapped_layout = _pv_swapped_layout_admit_d128
+
+
+_maybe_enable_pv_swap_mm2()
 
 from vllm_neuron.functional.attention.attention_decode_mask import (
     _resize_block_len as _mask_resize_block_len,
@@ -571,14 +613,17 @@ def scatter_packed_k(
     leading dims ``(block, head, outer=position // 2)``, leaving the full
     ``[d_head, 2]`` slot as the contiguous payload. This is the same advanced-
     indexing structure as the legacy unpacked scatter (3 leading index dims + a
-    dense payload), so it lowers, and it writes only the new tokens' bytes.
+    dense payload), so it lowers, and it writes only the new tokens' bytes. All
+    pairs go in one ``index_put_``, so the trace holds a single indirect DMA
+    regardless of token count.
 
-    Precondition (holds for prefill, which fills each block contiguously from an
-    even position): the rows are pair-aligned — ``k_flat`` is ordered so that
-    consecutive rows ``(2k, 2k+1)`` are the two lanes of one slot, and the token
-    count is even. ``k_flat`` is head-major ``[Nkh * tokens, d_head]`` with an
-    even ``tokens`` per head, so grouping consecutive rows never crosses a head
-    boundary.
+    A row targeting physical block 0 is padding and does not replace its lane.
+    Mixed pairs use the valid lane's coordinate and preserve the stored bytes
+    for the null lane. All-null pairs self-write a shared block-0 scratch slot.
+
+    Precondition: rows are pair-aligned, so consecutive rows ``(2k, 2k+1)``
+    represent lanes 0 and 1 of one logical pair, and the row count is even.
+    Valid lanes in the same pair share their block, head, and packed outer.
 
     Args:
         k_cache: packed K cache ``[blocks, Nkh, block_size // 2, d_head, 2]``.
@@ -590,41 +635,80 @@ def scatter_packed_k(
     """
     num_rows, d_head = k_flat.shape
 
-    # Precondition: even, pair-aligned row count (rows 2k/2k+1 are the two lanes
-    # of one packed slot). Eager-only: under torch.compile ``num_rows % 2``
-    # branches on a SymInt (GuardOnDataDependentSymNode) and crashes the prefill
-    # compile, so gate on FakeTensor (Dynamo traces with fake inputs;
-    # torch.compiler.is_compiling() is unreliable on the Neuron backend). The
-    # check still runs in eager mode and in test_scatter_packed_k_* with real
-    # tensors. The reshape below uses -1, so it does not need num_rows at trace
-    # time. The rest of the pair-alignment contract (each block filled
-    # contiguously from an even position) is guaranteed by the caller's
-    # slot_mapping.
-    if not isinstance(k_flat, FakeTensor):
+    # Tensor-valued Python assertions are eager-only: Dynamo folds this guard
+    # before handing the FX graph to any backend. Literal FakeTensor execution
+    # also skips value assertions; real eager tensors enforce every contract.
+    validate_eager_contract = (
+        not torch.compiler.is_dynamo_compiling() and not isinstance(k_flat, FakeTensor)
+    )
+    if validate_eager_contract:
         assert num_rows % 2 == 0, (
             f"scatter_packed_k requires an even, pair-aligned row count (even "
             f"tokens per head x num_heads), got {num_rows}"
         )
 
-    # Group consecutive rows (2k, 2k+1) into packed slots [num_pairs, d_head, 2]:
-    # lane 0 = row 2k, lane 1 = row 2k+1 — matching _swizzle_packed_k.
-    # .contiguous() mirrors _swizzle_packed_k (contiguous after its own transpose):
-    # the Neuron index_put_ lowering requires a contiguous value tensor for the
-    # dense [d_head, 2] payload (a non-contiguous view passes on CPU but is
-    # rejected at graph capture on device).
     k_pairs = (
         k_flat.view(-1, 2, d_head).transpose(1, 2).contiguous()
     )  # [num_pairs, d_head, 2]
+    block_lanes = block_indices.view(-1, 2)
+    head_lanes = head_indices.view(-1, 2)
+    position_lanes = position_indices.view(-1, 2)
+    valid_lanes = block_lanes > 0
 
-    # Per-pair coordinates: both tokens of a pair share (block, head) and map to
-    # outer = position // 2, so take one representative per pair (every other row).
-    block_pair = block_indices[::2]
-    head_pair = head_indices[::2]
-    outer_pair = position_indices[::2] // 2
+    if validate_eager_contract:
+        assert (
+            block_indices.shape[0]
+            == head_indices.shape[0]
+            == position_indices.shape[0]
+            == num_rows
+        ), "scatter_packed_k index lengths must match k_flat rows"
+        assert torch.all(head_lanes[:, 0] == head_lanes[:, 1]), (
+            "scatter_packed_k pairs cannot cross KV-head boundaries"
+        )
+        assert torch.all(
+            (~valid_lanes[:, 0]) | (position_lanes[:, 0] % 2 == 0)
+        ) and torch.all((~valid_lanes[:, 1]) | (position_lanes[:, 1] % 2 == 1)), (
+            "scatter_packed_k valid rows must match their packed lane parity"
+        )
+        both_valid = valid_lanes[:, 0] & valid_lanes[:, 1]
+        same_pair = (
+            (block_lanes[:, 0] == block_lanes[:, 1])
+            & (head_lanes[:, 0] == head_lanes[:, 1])
+            & (position_lanes[:, 0] // 2 == position_lanes[:, 1] // 2)
+        )
+        assert torch.all(~both_valid | same_pair), (
+            "scatter_packed_k valid row pairs must share one packed coordinate"
+        )
 
-    # index_put_ on the 3 leading dims with a dense [d_head, 2] payload — same
-    # lowerable pattern as the unpacked (block, head, position) scatter.
-    k_cache.index_put_((block_pair, head_pair, outer_pair), k_pairs)
+    packed_outer = k_cache.shape[-3]
+
+    pair_valid = valid_lanes.any(dim=1)
+    use_lane0 = valid_lanes[:, 0]
+
+    block_pair = torch.where(use_lane0, block_lanes[:, 0], block_lanes[:, 1])
+    head_pair = torch.where(use_lane0, head_lanes[:, 0], head_lanes[:, 1])
+    outer_pair = torch.where(
+        use_lane0, position_lanes[:, 0] // 2, position_lanes[:, 1] // 2
+    )
+
+    if validate_eager_contract:
+        assert packed_outer > 0, "scatter_packed_k requires a non-empty cache block"
+        assert torch.all(~pair_valid | (outer_pair < packed_outer)), (
+            f"scatter_packed_k position exceeds the packed block extent "
+            f"{packed_outer} (needs an even block_size)"
+        )
+
+    # All-null pairs are redirected to block-0 scratch, which makes them
+    # byte-identical self-writes: the merge below re-selects the loaded bytes for
+    # both lanes, so writers sharing a scratch slot all store the same value.
+    block_pair = torch.where(pair_valid, block_pair, torch.zeros_like(block_pair))
+    outer_pair = torch.where(pair_valid, outer_pair, torch.zeros_like(outer_pair))
+
+    index = (block_pair, head_pair, outer_pair)
+    merged_pairs = torch.where(
+        valid_lanes.unsqueeze(1), k_pairs, k_cache[index]
+    ).contiguous()
+    k_cache.index_put_(index, merged_pairs)
 
 
 def packed_fp8_viable_for_bucket(
@@ -697,6 +781,7 @@ def _torch_attention_decode_impl(
     attention_dp: int = 1,
     attention_dp_group: Optional[ProcessGroup] = None,
     attention_dp_rank: int = 0,
+    attention_dp_rank_tensor: Optional[Tensor] = None,
     kv_needs_a2a: bool = False,
     # -- DCP Decode (Gather Q + LSE correction)
     dcp_size: int = 1,
@@ -851,6 +936,7 @@ def _torch_attention_decode_impl(
             split_dim=0,
             concat_dim=1,
             group=attention_dp_group,
+            rank=attention_dp_rank_tensor,
         )
 
         B_local = q.shape[0]
@@ -862,17 +948,35 @@ def _torch_attention_decode_impl(
                 split_dim=0,
                 concat_dim=1,
                 group=attention_dp_group,
+                rank=attention_dp_rank_tensor,
             )
             v = all_to_all(
                 v.contiguous(),
                 split_dim=0,
                 concat_dim=1,
                 group=attention_dp_group,
+                rank=attention_dp_rank_tensor,
             )
         else:
-            # KV fits in TP — just select local batch
-            k = k[attention_dp_rank * B_local : (attention_dp_rank + 1) * B_local]
-            v = v[attention_dp_rank * B_local : (attention_dp_rank + 1) * B_local]
+            # KV fits in TP — just select local batch.
+            # SPMD: when a runtime rank tensor is supplied, express the slice as
+            # `index_select(arange(B_local) + rank * B_local)` so the graph is
+            # rank-invariant. Otherwise fall back to the baked-int slice (MPMD).
+            if attention_dp_rank_tensor is not None:
+                # Keep the rank tensor 1-D (shape (1,)) — do NOT ``.reshape(())``
+                # to a 0-D scalar. Under chunked prefill
+                # (max_num_batched_tokens < max_model_len) torch.compile
+                # constant-folds a 0-D reshape into a Python scalar and bakes a
+                # per-rank slice into the FX graph, splintering the compile
+                # cache (see fe1252e42 / shard_select). The 1-D form broadcasts
+                # through arange + add without collapsing.
+                offset = attention_dp_rank_tensor.to(torch.int64) * B_local
+                idx = torch.arange(B_local, device=k.device, dtype=torch.int64) + offset
+                k = k.index_select(0, idx)
+                v = v.index_select(0, idx)
+            else:
+                k = k[attention_dp_rank * B_local : (attention_dp_rank + 1) * B_local]
+                v = v[attention_dp_rank * B_local : (attention_dp_rank + 1) * B_local]
 
         # Update head counts for post-all-to-all state
         q_heads = q.shape[1]
@@ -1068,7 +1172,11 @@ def _torch_attention_decode_impl(
         # attn_out: [B_local, DDP*q_heads_small, S_tkg, d_head]
         # → [DDP*B_local, q_heads_small, S_tkg, d_head]
         attn_out = all_to_all(
-            attn_out, split_dim=1, concat_dim=0, group=attention_dp_group
+            attn_out,
+            split_dim=1,
+            concat_dim=0,
+            group=attention_dp_group,
+            rank=attention_dp_rank_tensor,
         )
 
         # Restore B to DDP*B_local for O projection and return
@@ -1240,7 +1348,7 @@ def _can_use_attention_block_kernel(
     # 4D cache but still folds kv_heads into the batch dim and reshapes the table to
     # [B*kv_heads, num_blocks] (attention_block_tkg.py), which a 2D [B, num_blocks]
     # pool table cannot satisfy.
-    #   - The BF16 GQA decoders (e.g. qwen3_vl model_bf16) pass a 2D table +
+    #   - The BF16 GQA decoders (qwen3_vl model_bf16) pass a 2D table +
     #     4D cache, so they stay on the torch fallback (its 4D-cache gather handles it).
     #   - The native-MX decoder (Qwen3VLTextAttentionMX) builds a per-head 3D table
     #     (build_per_head_block_table) and DOES reach the kernel — the only production
@@ -1304,6 +1412,12 @@ def attention_decode(
     swa_start_pos_ids: Optional[Tensor] = None,
     # -- KV cache update
     update_cache: bool = False,
+    # With update_cache=True, also return the UPDATED K/V CACHE tensors.
+    # REQUIRED when K_cache/V_cache is a computed temporary (the packed-FP8 fallback
+    # bucket un-swizzles the cache first): the kernel's aliased in-place write is
+    # silently dropped for a non-input tensor, so the caller must consume the alias
+    # OUTPUT rather than re-reading the tensor it passed in.
+    return_updated_kv: bool = False,
     kv_cache_update_idx: Optional[Tensor] = None,
     k_scale: Optional[Tensor] = None,
     v_scale: Optional[Tensor] = None,
@@ -1330,6 +1444,7 @@ def attention_decode(
     attention_dp: int = 1,
     attention_dp_group: Optional[ProcessGroup] = None,
     attention_dp_rank: int = 0,
+    attention_dp_rank_tensor: Optional[Tensor] = None,
     kv_needs_a2a: bool = False,
     dcp_size: int = 1,
     dcp_group=None,
@@ -1425,6 +1540,12 @@ def attention_decode(
                             the kernel generates a banded mask
                             ``start_pos <= kv_pos < pos_id``.
         update_cache:       Write new K/V tokens into the cache.
+        return_updated_kv:  With update_cache=True, return
+                            ``(output, K_cache, V_cache)`` — the UPDATED caches —
+                            instead of ``output`` alone. Required when the caches
+                            passed in are computed temporaries rather than buffers,
+                            because the aliased in-place write cannot be threaded
+                            back to a non-input tensor.
         kv_cache_update_idx: [B, 1] uint32  Cache write positions.
         k_scale:            [PMAX, 1] or [1, 1]  FP8 K quant scale (NKI kernel only).
         v_scale:            [PMAX, 1] or [1, 1]  FP8 V quant scale (NKI kernel only).
@@ -1448,7 +1569,8 @@ def attention_decode(
                             torch path until attention DP and DCP are verified
                             together on the kernel.
         attention_dp_group: Process group used by the attention-DP torch path.
-        attention_dp_rank:  Rank within ``attention_dp_group``.
+        attention_dp_rank: Eager fallback rank within ``attention_dp_group``.
+        attention_dp_rank_tensor: Runtime rank for an SPMD graph.
         kv_needs_a2a:       Whether attention DP must exchange K/V heads.
         dcp_size:           Decode-context-parallel degree. DCP shards the KV
                             sequence across ranks. Kernel-eligible calls use the
@@ -1466,7 +1588,8 @@ def attention_decode(
     Returns:
         - update_cache=True: ``output`` only — the K/V caches are written in
           place (in-kernel scatter DMA, or index_put_ on the torch fallback),
-          so no cache tensors are returned.
+          so no cache tensors are returned. With return_updated_kv=True this
+          returns ``(output, K_cache, V_cache)`` instead; see that argument.
         - update_cache=False: ``(output, K_out, V_out)`` where K_out/V_out are
           the new K/V tokens for the caller to write into its cache.
 
@@ -1596,9 +1719,10 @@ def attention_decode(
                 k_scale=k_scale,
                 fp8_packed=fp8_packed,
             )
-        # attention_block_tkg uses LNC-2 sharding → grid size 2
-        # DCP and non-DCP use separate wrappers so the common dcp_size=1 trace
-        # retains the original kernel signature.
+        # The decode kernel shards over the process LNC degree. DCP and non-DCP
+        # use separate wrappers so the common dcp_size=1 trace retains the
+        # original kernel signature.
+        lnc_degree = get_logical_nc_config()
         if dcp_size > 1:
             # Resolve to the enum eagerly (NKI forbids 'import'/'raise' in-trace).
             dcp_collective_mode_resolved = _resolve_dcp_collective_mode(
@@ -1606,7 +1730,7 @@ def attention_decode(
             )
             dcp_group_ranks = tuple(dcp_group.ranks)
             wrapped = wrap_nki(_torch_compatible_attention_block_tkg_kernel_dcp)
-            kernel_out = wrapped[2](
+            kernel_out = wrapped[lnc_degree](
                 X,
                 X_hidden_dim_actual=X_hidden_dim_actual,
                 rmsnorm_X_enabled=rmsnorm_X_enabled,
@@ -1661,7 +1785,7 @@ def attention_decode(
             )
         else:
             wrapped = wrap_nki(_torch_compatible_attention_block_tkg_kernel)
-            kernel_out = wrapped[2](
+            kernel_out = wrapped[lnc_degree](
                 X,
                 X_hidden_dim_actual=X_hidden_dim_actual,
                 rmsnorm_X_enabled=rmsnorm_X_enabled,
@@ -1718,7 +1842,8 @@ def attention_decode(
         # redundant to return, so expose only the attention output to match the
         # torch fallback's update_cache=True contract.
         if update_cache:
-            return kernel_out[0]
+            # kernel_out[1]/[2] are the alias outputs = the updated K/V caches.
+            return kernel_out if return_updated_kv else kernel_out[0]
         return kernel_out
     else:
         # Validate torch-unsupported features
@@ -1761,7 +1886,7 @@ def attention_decode(
                 block_len=block_len_local,
             )
 
-        return _torch_attention_decode_impl(
+        _torch_result = _torch_attention_decode_impl(
             X=X,
             X_hidden_dim_actual=X_hidden_dim_actual,
             rmsnorm_X_enabled=rmsnorm_X_enabled,
@@ -1796,7 +1921,14 @@ def attention_decode(
             attention_dp=attention_dp,
             attention_dp_group=attention_dp_group,
             attention_dp_rank=attention_dp_rank,
+            attention_dp_rank_tensor=attention_dp_rank_tensor,
             kv_needs_a2a=kv_needs_a2a,
             dcp_size=dcp_size,
             dcp_group=dcp_group,
         )
+        if update_cache and return_updated_kv:
+            # Mirror the NKI contract. The torch path mutates K_cache/V_cache with
+            # plain aten ops, which ARE visible on a temporary, so the tensors passed
+            # in already hold the update; hand them back for a uniform API.
+            return _torch_result, K_cache, V_cache
+        return _torch_result

@@ -131,6 +131,13 @@ def sample(
         top_p = top_p[:sharded_batch_size, :]
         temperature = temperature[:sharded_batch_size]
 
+    # Run the probability math (temperature, softmax, top-p, multinomial) in fp32.
+    # top-k itself is a pure selection and runs in the native (bf16) dtype so the
+    # bf16-only GpSIMD kernel can be selected; the fp32 promotion that used to live
+    # inside topk() (legacy NKIv1 requirement) is applied HERE instead, so the
+    # sampling distribution keeps its fp32 precision independent of the top-k dtype.
+    logits = logits.to(torch.float32)
+
     # Temperature scaling (vLLM pattern: replace < eps with 1.0 to avoid div by zero)
     eps = torch.full_like(temperature, _SAMPLING_EPS)
     is_greedy = temperature < eps
@@ -148,6 +155,9 @@ def sample(
     greedy_sampled = torch.argmax(probs, dim=-1)
     random_sampled = _multinomial(probs, deterministic)
     sampled_idx = torch.where(is_greedy, greedy_sampled, random_sampled)
+    # Keep the indirect load in range. Neuron needs an explicit bound for the
+    # runtime index.
+    sampled_idx = sampled_idx.clamp(min=0, max=sorted_indices.shape[-1] - 1)
 
     # Map back to original vocab indices
     result = (
@@ -198,6 +208,8 @@ def _top_k_filter(
     """Apply top-k filtering with per-row k values.
 
     Uses batch-sharded topk when DP groups provided and batch divisible by dp_degree.
+    The distributed/batch-sharded top-k uses the NKI kernel where it can run (see
+    ``_select_topk_method``), else ``torch.topk``.
 
     Returns:
         Tuple of (filtered_logits, sorted_indices) where filtered_logits has values
@@ -217,6 +229,7 @@ def _top_k_filter(
             dp_degree=dp_degree,
             all2all_group=all2all_group,
             gather_group=gather_group,
+            rank=rank,
         )
         # After batch sharding, slice k to match sharded batch size
         k = k[: sorted_logits.shape[0], :]

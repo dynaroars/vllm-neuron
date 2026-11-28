@@ -67,17 +67,27 @@ def init_hf_model(
     """
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    # Determine the correct AutoModel class based on architecture.
+    # Select the AutoModel class from the config. Read the transformers registry
+    # for speech models; do not guess from the architecture name.
+    # - Speech models (Qwen3-ASR, Whisper): use AutoModelForSpeechSeq2Seq
     # - ForCausalLM models (Llama, GPT-OSS): use AutoModelForCausalLM
     # - ForConditionalGeneration models (Qwen3-VL, LLaVA): use AutoModelForImageTextToText
-    arch = ""
-    if config is not None and hasattr(config, "architectures") and config.architectures:
-        arch = config.architectures[0]
+    if config is not None:
+        _cfg = config
     else:
         _cfg = AutoConfig.from_pretrained(model_checkpoint, trust_remote_code=True)
-        arch = (_cfg.architectures or [""])[0] if hasattr(_cfg, "architectures") else ""
+    arch = (getattr(_cfg, "architectures", None) or [""])[0]
+    model_type = getattr(_cfg, "model_type", "")
 
-    if "ForConditionalGeneration" in arch:
+    from transformers.models.auto.modeling_auto import (
+        MODEL_FOR_SPEECH_SEQ_2_SEQ_MAPPING_NAMES as _SPEECH_MODELS,
+    )
+
+    if model_type in _SPEECH_MODELS:
+        from transformers import AutoModelForSpeechSeq2Seq
+
+        model_cls = AutoModelForSpeechSeq2Seq
+    elif "ForConditionalGeneration" in arch:
         from transformers import AutoModelForImageTextToText
 
         model_cls = AutoModelForImageTextToText

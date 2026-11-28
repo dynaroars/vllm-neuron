@@ -23,12 +23,15 @@ import torch
 from torch import nn
 from vllm.distributed.parallel_state import get_tp_group
 from transformers import PretrainedConfig
+from vllm.model_executor.models.interfaces import SupportsEagle3
 
 import vllm_neuron.functional as NF
+from nkilib.core.utils.common_types import NormType
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
 from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
+from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
 from vllm_neuron.utils.weight_loader import (
@@ -39,6 +42,9 @@ from vllm_neuron.utils.weight_loader import (
 )
 
 import vllm_neuron.nn as neuron_nn
+from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
+from ..kv_cache import paged_slot_indices
+from ..qwen3_vl.utils.decode_kv import build_per_head_block_table, scatter_new_kv
 from .config import Qwen3Config
 
 logger = logging.getLogger(__name__)
@@ -81,35 +87,6 @@ class Qwen3RMSNorm(nn.Module):
 # <-- MODEL-SPECIFIC: Qwen3 uses standard RoPE (rotate_half, no Llama3 scaling).
 #     rope_theta = 1_000_000. QK-norm is applied BEFORE RoPE inside Attention.
 # =============================================================================
-
-
-def _apply_rotary_emb(
-    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-) -> torch.Tensor:
-    """<-- MODEL-SPECIFIC: rotate_half style (same as Llama/Qwen family)."""
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    rotated = torch.cat((-x2, x1), dim=-1)
-    return x * cos + rotated * sin
-
-
-def apply_rotary_pos_emb(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply rotary position embeddings to query and key tensors.
-
-    <-- MODEL-SPECIFIC: rotate_half style. Called AFTER QK-norm in Qwen3.
-
-    Args:
-        q: [Nh, T, Dh]  k: [Nkv, T, Dh]
-        cos: [T, Dh]    sin: [T, Dh]
-    """
-    cos = cos.unsqueeze(0)  # [1, T, Dh]
-    sin = sin.unsqueeze(0)  # [1, T, Dh]
-    return _apply_rotary_emb(q, cos, sin), _apply_rotary_emb(k, cos, sin)
 
 
 class Qwen3RotaryEmbedding(nn.Module):
@@ -298,11 +275,25 @@ class Qwen3Attention(nn.Module):
         hidden_states = hidden_states.to(self.dtype)
         tokens, hidden = hidden_states.shape
 
-        # Step 1: QKV projection
+        # Step 1: Fused QKV projection + pre-RoPE QK-norm + RoPE
+        cos, sin = position_embeddings
+        cos_cache = cos.unsqueeze(0)  # [1, T, Dh]
+        sin_cache = sin.unsqueeze(0)  # [1, T, Dh]
+
         qkv = NF.qkv_proj(
             hidden=hidden_states.unsqueeze(0),
             qkv_weights=self.qkv_proj_weight,
             bias=None,
+            d_head=self.head_dim,
+            cos_cache=cos_cache,
+            sin_cache=sin_cache,
+            num_q_heads=self.num_attention_heads_per_rank,
+            num_kv_heads=self.num_key_value_heads_per_rank,
+            qk_norm_pre_rope_q_norm=NormType.RMS_NORM,
+            qk_norm_pre_rope_k_norm=NormType.RMS_NORM,
+            qk_norm_pre_rope_eps=self.q_norm.variance_epsilon,
+            qk_norm_pre_rope_q_gamma=self.q_norm.weight.view(1, -1),
+            qk_norm_pre_rope_k_gamma=self.k_norm.weight.view(1, -1),
         ).squeeze(0)
 
         q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
@@ -318,15 +309,6 @@ class Qwen3Attention(nn.Module):
             0, 1
         )
 
-        # <-- MODEL-SPECIFIC: QK-norm applied per-head BEFORE RoPE
-        # q/k shape: [Nh, T, Dh] — norm operates on last dim (head_dim)
-        q = self.q_norm(q)
-        k = self.k_norm(k)
-
-        # <-- MODEL-SPECIFIC: Standard rotate_half RoPE
-        cos, sin = position_embeddings
-        q, k = apply_rotary_pos_emb(q, k, cos, sin)
-
         # Step 3: Update KV cache
         layer_name = f"layers.{self.layer_idx}.self_attn"
         slot_mapping = attn_metadata[layer_name]["slot_mapping"]
@@ -335,8 +317,9 @@ class Qwen3Attention(nn.Module):
         cached_seq_len = attn_metadata[layer_name].get("cached_seq_len")
         kv_segment_size = attn_metadata[layer_name].get("kv_segment_size")
 
-        block_indices = slot_mapping // block_size
-        position_indices = slot_mapping % block_size
+        block_indices, position_indices = paged_slot_indices(
+            slot_mapping, block_size, self.k_cache.shape[0]
+        )
 
         # FP8 KV cache quantize-on-write.
         # This path triggers only under kv_cache_dtype=fp8.
@@ -421,13 +404,17 @@ class Qwen3Attention(nn.Module):
     def forward_decode(
         self,
         hidden_states: torch.Tensor,
-        positions: torch.LongTensor,
+        positions: torch.LongTensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object,
+        attention_mask: torch.Tensor | None = None,
     ):
         """>>> PARALLELISM: Fused megakernel with TP. <<<
         <-- MODEL-SPECIFIC: QK-norm via rmsnorm_QK_pre_rope_enabled=True.
         No sinks, no sliding window.
+
+        Callers may supply a precomputed mask to reuse this path with custom
+        attention semantics (e.g. DFlash bidirectional attention).
         """
         layer_name = f"layers.{self.layer_idx}.self_attn"
         slot_mapping = attn_metadata[layer_name]["slot_mapping"]
@@ -438,6 +425,11 @@ class Qwen3Attention(nn.Module):
         B = block_table.shape[0]
         tokens, hidden = hidden_states.shape
         S_decode = tokens // B
+        # Eagle3 makes S_decode 1 + num_speculative_tokens, not 1.
+        assert tokens == B * S_decode, (
+            f"decode token count ({tokens}) must be a multiple of batch size "
+            f"({B}); got S_decode={S_decode}"
+        )
 
         hidden_states = hidden_states.to(self.dtype)
         S_ctx = max_blocks_per_seq * block_size
@@ -462,13 +454,12 @@ class Qwen3Attention(nn.Module):
             .to(self.dtype)
         )
 
-        pos_ids = positions.view(1, B * S_decode)
-        # The mask depends only on __init__ constants and the per-request
-        # positions, so it is the same on every layer. Build it once on the
-        # first layer and reuse it, keeping one gen_mask_tkg kernel in the
-        # graph instead of one per layer.
-        attention_mask = attn_metadata.get(_DECODE_MASK_CACHE_KEY)
         if attention_mask is None:
+            attention_mask = attn_metadata.get(_DECODE_MASK_CACHE_KEY)
+        if attention_mask is None:
+            # Positions are required to construct the causal attention mask.
+            assert positions is not None
+            pos_ids = positions.view(1, B * S_decode)
             attention_mask = NF.gen_attention_decode_mask(
                 pos_ids=pos_ids.to(torch.float32),
                 bs=B,
@@ -480,12 +471,70 @@ class Qwen3Attention(nn.Module):
             )
             attn_metadata[_DECODE_MASK_CACHE_KEY] = attention_mask
 
-        k_cache = (
-            self.k_cache.squeeze(1) if self.k_cache.dim() == 4 and nkh else self.k_cache
-        )
-        v_cache = (
-            self.v_cache.squeeze(1) if self.v_cache.dim() == 4 and nkh else self.v_cache
-        )
+        # GQA (nkh > 1, e.g. TP=4 on the 8-KV-head 32B model) reaches the fused
+        # decode megakernel only via a per-head 3D block table + the 4D cache
+        # kept as-is; a 2D table routes GQA to the slow torch fallback.
+        if nkh > 1:
+            active_blocks_table = build_per_head_block_table(block_table, nkh).to(
+                torch.int32
+            )
+
+            output, K_new, V_new = NF.attention_decode(
+                X=X,
+                X_hidden_dim_actual=self.hidden_size,
+                # Input RMSNorm intentionally NOT fused here (#3803 regressed BF16
+                # LongBench). See the decoder-layer forward.
+                rmsnorm_X_enabled=False,
+                W_qkv=self.qkv_proj_weight,
+                bias_qkv=None,
+                rmsnorm_QK_pre_rope_enabled=True,
+                rmsnorm_QK_pre_rope_eps=self.q_norm.variance_epsilon,
+                rmsnorm_QK_pre_rope_W_Q=self.q_norm.weight.view(1, -1),
+                rmsnorm_QK_pre_rope_W_K=self.k_norm.weight.view(1, -1),
+                rmsnorm_QK_post_rope_enabled=False,
+                cos=cos_kernel,
+                sin=sin_kernel,
+                rope_contiguous_layout=True,
+                K_cache_transposed=False,
+                active_blocks_table=active_blocks_table,
+                K_cache=self.k_cache,
+                V_cache=self.v_cache,
+                attention_mask=attention_mask,
+                softmax_scale=self.scaling / self.k_scale_float,
+                sink=None,
+                update_cache=False,
+                W_out=self.o_proj_weight / self.v_scale_float,
+                bias_out=None,
+                transposed_out=False,
+                out_in_sb=False,
+                k_scale=self.k_scale,
+                v_scale=self.v_scale,
+                attention_dp=1,
+                attention_dp_group=None,
+                attention_dp_rank=0,
+                kv_needs_a2a=False,
+            )
+
+            scatter_new_kv(
+                self.k_cache,
+                self.v_cache,
+                K_new,
+                V_new,
+                slot_mapping,
+                block_size,
+                nkh,
+                self.head_dim,
+            )
+
+            if self.world_size > 1:
+                self.tp_group.all_reduce(output)
+
+            return output
+
+        # nkh == 1 (TP >= num_kv_heads): squeeze the head axis for the kernel's
+        # 3D [num_blocks, block_len, d_head] cache + 2D [B, num_blocks] table.
+        k_cache = self.k_cache.squeeze(1) if self.k_cache.dim() == 4 else self.k_cache
+        v_cache = self.v_cache.squeeze(1) if self.v_cache.dim() == 4 else self.v_cache
 
         active_blocks_table = block_table.to(torch.int32)
 
@@ -494,6 +543,8 @@ class Qwen3Attention(nn.Module):
         output, K_new, V_new = NF.attention_decode(
             X=X,
             X_hidden_dim_actual=self.hidden_size,
+            # Input RMSNorm intentionally NOT fused here (#3803 regressed BF16
+            # LongBench). See the decoder-layer forward.
             rmsnorm_X_enabled=False,
             W_qkv=self.qkv_proj_weight,
             bias_qkv=None,
@@ -526,8 +577,9 @@ class Qwen3Attention(nn.Module):
         )
 
         # Manual KV cache update
-        block_indices = slot_mapping // block_size
-        position_indices = slot_mapping % block_size
+        block_indices, position_indices = paged_slot_indices(
+            slot_mapping, block_size, self.k_cache.shape[0]
+        )
         num_tokens = slot_mapping.shape[0]
 
         k_new = (
@@ -695,6 +747,14 @@ class Qwen3DecoderLayer(nn.Module):
         is_decode = self._is_decode(attn_metadata)
 
         residual = hidden_states
+        # NOTE: Do NOT fuse this input RMSNorm into the decode megakernel on the
+        # BF16 path. #3803 did that (passing gamma/eps so the megakernel folds
+        # the norm into the QKV matmul) and it regressed the Qwen3-32B BF16
+        # LongBench accuracy test (0.363 vs. the 0.378 gate): the fused norm
+        # perturbs the decode logits enough to shift the generated answers.
+        # Keep the standalone RMSNorm here. If you re-attempt the fusion for the
+        # decode perf win, gate it on the BF16 LongBench test first. (The MXFP8
+        # path in model_mxfp8.py keeps the fusion.)
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(
             hidden_states=hidden_states,
@@ -716,6 +776,21 @@ class Qwen3DecoderLayer(nn.Module):
 # Section 6: Model Backbone
 # Mixed: PARALLELISM (SP embedding/chunking) + MODEL-SPECIFIC (layer stack, norm)
 # =============================================================================
+
+
+def _decode_sp_viable(tokens: int, world_size: int) -> bool:
+    """Return True when ``tokens`` splits evenly over the tensor-parallel ranks.
+
+    The decode token count is ``batch_bucket * s_decode``. Both are trace-time
+    constants, so each compiled decode graph uses one branch. A count that does
+    not divide keeps the all-reduce. A ragged shard needs a pad, and only the
+    runner can add it.
+
+    Example (Qwen3-32B, TP=8): 32 tokens give a 4-token shard and return True.
+    4 tokens do not divide by 8, so the layer all-reduces.
+    """
+
+    return world_size > 1 and tokens % world_size == 0
 
 
 class Qwen3Model(nn.Module):
@@ -766,6 +841,33 @@ class Qwen3Model(nn.Module):
             ),
         )
 
+        # Set by the runner via set_aux_hidden_state_layers().
+        self.aux_hidden_state_layers = []
+
+        # Sequence-parallel decode. The MXFP8 subclass turns this on.
+        self.decode_sp_enabled = False
+
+    def _sp_layout(self, is_prefill: bool, num_tokens: int, max_query_len: int) -> bool:
+        """Return True when the layer stack works on a token shard: prefill
+        always, decode per :meth:`_decode_sp_layout`."""
+        if is_prefill:
+            return True
+        return self._decode_sp_layout(num_tokens, max_query_len)
+
+    def _decode_sp_layout(self, num_tokens: int, max_query_len: int) -> bool:
+        """Return True when a decode step works on a token shard:
+        ``decode_sp_enabled`` is set, the token count divides by the
+        tensor-parallel degree, and each sequence contributes one token
+        (``max_query_len == 1``). Speculative decode (Eagle3) widens the query to
+        ``1 + num_speculative_tokens`` and keeps the all-reduce path. A subclass
+        that gates its layers further must override this to match, or the
+        backbone shards what the layers treat as full."""
+        return (
+            self.decode_sp_enabled
+            and max_query_len == 1
+            and _decode_sp_viable(num_tokens, self.world_size)
+        )
+
     def forward(
         self,
         input_ids: torch.LongTensor,
@@ -781,22 +883,21 @@ class Qwen3Model(nn.Module):
             "decode_token_threshold"
         ]
         is_prefill = max_query_len > decode_token_threshold
+        # ``positions`` is never sharded, so both gates see the same token count.
+        sp = self._sp_layout(is_prefill, positions.numel(), max_query_len)
 
-        # >>> PARALLELISM: VocabDimShardedEmbedding handles SP internally <<<
-        hidden_states = self.embed_tokens(
-            input_ids, scatter_tokens=is_prefill, rank=rank
-        )
+        # >>> PARALLELISM: VocabDimShardedEmbedding handles SP internally; scatter_tokens reduce-scatters, half the bytes <<<
+        hidden_states = self.embed_tokens(input_ids, scatter_tokens=sp, rank=rank)
 
+        # merge_prompt_embeds has no shape check: an unsharded operand would broadcast.
         if (
-            is_prefill
+            sp
             and self.world_size > 1
             and inputs_embeds is not None
             and is_token_ids is not None
         ):
-            local_len = hidden_states.shape[0]
-            start = self.rank * local_len
-            inputs_embeds = inputs_embeds[start : start + local_len]
-            is_token_ids = is_token_ids[start : start + local_len]
+            inputs_embeds = shard_select(inputs_embeds, 0, self.tp_group)
+            is_token_ids = shard_select(is_token_ids, 0, self.tp_group)
 
         hidden_states = NF.merge_prompt_embeds(
             hidden_states, inputs_embeds, is_token_ids
@@ -806,21 +907,58 @@ class Qwen3Model(nn.Module):
             positions, device=hidden_states.device, dtype=hidden_states.dtype
         )
 
-        for decoder_layer in self.layers:
-            hidden_states = decoder_layer(
+        # Eagle3 aux states are the input to each configured layer, not its output.
+        aux_hidden_states = []
+        # MXFP8 a2a decode: a layer may return (mlp_partials, residual) as a carry.
+        sp_partials = None
+        for idx, decoder_layer in enumerate(self.layers):
+            if idx in self.aux_hidden_state_layers:
+                # The a2a carry cannot be open at an aux capture: mid-chain the
+                # carrier is FLAT pre-shuffled while a reduce-scatter result is
+                # natural order, so closing the carry here would add mismatched
+                # layouts. Unreachable by construction — only Eagle3 sets aux
+                # layers, and speculative decode keeps sequence-parallel decode
+                # off (max_query_len > 1) — so assert instead of silently
+                # mixing layouts.
+                assert sp_partials is None, (
+                    "sequence-parallel carry open at an Eagle3 aux-capture "
+                    "layer: the flat pre-shuffled carrier cannot be closed "
+                    "with a natural-order reduce-scatter. The speculative "
+                    "query-width gate should have kept SP off."
+                )
+                aux_hidden_states.append(hidden_states)
+            layer_kwargs = {}
+            if sp_partials is not None:
+                layer_kwargs["sp_partials"] = sp_partials
+                sp_partials = None
+            out = decoder_layer(
                 hidden_states,
                 positions=positions,
                 position_embeddings=position_embeddings,
                 attn_metadata=attn_metadata,
+                **layer_kwargs,
+            )
+            if isinstance(out, tuple):
+                sp_partials, hidden_states = out
+            else:
+                hidden_states = out
+        # Close a carry left open by the last layer.
+        if sp_partials is not None:
+            hidden_states = hidden_states + self.tp_group.reduce_scatter(
+                sp_partials, dim=0
             )
 
         hidden_states = self.norm(hidden_states)
 
-        # >>> PARALLELISM: SP — all-gather to reconstruct full sequence <<<
-        if is_prefill and self.world_size > 1:
+        # >>> PARALLELISM: SP — mandatory all-gather to full sequence; Qwen3ForCausalLM skips decode index_select, a shard reads OOB <<<
+        if sp and self.world_size > 1:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
+            # TODO: let the drafter take SP-partitioned aux states instead.
+            aux_hidden_states = [
+                self.tp_group.all_gather(aux, dim=0) for aux in aux_hidden_states
+            ]
 
-        return hidden_states, []
+        return hidden_states, aux_hidden_states
 
 
 # =============================================================================
@@ -829,11 +967,17 @@ class Qwen3Model(nn.Module):
 # =============================================================================
 
 
-class Qwen3ForCausalLM(nn.Module):
+@async_speculative_decoding
+class Qwen3ForCausalLM(nn.Module, SupportsEagle3):
     """Qwen3 model with LM head.
 
     >>> PARALLELISM: Column-parallel LM head. <<<
     <-- MODEL-SPECIFIC: No tied embeddings (tie_word_embeddings=False).
+
+    Implements ``SupportsEagle3``, so this model can be the *target* (verifier)
+    for an Eagle3 draft head: the backbone collects aux hidden states at the
+    configured layers and ``forward`` returns them concatenated. The draft is a
+    separate ``Eagle3LlamaForCausalLM`` from the speculator checkpoint.
     """
 
     def __init__(self, config: Qwen3Config):
@@ -897,8 +1041,8 @@ class Qwen3ForCausalLM(nn.Module):
         spec_decode_metadata=None,
         logit_mask: torch.Tensor | None = None,
         rank: torch.Tensor | None = None,
-        **kwargs,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        **kwargs,  # @async_speculative_decoding injects async-spec args
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         positions = positions.to(torch.int32)
 
         first_layer_name = "layers.0.self_attn"
@@ -916,7 +1060,7 @@ class Qwen3ForCausalLM(nn.Module):
                 f"Prompt Length ({T}) must be > world_size ({self.world_size}) for SP."
             )
 
-        hidden_states, _ = self.model(
+        hidden_states, aux_hidden_states = self.model(
             input_ids,
             positions,
             attn_metadata=attn_metadata,
@@ -925,13 +1069,32 @@ class Qwen3ForCausalLM(nn.Module):
             is_token_ids=is_token_ids,
         )
 
-        hidden_states_for_logits = torch.index_select(
-            hidden_states, dim=0, index=sampling_positions
-        )
+        # Standard one-token decode is row-aligned by construction. MRv2's
+        # _prepare_model_input uses arange(row_bucket); MRv1 computes the
+        # cumulative indices of one token per active request. MRv1 may append
+        # non-identity suffix indices for fake bucket-padding requests, but
+        # the sampling step ignores those output rows. Thus every observable
+        # row already maps to the same hidden row. Skip the gather.
+        if (
+            not is_prefill
+            and max_query_len == 1
+            and spec_decode_metadata is None
+            and hidden_states.shape[0] == sampling_positions.shape[0]
+        ):
+            hidden_states_for_logits = hidden_states
+        else:
+            hidden_states_for_logits = torch.index_select(
+                hidden_states, dim=0, index=sampling_positions
+            )
 
         logits = self.lm_head(hidden_states_for_logits)
 
+        # ── No on-device sampling: return logits directly ─────────────────
         if self.on_device_sampling_config is None:
+            if len(aux_hidden_states) > 0:
+                # cat on-device so the NEFF emits one tensor, not a list.
+                aux_hidden_states_concat = torch.cat(aux_hidden_states, dim=-1)
+                return logits, aux_hidden_states_concat
             return logits
 
         sampled_tokens = self.sampler(
@@ -945,10 +1108,26 @@ class Qwen3ForCausalLM(nn.Module):
             else:
                 gathered_logits = logits
 
+        # ── Speculative decoding: rejection sampling ──────────────────────
         if spec_decode_metadata is not None:
             from vllm_neuron.nn.rejection_sampler import rejection_sampler
 
-            return rejection_sampler(spec_decode_metadata, sampled_tokens)
+            rejection_sampled_tokens = rejection_sampler(
+                spec_decode_metadata, sampled_tokens
+            )
+            if len(aux_hidden_states) > 0:
+                aux_hidden_states_concat = torch.cat(aux_hidden_states, dim=-1)
+                return (
+                    rejection_sampled_tokens,
+                    aux_hidden_states_concat,
+                    gathered_logits,
+                )
+            return rejection_sampled_tokens
+
+        # ── Standard return (with optional Eagle3 aux states) ─────────────
+        if len(aux_hidden_states) > 0:
+            aux_hidden_states_concat = torch.cat(aux_hidden_states, dim=-1)
+            return sampled_tokens, aux_hidden_states_concat, gathered_logits
 
         return sampled_tokens, gathered_logits
 
@@ -956,6 +1135,27 @@ class Qwen3ForCausalLM(nn.Module):
     def from_configs(cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig):
         config = Qwen3Config.from_configs(hf_config, neuron_config)
         return cls(config)
+
+    # ── Eagle3 Target Interface ───────────────────────────────────────────
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if layers is not None:
+            self.model.aux_hidden_state_layers = list(layers)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        if self.model.aux_hidden_state_layers:
+            return tuple(self.model.aux_hidden_state_layers)
+        num_layers = len(self.model.layers)
+        assert num_layers >= 3, (
+            f"Eagle3 needs >= 3 target layers to source 3 aux hidden states, "
+            f"got {num_layers}"
+        )
+        # Early/middle/late; falls back to evenly spaced if too few layers.
+        preferred = (2, num_layers // 2, num_layers - 3)
+        if len(set(preferred)) == 3 and all(0 <= i < num_layers for i in preferred):
+            return preferred
+        step = num_layers / 3
+        return tuple(int(step * (k + 0.5)) for k in range(3))
 
     # ── KV Cache ──────────────────────────────────────────────────────────
 

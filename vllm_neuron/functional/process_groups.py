@@ -25,6 +25,28 @@ TRN2_8x8_MESH = [
 ]
 
 
+def group_ranks_tensor(
+    process_group: ProcessGroup,
+    device: torch.device,
+    dtype: torch.dtype = torch.int64,
+) -> torch.Tensor:
+    """Build a tensor of the group's global ranks using only graph-native ops.
+
+    ``torch.tensor(list)`` inside a compiled region embeds a real (non-fake)
+    constant tensor in the traced graph; the native-route StableHLO lowering
+    runs under FakeTensorMode and rejects such constants. Composing the tensor
+    from ``torch.full`` + ``torch.stack`` keeps every node fake-traceable. The
+    rank list is a trace-time Python constant, so the loop unrolls at trace
+    time; group sizes are tiny, so the eager-mode cost is negligible.
+    """
+    return torch.stack(
+        [
+            torch.full((), r, dtype=dtype, device=device)
+            for r in dist.get_process_group_ranks(process_group)
+        ]
+    )
+
+
 def get_group_slice_indices(
     num_items: int,
     world_size: int,
@@ -65,9 +87,7 @@ def get_group_slice_indices(
         indices = get_group_slice_indices(16, 8, process_group, device)
     """
     items_per_rank = num_items // world_size
-    rank_indices = torch.tensor(
-        dist.get_process_group_ranks(process_group), device=device
-    )
+    rank_indices = group_ranks_tensor(process_group, device)
     return (
         rank_indices.unsqueeze(1) * items_per_rank
         + torch.arange(items_per_rank, device=device)

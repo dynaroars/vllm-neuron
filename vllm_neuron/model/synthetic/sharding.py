@@ -23,7 +23,7 @@ def kv_fill_tensor(
     layer_idx: int,
     kv: int,
     global_positions: torch.Tensor,
-    global_head_start: int,
+    global_head_start: int | torch.Tensor,
     num_local_heads: int,
     dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
@@ -54,13 +54,16 @@ def kv_fill_tensor(
         After NIXL transfer, decode rank 0 verifies its KV cache
         matches the exact same values. Any byte mismatch → KV_FAIL.
     """
-    positions = global_positions.long().cpu().unsqueeze(1).unsqueeze(2)
+    compute_device = global_positions.device
+    if isinstance(global_head_start, torch.Tensor):
+        global_head_start = global_head_start.to(compute_device)
+    positions = global_positions.long().to(compute_device).unsqueeze(1).unsqueeze(2)
     heads = (
-        torch.arange(global_head_start, global_head_start + num_local_heads)
+        (torch.arange(num_local_heads, device=compute_device) + global_head_start)
         .unsqueeze(0)
         .unsqueeze(2)
     )
-    dims = torch.arange(head_size).unsqueeze(0).unsqueeze(0)
+    dims = torch.arange(head_size, device=compute_device).unsqueeze(0).unsqueeze(0)
 
     # TODO: values can overflow for large pos/head/dim combinations. Consider
     # a hash-based approach to avoid collisions and stay within bfloat16 range.
@@ -72,10 +75,10 @@ def kv_fill_tensor(
 
 
 def get_kv_heads_for_rank(
-    tp_rank: int,
+    tp_rank: int | torch.Tensor,
     tp_size: int,
     total_kv_heads: int,
-) -> tuple[int, int]:
+) -> tuple[int | torch.Tensor, int]:
     """Given my TP rank, which KV heads are mine?
 
     Only TP shards KV heads. EP shards MoE experts, not attention.
@@ -169,6 +172,13 @@ def prefill_fill_kv(
         meta = attn_metadata[layer_name]
         slot_mapping = meta["slot_mapping"]
         block_size = meta["block_size"]
+        # Packed FP8 K is unpacked_K.view(nb, kv, block//2, d, 2) — a byte-level
+        # reinterpret of the contiguous [nb, kv, block, d] cache. View it back so
+        # the standard position indexing writes to the right bytes. V is never
+        # packed.
+        if k_cache.dim() == 5:
+            nb, num_kv, hs = k_cache.shape[0], k_cache.shape[1], k_cache.shape[3]
+            k_cache = k_cache.view(nb, num_kv, -1, hs)
         head_size = k_cache.shape[3]
 
         valid = slot_mapping >= 0
@@ -267,6 +277,11 @@ def decode_verify_kv_layer(
 
     blk_idx = torch.tensor(block_ids).repeat_interleave(block_size)[:n]
     offsets = torch.arange(block_size).repeat(len(block_ids))[:n]
+    # Packed FP8 K is a byte-level reinterpret of [nb, kv, block, d]; view it
+    # back so the standard position gather reads the right bytes. V is never packed.
+    if k_cache.dim() == 5:
+        nb, num_kv, hs = k_cache.shape[0], k_cache.shape[1], k_cache.shape[3]
+        k_cache = k_cache.view(nb, num_kv, -1, hs)
     head_size = k_cache.shape[3]
 
     k_exp = kv_fill_tensor(

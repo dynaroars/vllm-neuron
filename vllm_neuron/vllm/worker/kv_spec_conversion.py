@@ -20,7 +20,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
 )
 
-from vllm_neuron.model.kv_cache import CacheKind, LayerSpec
+from vllm_neuron.model.kv_cache import CacheKind, KeyOnlyAttentionSpec, LayerSpec
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +86,7 @@ def layer_spec_to_vllm_spec(
             )
         return MLAAttentionSpec(
             **common,
-            compress_ratio=layer.compress_ratio,
+            tokens_per_state=layer.compress_ratio,
             alignment=layer.alignment,
             model_version="deepseek_v4",
         )
@@ -100,6 +100,8 @@ def layer_spec_to_vllm_spec(
             alignment=layer.alignment,
             model_version="deepseek_v4",
         )
+    if layer.key_only:
+        return KeyOnlyAttentionSpec(**common)
     if layer.cache_kind is CacheKind.SLIDING_WINDOW:
         return SlidingWindowSpec(
             **common, sliding_window=layer.sliding_window_size

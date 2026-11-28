@@ -33,7 +33,7 @@ from unittest.mock import patch
 
 
 WORLD_SIZE = 64
-MODEL_PATH = "/kaena/llama405/"
+MODEL_PATH = "/path/to/llama-3.1-405b"
 QUEUE_END_SIGNAL = "STOP"
 
 

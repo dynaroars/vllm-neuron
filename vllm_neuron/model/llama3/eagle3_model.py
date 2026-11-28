@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import logging
+import math
 
 import torch
 import torch.nn as nn
@@ -8,8 +9,10 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from torch_neuronx.utils import get_platform_target
 from vllm.distributed.parallel_state import get_tp_group
 
+from vllm_neuron import envs
 import vllm_neuron.nn as neuron_nn
 from vllm_neuron import functional as NF
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
@@ -22,6 +25,7 @@ from vllm_neuron.model.llama3.model import (
 from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
+from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
@@ -29,6 +33,7 @@ from vllm_neuron.utils.weight_loader import (
     last_dim_padding_weight_loader,
     set_weight_loader,
     sharding_weight_loader_with_padding,
+    with_rank_override,
 )
 
 logger = logging.getLogger(__name__)
@@ -121,6 +126,123 @@ def compute_slot_mapping(
     return torch.where(block_ids < 0, torch.full_like(slot, -1), slot)
 
 
+def _slice_dp_to_local(
+    x: torch.Tensor, dp_group, rank: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Slice a DP-gathered tensor along dim 0 down to this rank's local rows.
+
+    The draft runs on the local batch, but some inputs arrive gathered across a
+    DP column group. Keep this rank's own contiguous block of rows. A DP size of
+    1 returns the input unchanged.
+
+    Args:
+        x: Tensor gathered across ``dp_group`` along dim 0. The row count is a
+            multiple of ``dp_group.world_size``.
+        dp_group: The DP column group that ``x`` is gathered over.
+        rank: Optional rank tensor within ``dp_group``. Pass this value to
+            derive the slice from the model rank input.
+
+    Returns:
+        The local slice of ``x`` along dim 0.
+
+    Example:
+        >>> local = _slice_dp_to_local(gathered, embedding_dp_group)
+    """
+    if dp_group.world_size <= 1:
+        return x
+    # shard_select is the SPMD-safe slice. It keeps the rank tensor 1-D so
+    # torch.compile does not bake a per-rank constant into the graph.
+    from vllm_neuron.parallel.neuron_parallel_state import shard_select
+
+    return shard_select(x, 0, dp_group, rank=rank)
+
+
+def _select_spmd_sequence_shard(
+    x: torch.Tensor, rank: torch.Tensor, n_shards: int
+) -> torch.Tensor:
+    """Select one contiguous row shard without an indirect index operation."""
+    total_rows = x.shape[0]
+    if total_rows % n_shards != 0:
+        raise ValueError(
+            f"Sequence row count {total_rows} is not divisible by {n_shards} shards."
+        )
+    rows_per_shard = total_rows // n_shards
+    shards = x.reshape(n_shards, rows_per_shard, *x.shape[1:])
+    shard_ids = torch.arange(n_shards, device=x.device, dtype=torch.int64)
+    rank_mask = (shard_ids == rank.reshape(1).to(torch.int64)).reshape(
+        n_shards, *((1,) * x.ndim)
+    )
+    return (shards * rank_mask.to(x.dtype)).sum(dim=0)
+
+
+def to_target_hidden_layout(
+    weight: torch.Tensor, unpadded_hidden: int, padded_hidden: int, pad_groups: int
+) -> torch.Tensor:
+    """Move a natural-order hidden axis into the target's padded layout.
+
+    The target pads its hidden dimension for hardware alignment. Two layouts
+    exist, and ``pad_groups`` selects between them:
+
+    * ``pad_groups == 1`` — the real values stay contiguous and the padding sits
+      at the tail. Llama and BF16 GPT-OSS use this layout.
+    * ``pad_groups > 1`` — the target pads the tail and then deinterleaves the
+      axis by ``pad_groups``, so natural index ``n`` moves to slot
+      ``(n % pad_groups) * (padded_hidden // pad_groups) + n // pad_groups``.
+      MXFP4 GPT-OSS uses this layout with 4 groups (see ``_shuffle_hidden_dim``
+      in ``model/gpt_oss/weight_loaders_mxfp4.py``). The padding then lands in
+      the last ``(padded_hidden - unpadded_hidden) // pad_groups`` slots of each
+      group, which is where ``GptOssRMSNorm`` zeroes it.
+
+    The draft reads target hidden states only through ``fc`` and its optional
+    ``input_norm``, so only those two weights need this transform. Every other
+    draft weight stays in the draft's own contiguous layout.
+
+    Args:
+        weight: Weight whose LAST dimension is a natural-order hidden axis of
+            size ``unpadded_hidden``.
+        unpadded_hidden: Real hidden size, for example 2880.
+        padded_hidden: Padded hidden size, for example 3072.
+        pad_groups: Number of deinterleave groups. Use 1 for a tail pad.
+
+    Returns:
+        The weight with its last dimension in the target's layout, of size
+        ``padded_hidden``.
+
+    Example:
+        >>> w = torch.arange(4.0).reshape(1, 4)
+        >>> to_target_hidden_layout(w, 4, 8, 2).tolist()
+        [[0.0, 2.0, 0.0, 0.0, 1.0, 3.0, 0.0, 0.0]]
+    """
+    if pad_groups < 1:
+        raise ValueError(f"pad_groups must be positive, got {pad_groups}")
+    if padded_hidden < unpadded_hidden:
+        raise ValueError(
+            f"padded_hidden ({padded_hidden}) must be >= "
+            f"unpadded_hidden ({unpadded_hidden})"
+        )
+    if weight.shape[-1] != unpadded_hidden:
+        raise ValueError(f"Expected last dim {unpadded_hidden}, got {weight.shape[-1]}")
+    if padded_hidden % pad_groups or unpadded_hidden % pad_groups:
+        raise ValueError(
+            f"unpadded_hidden ({unpadded_hidden}) and padded_hidden "
+            f"({padded_hidden}) must both be divisible by pad_groups "
+            f"({pad_groups})"
+        )
+
+    if padded_hidden == unpadded_hidden:
+        return weight
+    weight = torch.nn.functional.pad(weight, (0, padded_hidden - unpadded_hidden))
+    if pad_groups == 1:
+        return weight
+    # Deinterleave the padded axis: [.., H] -> [.., H / g, g] -> [.., g, H / g].
+    lead = weight.shape[:-1]
+    return (
+        weight.reshape(*lead, padded_hidden // pad_groups, pad_groups)
+        .transpose(-2, -1)
+        .reshape(*lead, padded_hidden)
+    )
+
+
 def _make_rmsnorm(config: LlamaConfig) -> LlamaRMSNorm:
     """Create RMSNorm, padding-aware if hidden_size != unpadded_hidden_size.
 
@@ -146,7 +268,7 @@ class _PaddedRMSNorm(nn.Module):
     eagle3 heads).
     """
 
-    def __init__(self, config: LlamaConfig, n_chunks: int = 1):
+    def __init__(self, config: LlamaConfig, n_chunks: int = 1, pad_groups: int = 1):
         super().__init__()
         self.weight = nn.Parameter(
             torch.ones(n_chunks * config.hidden_size, dtype=config.torch_dtype)
@@ -154,32 +276,69 @@ class _PaddedRMSNorm(nn.Module):
         self.unpadded_hidden_size = config.unpadded_hidden_size
         self.padded_hidden_size = config.hidden_size
         self.n_chunks = n_chunks
+        # Padding position within a chunk. With pad_groups == 1 the padding is
+        # one tail block; with pad_groups > 1 it is the tail of each group (the
+        # MXFP4 GPT-OSS layout). See to_target_hidden_layout.
+        self.pad_groups = pad_groups
+        self.group_size = config.hidden_size // pad_groups
+        self.real_per_group = config.unpadded_hidden_size // pad_groups
         self.variance_epsilon = config.rms_norm_eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
         leading_shape = hidden_states.shape[:-1]
-        chunks = hidden_states.reshape(
-            *leading_shape, self.n_chunks, self.padded_hidden_size
+        # Group the padding positions of every chunk into one trailing block, so
+        # both layouts use the same slice. The order inside a group does not
+        # matter here: the variance sums the real elements and the write zeroes
+        # the padded ones.
+        grouped_shape = (
+            *leading_shape,
+            self.n_chunks * self.pad_groups,
+            self.group_size,
         )
+        chunks = hidden_states.reshape(*grouped_shape)
         # Joint variance over the real elements of every chunk (padding excluded)
         # so the numerics match a dense RMSNorm over the unpadded concat.
-        real_values = chunks[..., : self.unpadded_hidden_size]
+        real_values = chunks[..., : self.real_per_group]
         variance = real_values.reshape(*leading_shape, -1).pow(2).mean(-1, keepdim=True)
         hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        output = (self.weight * hidden_states).reshape(
-            *leading_shape, self.n_chunks, self.padded_hidden_size
-        )
-        # Zero the interleaved padding positions of each chunk.
-        output[..., self.unpadded_hidden_size :] = 0.0
+        output = (self.weight * hidden_states).reshape(*grouped_shape)
+        output[..., self.real_per_group :] = 0.0
         return output.reshape(*leading_shape, -1).to(input_dtype)
 
 
+def fc_weight_layout_for_target(target: str) -> str:
+    """Return the fc weight layout for a platform target.
+
+    trn3 stores the fc weight ``[in, out]``. The draft profile and the accuracy
+    runs validated this layout on trn3. Other targets keep the ``nn.Linear``
+    ``[out, in]`` layout. The match is a prefix match, because
+    ``get_platform_target()`` can return a target with a revision suffix.
+
+    Args:
+        target: The platform target, for example ``"trn3"`` or ``"trn2"``.
+
+    Returns:
+        ``"in_out"`` on trn3 targets, else ``"out_in"``.
+
+    Example:
+        >>> fc_weight_layout_for_target("trn3")
+        'in_out'
+        >>> fc_weight_layout_for_target("trn2")
+        'out_in'
+    """
+    return "in_out" if target.startswith("trn3") else "out_in"
+
+
 def fc_interleaved_padding_weight_loader(
-    unpadded_hidden: int, padded_hidden: int
+    unpadded_hidden: int,
+    padded_hidden: int,
+    pad_groups: int = 1,
+    num_shards: int = 1,
+    weight_layout: str = "out_in",
 ) -> SafetensorsWeightLoader:
-    """Pad fc weight with interleaved zeros for 3 aux hidden states.
+    """Pad, shard and lay out the fc weight that combines 3 aux hidden states.
 
     The fc layer in Eagle3 combines 3 auxiliary hidden states from the target model.
     When the target model uses padded hidden dimensions, the fc weight needs to be
@@ -188,16 +347,36 @@ def fc_interleaved_padding_weight_loader(
     Checkpoint weight: [unpadded_hidden, unpadded_hidden * 3]
     Padded weight:     [padded_hidden, padded_hidden * 3]
 
-    The input dimension has 3 concatenated aux hidden states, each needs
-    padding inserted after its real data portion.
+    The input dimension has 3 concatenated aux hidden states. Each one is moved
+    into the target's hidden layout, which ``pad_groups`` selects. A wrong
+    ``pad_groups`` puts every input feature in the wrong column, so the draft
+    reads scrambled hidden states and proposes useless tokens.
+
+    ``num_shards`` shards the output dim by ``rank % num_shards``.
+    ``weight_layout="in_out"`` returns the transposed shard, the parameter
+    layout of ``ColumnParallelLinear(weight_layout="in_out")``.
 
     Args:
         unpadded_hidden: Original hidden size (e.g., 2880)
         padded_hidden: Target hidden size after padding (e.g., 3072)
+        pad_groups: Deinterleave groups of the target's hidden layout. Use 1 for
+            a tail pad (Llama, BF16 GPT-OSS) and 4 for MXFP4 GPT-OSS. See
+            :func:`to_target_hidden_layout`.
+        num_shards: Ways to shard the output dim (the fc TP group size).
+        weight_layout: ``"out_in"`` (nn.Linear order) or ``"in_out"`` (transposed).
 
     Returns:
-        SafetensorsWeightLoader that pads the fc weight appropriately.
+        SafetensorsWeightLoader that pads, shards and lays out the fc weight.
     """
+    if weight_layout not in ("out_in", "in_out"):
+        raise ValueError(
+            f"weight_layout must be 'out_in' or 'in_out', got {weight_layout!r}"
+        )
+    if num_shards < 1 or padded_hidden % num_shards:
+        raise ValueError(
+            f"padded_hidden ({padded_hidden}) must be a positive multiple of "
+            f"num_shards ({num_shards})"
+        )
 
     def transform(slices: list, rank: int) -> torch.Tensor:
         assert len(slices) == 1, f"Expected 1 slice for fc weight, got {len(slices)}"
@@ -207,34 +386,44 @@ def fc_interleaved_padding_weight_loader(
 
         weight = slices[0][:]  # [out=unpadded_hidden, in=unpadded_hidden * 3]
 
-        if padded_hidden == unpadded_hidden:
-            return weight  # No padding needed
+        if padded_hidden != unpadded_hidden:
+            # Split the input dim into 3 aux parts and lay each out like the target.
+            aux_weights = torch.split(weight, unpadded_hidden, dim=1)
+            padded_aux = [
+                to_target_hidden_layout(w, unpadded_hidden, padded_hidden, pad_groups)
+                for w in aux_weights
+            ]
+            weight = torch.cat(
+                padded_aux, dim=1
+            )  # [unpadded_hidden, padded_hidden * 3]
 
-        # Split input dim into 3 aux parts, pad each
-        aux_weights = torch.split(weight, unpadded_hidden, dim=1)
-        in_pad = padded_hidden - unpadded_hidden
-        padded_aux = [torch.nn.functional.pad(w, (0, in_pad)) for w in aux_weights]
-        weight = torch.cat(padded_aux, dim=1)  # [unpadded_hidden, padded_hidden * 3]
+            # Pad output dim
+            out_pad = padded_hidden - weight.shape[0]
+            if out_pad > 0:
+                weight = torch.nn.functional.pad(weight, (0, 0, 0, out_pad))
+        # weight: [padded_hidden, padded_hidden * 3]
 
-        # Pad output dim
-        out_pad = padded_hidden - weight.shape[0]
-        if out_pad > 0:
-            weight = torch.nn.functional.pad(weight, (0, 0, 0, out_pad))
-
-        return weight  # [padded_hidden, padded_hidden * 3]
+        if num_shards > 1:
+            shard = padded_hidden // num_shards
+            start = (rank % num_shards) * shard
+            weight = weight[start : start + shard, :]
+        if weight_layout == "in_out":
+            weight = weight.T.contiguous()
+        return weight
 
     return SafetensorsWeightLoader(transform=transform)
 
 
 def concat_norm_interleaved_padding_weight_loader(
-    unpadded_hidden: int, padded_hidden: int, n_chunks: int = 3
+    unpadded_hidden: int, padded_hidden: int, n_chunks: int = 3, pad_groups: int = 1
 ) -> SafetensorsWeightLoader:
     """Pad a 1-D norm weight over an ``n_chunks``-way concat with interleaved zeros.
 
     Companion to :func:`fc_interleaved_padding_weight_loader` for the
     ``input_norm`` gamma (``norm_before_fc``). Checkpoint weight is
-    ``[n_chunks * unpadded_hidden]``; each chunk is padded to ``padded_hidden``
-    so the layout matches the (already interleaved-padded) fc input.
+    ``[n_chunks * unpadded_hidden]``; each chunk is moved into the target's
+    hidden layout, which ``pad_groups`` selects, so the gamma columns line up
+    with the fc input columns.
     """
 
     if n_chunks <= 0:
@@ -257,9 +446,46 @@ def concat_norm_interleaved_padding_weight_loader(
         if padded_hidden == unpadded_hidden:
             return weight
         chunks = torch.split(weight, unpadded_hidden)
-        pad = padded_hidden - unpadded_hidden
-        padded = [torch.nn.functional.pad(c, (0, pad)) for c in chunks]
+        padded = [
+            to_target_hidden_layout(c, unpadded_hidden, padded_hidden, pad_groups)
+            for c in chunks
+        ]
         return torch.cat(padded)  # [n_chunks * padded_hidden]
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
+def fused_rmsnorm_padding_weight_loader(
+    unpadded_hidden: int, padded_hidden: int
+) -> SafetensorsWeightLoader:
+    """Load gamma corrected for RMSNorm over zero-padded hidden states.
+
+    The fused MLP kernel divides the sum of squares by ``padded_hidden``.
+    Scaling gamma by ``sqrt(unpadded_hidden / padded_hidden)`` and epsilon by
+    the corresponding ratio makes that calculation equivalent to RMSNorm over
+    only the real hidden elements. The epsilon correction is applied by the
+    decoder layer.
+    """
+    if unpadded_hidden <= 0 or padded_hidden < unpadded_hidden:
+        raise ValueError(
+            f"Expected 0 < unpadded_hidden <= padded_hidden, got "
+            f"{unpadded_hidden} and {padded_hidden}"
+        )
+
+    weight_scale = math.sqrt(unpadded_hidden / padded_hidden)
+
+    def transform(slices: list, rank: int) -> torch.Tensor:
+        assert len(slices) == 1, (
+            f"Expected 1 slice for fused RMSNorm, got {len(slices)}"
+        )
+        weight = slices[0][:]
+        if weight.ndim != 1 or weight.shape[0] != unpadded_hidden:
+            raise ValueError(
+                f"Expected fused RMSNorm weight shape ({unpadded_hidden},), "
+                f"got {tuple(weight.shape)}"
+            )
+        weight = weight * weight_scale
+        return torch.nn.functional.pad(weight, (0, padded_hidden - unpadded_hidden))
 
     return SafetensorsWeightLoader(transform=transform)
 
@@ -377,6 +603,11 @@ class Eagle3LlamaDecoderLayer(LlamaDecoderLayer):
         super().__init__(config, layer_idx)
         self.config = config
 
+        # >>> PARALLELISM: Use the draft MLP DP column that the base layer
+        # selected. A size of 1 keeps the plain TP path. <<<
+        self.mlp_dp = self.mlp_dp_group.world_size
+        self.tp_size = get_tp_group().world_size
+
         # Override norms with padding-aware variants when hidden_size is padded
         if config.hidden_size != config.unpadded_hidden_size:
             self.input_layernorm = _make_rmsnorm(config)
@@ -427,35 +658,57 @@ class Eagle3LlamaDecoderLayer(LlamaDecoderLayer):
             )
 
             mlp = self.mlp
-            intermediate_per_rank = config.intermediate_size // mlp.world_size
+            # The MLP shards its intermediate across the enlarged TP group
+            # (TP * mlp_dp_size), so use that group's size and rank. LlamaMLP
+            # already allocates the weights at the enlarged shard size, so the
+            # padded loaders must match. Override the shard rank with the rank
+            # inside the enlarged group. A DP size of 1 makes the enlarged group
+            # equal the plain TP group, so this stays the plain TP path.
+            intermediate_per_rank = config.intermediate_size // mlp.mlp_tp_size
             # gate_proj/up_proj: [hidden_size, intermediate // tp] — pad hidden_size dim (dim 0)
-            gate_up_loader = sharding_weight_loader_with_padding(
-                shard_dim=1,
-                shard_size=intermediate_per_rank,
-                num_shards=mlp.world_size,
-                is_storage_transposed=True,
-                pad_dim=0,
-                padded_size=config.hidden_size,
-                unpadded_size=config.unpadded_hidden_size,
+            gate_up_loader = with_rank_override(
+                sharding_weight_loader_with_padding(
+                    shard_dim=1,
+                    shard_size=intermediate_per_rank,
+                    num_shards=mlp.mlp_tp_size,
+                    is_storage_transposed=True,
+                    pad_dim=0,
+                    padded_size=config.hidden_size,
+                    unpadded_size=config.unpadded_hidden_size,
+                ),
+                rank=mlp.mlp_tp_rank,
             )
             set_weight_loader(mlp.gate_proj_weight, gate_up_loader)
             set_weight_loader(mlp.up_proj_weight, gate_up_loader)
             # down_proj: [intermediate // tp, hidden_size] — pad hidden_size dim (dim 1)
             set_weight_loader(
                 mlp.down_proj_weight,
-                sharding_weight_loader_with_padding(
-                    shard_dim=0,
-                    shard_size=intermediate_per_rank,
-                    num_shards=mlp.world_size,
-                    is_storage_transposed=True,
-                    pad_dim=1,
-                    padded_size=config.hidden_size,
-                    unpadded_size=config.unpadded_hidden_size,
+                with_rank_override(
+                    sharding_weight_loader_with_padding(
+                        shard_dim=0,
+                        shard_size=intermediate_per_rank,
+                        num_shards=mlp.mlp_tp_size,
+                        is_storage_transposed=True,
+                        pad_dim=1,
+                        padded_size=config.hidden_size,
+                        unpadded_size=config.unpadded_hidden_size,
+                    ),
+                    rank=mlp.mlp_tp_rank,
                 ),
             )
 
         # Additional norm for target hidden states
         self.hidden_norm = _make_rmsnorm(config)
+
+        # Decode fuses post-attention residual add + RMSNorm into the MLP kernel.
+        # Keep a separately loaded weight so the explicit prefill norm retains
+        # the checkpoint's original gamma.
+        self.post_attention_fused_norm_weight = nn.Parameter(
+            torch.empty(config.hidden_size, dtype=config.torch_dtype)
+        )
+        self.post_attention_fused_norm_eps = (
+            config.rms_norm_eps * config.unpadded_hidden_size / config.hidden_size
+        )
 
     def forward(
         self,
@@ -464,6 +717,7 @@ class Eagle3LlamaDecoderLayer(LlamaDecoderLayer):
         positions: torch.LongTensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object | None = None,
+        rank: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass with Eagle3 concatenation logic.
 
@@ -495,11 +749,37 @@ class Eagle3LlamaDecoderLayer(LlamaDecoderLayer):
         )
 
         # Post-attention residual + norm + MLP
-        hidden_states = residual + hidden_states
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states, is_prefill=not is_decode)
-        hidden_states = residual + hidden_states
+        if is_decode:
+            # >>> PARALLELISM: MLP full TP. The draft attention runs on the local
+            # batch (its KV cache is local), but the MLP shards its intermediate
+            # across the enlarged TP group (TP * mlp_dp_size). Gather the local
+            # rows across the MLP DP column so every rank in the enlarged group
+            # scores the same rows. Run the MLP, add the residual, then slice
+            # back to the local rows. A DP size of 1 keeps the plain TP path. <<<
+            if self.mlp_dp > 1:
+                hidden_states = self.mlp_dp_group.all_gather(hidden_states, dim=0)
+                residual = self.mlp_dp_group.all_gather(residual, dim=0)
+            hidden_states, residual = self.mlp(
+                hidden_states,
+                is_prefill=False,
+                ln_w=self.post_attention_fused_norm_weight,
+                eps=self.post_attention_fused_norm_eps,
+                fused_add_tensor=residual,
+            )
+            hidden_states = residual + hidden_states
+            if self.mlp_dp > 1:
+                mlp_dp_rank = (
+                    (rank // self.tp_size) % self.mlp_dp if rank is not None else None
+                )
+                hidden_states = _slice_dp_to_local(
+                    hidden_states, self.mlp_dp_group, rank=mlp_dp_rank
+                )
+        else:
+            hidden_states = residual + hidden_states
+            residual = hidden_states
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = self.mlp(hidden_states, is_prefill=True)
+            hidden_states = residual + hidden_states
 
         return hidden_states
 
@@ -526,11 +806,27 @@ class Eagle3LlamaModel(nn.Module):
         hidden_size = config.hidden_size
         unpadded_hidden_size = config.unpadded_hidden_size
 
+        # >>> PARALLELISM: Embedding TP group (TP * embedding_dp_size) + DP column.
+        # The draft reuses the process-wide DP groups that the target sets up.
+        # Derive embedding_dp_size from the group so the two share one source of
+        # truth; a size of 1 makes the enlarged group equal the plain TP group.
+        from vllm_neuron.parallel.neuron_parallel_state import (
+            get_neuron_embedding_dp_group,
+            get_neuron_embedding_tp_group,
+        )
+
+        self.embedding_tp_group = get_neuron_embedding_tp_group()
+        self.embedding_dp_group = get_neuron_embedding_dp_group()
+        self.tp_size = get_tp_group().world_size
+        self.embedding_tp_rank = self.embedding_tp_group.rank_in_group
+        self.embedding_tp_size = self.embedding_tp_group.world_size
+        self.embedding_dp_size = self.embedding_dp_group.world_size
+
         self.embed_tokens = VocabDimShardedEmbedding(
             vocab_size=config.vocab_size,
             embed_dim=hidden_size,
             dtype=config.torch_dtype,
-            tp_group=get_tp_group().device_group,
+            tp_group=self.embedding_tp_group.device_group,
         )
 
         assert config.num_hidden_layers == 1
@@ -538,42 +834,63 @@ class Eagle3LlamaModel(nn.Module):
             [Eagle3LlamaDecoderLayer(config, layer_idx=start_layer_idx)]
         )
 
-        # Combine 3 auxiliary hidden states from target model
-        self.fc = nn.Linear(
+        # Combine 3 auxiliary hidden states from target model. Replicated on
+        # every rank (tp_size=1). On trn3 the [in, out] storage avoids
+        # weight-tile transposes on the PE. CPU mode has no device to query.
+        if envs.VLLM_NEURON_CPU_MODE:
+            fc_layout = "out_in"
+        else:
+            fc_layout = fc_weight_layout_for_target(get_platform_target())
+        self.fc = neuron_nn.ColumnParallelLinear(
             hidden_size * 3,
             hidden_size,
             bias=False,
             dtype=config.torch_dtype,
+            weight_layout=fc_layout,
+            tp_size=1,
         )
 
         # Optional norm applied to the concatenated aux hidden states BEFORE fc
         # (speculators `norm_before_fc`, e.g. RedHatAI gpt-oss eagle3 heads).
+        # The aux states arrive in the target's hidden layout, so input_norm and
+        # fc below both follow config.target_hidden_pad_groups.
+        pad_groups = config.target_hidden_pad_groups
         if config.norm_before_fc:
-            self.input_norm = _PaddedRMSNorm(config, n_chunks=3)
+            self.input_norm = _PaddedRMSNorm(config, n_chunks=3, pad_groups=pad_groups)
         else:
             self.input_norm = None
 
         self.norm = _make_rmsnorm(config)
         self.rotary_emb = LlamaRotaryEmbedding(config)
 
-        # Weight loaders
+        # Weight loaders. The embedding shards over the enlarged TP group, so
+        # override the shard rank with the rank inside that group.
         set_weight_loader(
             self.embed_tokens.weight,
-            embedding_sharding_padding_weight_loader(
-                vocab_size_per_rank=self.embed_tokens.vocab_size_per_rank,
-                num_shards=self.embed_tokens.tp_size,
-                padded_hidden_size=hidden_size,
+            with_rank_override(
+                embedding_sharding_padding_weight_loader(
+                    vocab_size_per_rank=self.embed_tokens.vocab_size_per_rank,
+                    num_shards=self.embed_tokens.tp_size,
+                    padded_hidden_size=hidden_size,
+                ),
+                rank=self.embedding_tp_rank,
             ),
         )
         set_weight_loader(
             self.fc.weight,
-            fc_interleaved_padding_weight_loader(unpadded_hidden_size, hidden_size),
+            fc_interleaved_padding_weight_loader(
+                unpadded_hidden_size,
+                hidden_size,
+                pad_groups=pad_groups,
+                num_shards=self.fc.tp_size,
+                weight_layout=self.fc.weight_layout,
+            ),
         )
         if self.input_norm is not None:
             set_weight_loader(
                 self.input_norm.weight,
                 concat_norm_interleaved_padding_weight_loader(
-                    unpadded_hidden_size, hidden_size, n_chunks=3
+                    unpadded_hidden_size, hidden_size, n_chunks=3, pad_groups=pad_groups
                 ),
             )
         set_weight_loader(self.norm.weight, last_dim_padding_weight_loader(hidden_size))
@@ -589,6 +906,10 @@ class Eagle3LlamaModel(nn.Module):
                 layer.post_attention_layernorm.weight,
                 last_dim_padding_weight_loader(hidden_size),
             )
+            set_weight_loader(
+                layer.post_attention_fused_norm_weight,
+                fused_rmsnorm_padding_weight_loader(unpadded_hidden_size, hidden_size),
+            )
 
     def forward(
         self,
@@ -596,7 +917,7 @@ class Eagle3LlamaModel(nn.Module):
         positions: torch.LongTensor,
         target_hidden_states: torch.Tensor,  # [T, hidden_size] (already combined)
         attn_metadata: object | None = None,
-        rank: torch.Tensor = None,
+        rank: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Forward pass through the Eagle3 model backbone.
 
@@ -605,7 +926,7 @@ class Eagle3LlamaModel(nn.Module):
             positions: Position indices of shape [T].
             target_hidden_states: Hidden states from target model of shape [T, hidden_size].
             attn_metadata: Optional attention metadata for the attention layer.
-            rank: Rank tensor for lookup tables.
+            rank: World rank tensor for group-local rank calculations.
 
         Returns:
             tuple: (hidden_states, hidden_prenorm) where hidden_states is the normalized output
@@ -618,15 +939,58 @@ class Eagle3LlamaModel(nn.Module):
         ]
         is_prefill = max_query_len > decode_token_threshold
 
-        embeds = self.embed_tokens(input_ids, scatter_tokens=is_prefill, rank=rank)
+        # >>> PARALLELISM: Embedding DP (decode). Gather the local token ids
+        # across the embedding DP column so every rank in the enlarged TP group
+        # embeds the same rows, then slice the result back to the local rows. <<<
+        if not is_prefill and self.embedding_dp_size > 1:
+            input_ids = self.embedding_dp_group.all_gather(input_ids, dim=0)
 
-        # Scatter target_hidden_states to match SP layout
-        if is_prefill and self.embed_tokens.tp_size > 1:
-            chunk_size = target_hidden_states.shape[0] // self.embed_tokens.tp_size
-            tp_rank = get_tensor_model_parallel_rank()
-            target_hidden_states = target_hidden_states[
-                tp_rank * chunk_size : (tp_rank + 1) * chunk_size
-            ]
+        # Derive each group rank from the one world rank graph input. This
+        # prevents the native backend from receiving independent rank tensors.
+        embedding_tp_rank = rank % self.embedding_tp_size if rank is not None else None
+        tp_rank = rank % self.tp_size if rank is not None else None
+        embedding_dp_rank = (
+            (rank // self.tp_size) % self.embedding_dp_size
+            if rank is not None
+            else None
+        )
+
+        if is_prefill and self.embedding_dp_size > 1:
+            # >>> PARALLELISM: Embedding DP (prefill). The vocab shards over the
+            # enlarged TP group, but the decoder attention and MLP run sequence
+            # parallel over the plain TP group. Reduce over the enlarged group to
+            # the full sequence, then slice to the plain-TP SP layout. This
+            # matches the reduce_scatter output of the embedding_dp_size == 1
+            # path. <<<
+            embeds = self.embed_tokens(
+                input_ids, scatter_tokens=False, rank=embedding_tp_rank
+            )
+            sp_group = get_tp_group()
+            sp_rank = tp_rank if tp_rank is not None else sp_group.rank_in_group_tensor
+            embeds = _select_spmd_sequence_shard(embeds, sp_rank, self.tp_size)
+            # target_hidden_states arrives full [T, H]. Slice it the same way.
+            target_hidden_states = _select_spmd_sequence_shard(
+                target_hidden_states, sp_rank, self.tp_size
+            )
+        else:
+            embeds = self.embed_tokens(
+                input_ids, scatter_tokens=is_prefill, rank=embedding_tp_rank
+            )
+
+            if not is_prefill and self.embedding_dp_size > 1:
+                embeds = _slice_dp_to_local(
+                    embeds, self.embedding_dp_group, rank=embedding_dp_rank
+                )
+
+            # Scatter target_hidden_states to match SP layout. The embedding
+            # shards over the enlarged TP group, so use its rank for the split.
+            if is_prefill and self.embed_tokens.tp_size > 1:
+                target_hidden_states = shard_select(
+                    target_hidden_states,
+                    0,
+                    self.embedding_tp_group,
+                    rank=embedding_tp_rank,
+                )
 
         # Position embeddings
         position_embeddings = self.rotary_emb(
@@ -640,6 +1004,7 @@ class Eagle3LlamaModel(nn.Module):
             positions=positions,
             position_embeddings=position_embeddings,
             attn_metadata=attn_metadata,
+            rank=rank,
         )
 
         # Save pre-norm state for recurrent (matches vLLM's hidden_prenorm)
@@ -648,9 +1013,14 @@ class Eagle3LlamaModel(nn.Module):
         # Final norm
         hidden_states = self.norm(hidden_states)
 
-        # All-gather back from SP layout
-        if is_prefill and self.embed_tokens.tp_size > 1:
+        # All-gather back from SP layout to the full sequence. The decoder ran
+        # sequence parallel over the plain TP group, so gather over that group.
+        if is_prefill and self.embedding_dp_size > 1:
             tp_group = get_tp_group()
+            hidden_states = tp_group.all_gather(hidden_states, dim=0)
+            hidden_prenorm = tp_group.all_gather(hidden_prenorm, dim=0)
+        elif is_prefill and self.embed_tokens.tp_size > 1:
+            tp_group = self.embedding_tp_group
             hidden_states = tp_group.all_gather(hidden_states, dim=0)
             hidden_prenorm = tp_group.all_gather(hidden_prenorm, dim=0)
 
@@ -706,6 +1076,9 @@ def _build_eagle3_weight_mappings(
         mappings[f"model.layers.{layer_id}.post_attention_layernorm.weight"] = (
             f"{ckpt_prefix}.post_attention_layernorm.weight"
         )
+        mappings[f"model.layers.{layer_id}.post_attention_fused_norm_weight"] = (
+            f"{ckpt_prefix}.post_attention_layernorm.weight"
+        )
         mappings[f"model.layers.{layer_id}.hidden_norm.weight"] = (
             f"{ckpt_prefix}.hidden_norm.weight"
         )
@@ -733,6 +1106,9 @@ class Eagle3LlamaForCausalLM(nn.Module):
         # enabled (tests validate per-pass logits against GPU goldens). In
         # production, the logits stack is unused — skipping it avoids a
         # torch.stack op and reduces the NEFF output schema size.
+        # Pure kv_producer (set by EagleProposer): forward() stops after the
+        # KV-fill pass.
+        self.kv_fill_only = False
         self._return_logits = (
             config.neuron_config is not None
             and config.neuron_config.debug_logits_dir is not None
@@ -755,36 +1131,110 @@ class Eagle3LlamaForCausalLM(nn.Module):
                 persistent=False,
             )
 
+        # >>> PARALLELISM: LM head TP group (TP * lm_head_dp_size) + DP column,
+        # plus the TARGET MLP DP column, which describes the row layout the
+        # target hands over. Not the draft's column: the draft MLP uses its own
+        # groups (see Eagle3LlamaDecoderLayer). Derive the sizes from the groups
+        # so config and groups share one source of truth. <<<
+        from vllm_neuron.parallel.neuron_parallel_state import (
+            get_neuron_lm_head_dp_group,
+            get_neuron_lm_head_tp_group,
+            get_neuron_mlp_dp_group,
+        )
+
+        self.lm_head_tp_group = get_neuron_lm_head_tp_group()
+        self.lm_head_dp_group = get_neuron_lm_head_dp_group()
+        self.tp_size = get_tp_group().world_size
+        self.lm_head_tp_rank = self.lm_head_tp_group.rank_in_group
+        self.lm_head_tp_size = self.lm_head_tp_group.world_size
+        self.target_mlp_dp_group = get_neuron_mlp_dp_group()
+        self.lm_head_dp_size = self.lm_head_dp_group.world_size
+        self.target_mlp_dp_size = self.target_mlp_dp_group.world_size
+
         self.lm_head = neuron_nn.ColumnParallelLinear(
             config.hidden_size,
             lm_head_vocab,
             bias=False,
             dtype=config.torch_dtype,
             gather_output=not self.on_device_sampling,
+            tp_group=self.lm_head_tp_group.device_group,
+            weight_layout="in_out",
         )
 
+        # The lm_head shards over the enlarged TP group, so override the shard
+        # rank with the rank inside that group.
         set_weight_loader(
             self.lm_head.weight,
-            sharding_weight_loader_with_padding(
-                shard_dim=0,
-                shard_size=self.lm_head.out_features_per_rank,
-                num_shards=self.lm_head.tp_size,
-                pad_dim=1,
-                padded_size=config.hidden_size,
-                unpadded_size=config.unpadded_hidden_size,
+            with_rank_override(
+                sharding_weight_loader_with_padding(
+                    shard_dim=1,
+                    shard_size=self.lm_head.out_features_per_rank,
+                    num_shards=self.lm_head.tp_size,
+                    is_storage_transposed=True,
+                    pad_dim=0,
+                    padded_size=config.hidden_size,
+                    unpadded_size=config.unpadded_hidden_size,
+                ),
+                rank=self.lm_head_tp_rank,
             ),
         )
 
         if self.on_device_sampling:
             self.sampler = Sampler(
-                on_device_sampling_config, process_group=get_tp_group().device_group
+                on_device_sampling_config,
+                process_group=self.lm_head_tp_group.device_group,
             )
 
-    def _sample_draft_token(self, logits: torch.Tensor) -> torch.Tensor:
+    def _sample_draft_token(
+        self, logits: torch.Tensor, rank: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Sample a draft token from logits (greedy or on-device)."""
         if self.on_device_sampling:
-            return self.sampler(logits).to(torch.int32)
+            lm_head_tp_rank = (
+                rank % self.lm_head_tp_size
+                if rank is not None
+                else self.lm_head_tp_group.rank_in_group_tensor
+            )
+            return self.sampler(
+                logits,
+                tp_rank=lm_head_tp_rank,
+            ).to(torch.int32)
         return torch.argmax(logits, dim=-1).to(torch.int32)
+
+    def _lm_head_and_sample(
+        self, hidden_states: torch.Tensor, rank: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the lm_head and sample one draft token per local row.
+
+        With lm_head DP the head shards its vocab over the enlarged TP group.
+        Gather the local sampling rows across the lm_head DP column so every
+        rank in that group scores the same rows, run the head, sample, then
+        slice the tokens and logits back to the local rows. A DP size of 1 keeps
+        the plain TP path.
+
+        Args:
+            hidden_states: Local per-request rows of shape [B_local, hidden].
+
+        Returns:
+            (draft_token_ids, logits), both sliced to the local rows.
+        """
+        if self.lm_head_dp_size > 1:
+            hidden_states = self.lm_head_dp_group.all_gather(hidden_states, dim=0)
+        logits = self.lm_head(hidden_states)
+        draft_token_ids = self._sample_draft_token(logits, rank=rank)
+        if self.lm_head_dp_size > 1:
+            lm_head_dp_rank = (
+                (rank // self.tp_size) % self.lm_head_dp_size
+                if rank is not None
+                else None
+            )
+            draft_token_ids = _slice_dp_to_local(
+                draft_token_ids, self.lm_head_dp_group, rank=lm_head_dp_rank
+            )
+            logits = _slice_dp_to_local(
+                logits, self.lm_head_dp_group, rank=lm_head_dp_rank
+            )
+        return draft_token_ids, logits
 
     def _map_output_token_ids_to_target_vocab(
         self,
@@ -832,7 +1282,7 @@ class Eagle3LlamaForCausalLM(nn.Module):
                 states from the target model [T, hidden_size*3].
             attn_metadata: Attention metadata for the draft model layer.
             sampling_positions: Indices into the token sequence for each request [bs].
-            rank: TP rank tensor for lookup tables.
+            rank: World rank tensor for group-local rank calculations.
             raw_sampled_token_ids: Raw rejection sampler output [bs, max_spec_len+1]
                 with -1 for rejected, or [bs, 1] for prefill. Used by
                 _extract_accepted_tokens to patch input_ids and adjust
@@ -886,6 +1336,24 @@ class Eagle3LlamaForCausalLM(nn.Module):
         else:
             bonus_token_ids = None
 
+        # On decode a target with mlp_dp_size > 1 returns aux states gathered
+        # over its MLP DP column, so slice them back to local rows. On prefill
+        # they arrive as full rows, so the slice must not run.
+        first_layer_name = f"layers.{self.model.layers[0].layer_idx}.self_attn"
+        base_meta = attn_metadata[first_layer_name]
+        is_prefill = base_meta["max_query_len"] > base_meta["decode_token_threshold"]
+        if not is_prefill and self.target_mlp_dp_size > 1:
+            target_mlp_dp_rank = (
+                (rank // self.tp_size) % self.target_mlp_dp_size
+                if rank is not None
+                else None
+            )
+            initial_target_hidden_states = _slice_dp_to_local(
+                initial_target_hidden_states,
+                self.target_mlp_dp_group,
+                rank=target_mlp_dp_rank,
+            )
+
         # Initial pass: combine aux hidden states and update KV cache.
         target_hidden_states = self.model.combine_hidden_states(
             initial_target_hidden_states
@@ -899,14 +1367,24 @@ class Eagle3LlamaForCausalLM(nn.Module):
             rank=rank,
         )
 
+        if self.kv_fill_only:
+            # The KV cache is written; skip the lm_head, the sampling and the
+            # recurrent passes. One [bs, num_spec] placeholder serves both draft
+            # outputs, as the normal prefill path does.
+            placeholder = torch.zeros(
+                (sampling_positions.shape[0], self.num_speculative_tokens),
+                dtype=torch.int32,
+                device=input_ids.device,
+            )
+            return placeholder, placeholder, None
+
         # Gather per-request states at sampling positions
         hidden_states = hidden_states[sampling_positions]
         recurrent_state = recurrent_state[sampling_positions]
         cur_positions = positions[sampling_positions]
 
         # Sample first draft token
-        logits = self.lm_head(hidden_states)
-        draft_token_ids = self._sample_draft_token(logits)
+        draft_token_ids, logits = self._lm_head_and_sample(hidden_states, rank=rank)
 
         # Collect draft tokens. When bonus_token_ids is provided
         # (steady-state spec), prepend it so the output shape is
@@ -968,8 +1446,7 @@ class Eagle3LlamaForCausalLM(nn.Module):
             )
 
             # Sample next draft token
-            logits = self.lm_head(hidden_states)
-            draft_token_ids = self._sample_draft_token(logits)
+            draft_token_ids, logits = self._lm_head_and_sample(hidden_states, rank=rank)
 
             all_draft_tokens.append(draft_token_ids)
             if all_logits is not None:
@@ -1028,6 +1505,7 @@ class Eagle3LlamaForCausalLM(nn.Module):
         llama_config = LlamaConfig.from_configs(
             hf_config=config, neuron_config=neuron_config
         )
+        llama_config.use_draft_mlp_groups = True
         return cls(
             llama_config,
             start_layer_idx=start_layer_idx,

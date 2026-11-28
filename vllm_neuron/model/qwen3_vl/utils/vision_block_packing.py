@@ -325,7 +325,7 @@ def select_vision_bucket(
     """
     if not buckets:
         raise ValueError(
-            "num_vision_tokens_buckets must be configured (non-empty list)"
+            "num_encoder_input_buckets must be configured (non-empty list)"
         )
 
     sorted_buckets = sorted(buckets)
@@ -339,6 +339,6 @@ def select_vision_bucket(
 
     raise ValueError(
         f"Total vision tokens ({total_tokens}) exceeds largest configured "
-        f"bucket ({sorted_buckets[-1]}). Increase num_vision_tokens_buckets "
+        f"bucket ({sorted_buckets[-1]}). Increase num_encoder_input_buckets "
         f"or reduce input image size."
     )

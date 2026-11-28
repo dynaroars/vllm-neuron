@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Weight packing helpers for the Llama3 STATIC_MX (Trn3) path.
 
+Implements the STATIC_MX x4-pack on-disk layout conventions for Llama3.
+
 Forward direction of the layouts documented in
 :class:`nkilib.core.utils.common_types.QKVWeightLayout`:
 

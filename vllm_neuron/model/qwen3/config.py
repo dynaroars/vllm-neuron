@@ -14,7 +14,7 @@ Key differences from Llama:
 """
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 from transformers import PretrainedConfig
@@ -72,3 +72,54 @@ class Qwen3Config:
             filtered_dict["neuron_config"] = neuron_config
 
         return cls(**filtered_dict)
+
+
+@dataclass
+class DFlashConfig(Qwen3Config):
+    """
+    Config for z-lab DFlash checkpoints using the Qwen3-based drafter architecture.
+    Reference checkpoint: z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat
+    """
+
+    # Drafter Qwen3 architecture params
+    vocab_size: int = 128256
+    hidden_size: int = 4096
+    intermediate_size: int = 12288
+    num_hidden_layers: int = 5
+    num_attention_heads: int = 32
+    num_key_value_heads: int = 8
+    head_dim: int = 128
+    attention_bias: bool = False
+
+    # DFlash params
+    block_size: int = 10
+    mask_token_id: int | None = 128002
+    target_layer_ids: list[int] = field(default_factory=lambda: [1, 8, 15, 22, 29])
+
+    @classmethod
+    def from_configs(
+        cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig = None
+    ):
+        if isinstance(hf_config, (str, bytes)):
+            with open(hf_config) as f:
+                config_dict = json.load(f)
+        elif isinstance(hf_config, PretrainedConfig):
+            config_dict = hf_config.to_dict()
+            if getattr(hf_config, "torch_dtype", None) is not None:
+                config_dict["torch_dtype"] = hf_config.torch_dtype
+        else:
+            config_dict = dict(hf_config)
+
+        nested = config_dict.get("dflash_config", {}) or {}
+
+        if "block_size" not in config_dict and "block_size" not in nested:
+            raise ValueError(
+                "DFlash draft config must define block_size either directly "
+                "or in dflash_config"
+            )
+
+        for key in ("block_size", "mask_token_id", "target_layer_ids"):
+            if key in nested:
+                config_dict[key] = nested[key]
+
+        return super().from_configs(config_dict, neuron_config)

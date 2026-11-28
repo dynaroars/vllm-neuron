@@ -1,8 +1,9 @@
 torch
 numpy
-transformers>=5.5.1,<5.16
+transformers>=5.5.1,<5.18.0
 sentence-transformers
-pytest
+sentencepiece
+pytest<8
 pytest-cov
 pytest-forked
 pytest-mock
@@ -30,3 +31,8 @@ httpx
 fastapi
 uvicorn
 mteb
+soundfile
+av
+kaldialign==0.12.0
+regex
+num2words

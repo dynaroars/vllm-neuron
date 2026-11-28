@@ -11,6 +11,9 @@ to TCPStore(master_listen_fd=), and writes the actual port to a rendezvous
 file. Ranks 1-N poll that file instead of probing the original port (which
 NRT may hold — it accepts TCP but doesn't speak TCPStore, causing hangs).
 
+The file name also holds a per-server key: two servers can request the same
+port, and one shared file makes them overwrite each other's entry.
+
 Only activates for tcp://127.0.0.1:<port>. Multi-node, env://, and store=
 calls pass through unmodified.
 """
@@ -35,8 +38,24 @@ _POLL_INTERVAL_S = 0.01
 _CLIENT_CONNECT_TIMEOUT_S = 5
 
 
+def _group_key() -> int:
+    """Return an id that is equal for every rank of one server.
+
+    One group can span the engine cores of a server, for example
+    tensor_parallel_size=2 with data_parallel_size=2. The parent pid then
+    differs inside one group, but the process group id does not: every worker
+    inherits it from the server, and each server launch gets its own.
+
+    Example:
+        >>> _group_key()  # doctest: +SKIP
+        1853
+    """
+    return os.getpgid(0)
+
+
 def _rendezvous_path(port: int) -> str:
-    return os.path.join(_RENDEZVOUS_DIR, f"{_RENDEZVOUS_PREFIX}{port}")
+    """Return the rendezvous file of this server."""
+    return os.path.join(_RENDEZVOUS_DIR, f"{_RENDEZVOUS_PREFIX}{port}_{_group_key()}")
 
 
 def _init_process_group_patched(
@@ -69,7 +88,12 @@ def _init_process_group_patched(
 
     timeout = kwargs.get("timeout")
     if timeout is None:
-        timeout = timedelta(seconds=120)
+        # Match unpatched init_process_group: None means torch's default (30 min
+        # for gloo). A short fallback loses to worker spawn stagger at large
+        # world sizes.
+        from torch.distributed.constants import default_pg_timeout
+
+        timeout = default_pg_timeout
 
     if rank == 0:
         tcp_store = _rank0_create_store(host, port, world_size, timeout)

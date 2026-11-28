@@ -17,7 +17,7 @@ from transformers import PretrainedConfig
 from vllm_neuron.model.neuron_config import NeuronConfig
 
 if TYPE_CHECKING:
-    from vllm_neuron.model.neuron_config import VisionNeuronConfig
+    from vllm_neuron.model.neuron_config import EncoderNeuronConfig
 
 from .config import Qwen3_5TextConfig
 from .parallel import resolve_sharding
@@ -27,29 +27,13 @@ logger = logging.getLogger(__name__)
 
 
 class Qwen3_5ForCausalLM(nn.Module):
-    """Factory that validates config and selects the Qwen3.5 implementation.
-
-    The second parameter is named ``text_neuron_config`` rather than
-    ``neuron_config`` to match what the runner actually calls. Every released
-    Qwen3.5-family checkpoint carries a ``vision_config``, which makes
-    ``platform.py::_resolve_vision_auto_config`` synthesize a
-    ``vision_neuron_config``; ``neuron_model_runner.load_model`` then takes its
-    multimodal branch and calls
-    ``from_configs(hf_config=..., text_neuron_config=..., vision_neuron_config=...)``
-    by keyword. A ``(hf_config, neuron_config)`` signature raises
-    ``TypeError: got an unexpected keyword argument 'text_neuron_config'`` on
-    every rank, at every TP degree including 1 -- so no released checkpoint
-    could load at all. The positional two-argument call used by the text-only
-    branch still works unchanged.
-
-    Mirrors ``qwen3_vl/factory.py``, which already carries this signature.
-    """
+    """Select the text decoder for bare and multimodal-wrapped Qwen checkpoints."""
 
     def __init__(
         self,
         hf_config: PretrainedConfig,
         text_neuron_config: NeuronConfig | None = None,
-        vision_neuron_config: "VisionNeuronConfig | None" = None,
+        vision_neuron_config: "EncoderNeuronConfig | None" = None,
     ) -> None:
         super().__init__()
         self._model = self._select_implementation(
@@ -64,18 +48,23 @@ class Qwen3_5ForCausalLM(nn.Module):
         cls,
         hf_config: PretrainedConfig,
         text_neuron_config: NeuronConfig | None = None,
-        vision_neuron_config: "VisionNeuronConfig | None" = None,
+        vision_neuron_config: "EncoderNeuronConfig | None" = None,
+        *,
+        encoder_neuron_config: "EncoderNeuronConfig | None" = None,
     ) -> nn.Module:
-        return cls._select_implementation(
-            hf_config, text_neuron_config, vision_neuron_config
+        if vision_neuron_config is not None and encoder_neuron_config is not None:
+            raise ValueError("Supply one encoder configuration for Qwen3.5")
+        encoder_config = (
+            encoder_neuron_config if encoder_neuron_config is not None else vision_neuron_config
         )
+        return cls._select_implementation(hf_config, text_neuron_config, encoder_config)
 
     @classmethod
     def _select_implementation(
         cls,
         hf_config: PretrainedConfig,
         neuron_config: NeuronConfig | None,
-        vision_neuron_config: "VisionNeuronConfig | None" = None,
+        vision_neuron_config: "EncoderNeuronConfig | None" = None,
     ) -> nn.Module:
         config = Qwen3_5TextConfig.from_configs(hf_config, neuron_config)
         # ``quantization_config`` lives on the multimodal wrapper config and

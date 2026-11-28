@@ -22,8 +22,8 @@ def main():
     args = parser.parse_args()
 
     # If downloading checkpoint from HF (default behavior), consider setting the download_dir param below
-    # to download the checkpoint to SSD (this may speed up the download). On trn2 cluster, you can set
-    # download_dir="/kaena/hf/"
+    # to download the checkpoint to SSD (this may speed up the download). For example, set
+    # download_dir="/path/to/local/ssd"
     llm = LLM(
         enable_prefix_caching=False,
         model=args.model_checkpoint,

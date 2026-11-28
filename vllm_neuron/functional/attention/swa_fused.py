@@ -51,6 +51,7 @@ _FP8_MAX_E5M2 = 240.0
 _wrapped_swa_fused_cte = None
 try:
     import nki
+    import nki.language as nl
 
     from nkilib.experimental.attention.swa_fused_cte import swa_fused_cte
 
@@ -264,8 +265,9 @@ def swa_fused_attention(
       prior_tokens  : [1, 1] int32 runtime valid-prior length
       qkv_bias      : [1, (num_q_heads + 2*num_kv_heads) * d_head]
       op_bias       : [1, H]
-      k_scale/v_scale: [1, 1] fp32 per-tensor dequant scale; required iff the
-                       cache is FP8 (packed), else None.
+      k_scale/v_scale: [1, 1] fp32 per-tensor dequant scale (broadcast to the
+                       kernel's [128, 1] per-partition layout internally);
+                       required iff the cache is FP8 (packed), else None.
 
     Constraints (from swa_fused_cte):
       - ``sliding_window <= block_size``.
@@ -300,6 +302,18 @@ def swa_fused_attention(
             k_scale=k_scale,
             v_scale=v_scale,
         )
+
+    # Packed-FP8 swa_fused_cte loads the KV quant scales with a fixed
+    # ``dma_copy(src=k_scale[0:pmax, 0:1])`` (swa_fused_cte.py), so the scale
+    # must be HBM shape ``[pmax, 1]`` (per-partition, broadcast) — a scalar
+    # ``[1, 1]`` triggers an out-of-bounds on dim 0. Broadcast the per-tensor
+    # scalar the caller passes to ``[pmax, 1]`` (same convention as qkv_cte;
+    # kernel versions that read only ``[0:1, 0:1]`` accept this shape too).
+    _PMAX = nl.tile_size.pmax
+    if k_scale is not None and k_scale.shape[0] != _PMAX:
+        k_scale = k_scale.reshape(1, 1).expand(_PMAX, 1).contiguous()
+    if v_scale is not None and v_scale.shape[0] != _PMAX:
+        v_scale = v_scale.reshape(1, 1).expand(_PMAX, 1).contiguous()
 
     # NKI kernel uses LNC=2 sharding (head-parallel across two cores).
     return _wrapped_swa_fused_cte[2](

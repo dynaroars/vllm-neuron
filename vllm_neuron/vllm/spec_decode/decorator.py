@@ -73,6 +73,10 @@ def async_speculative_decoding(cls: type) -> type:
     """
     original_forward = cls.forward
 
+    # Record the owner now. The code below replaces cls.forward, which hides
+    # whether this class owned forward or inherited it from a base class.
+    cls_owns_forward = cls.__dict__.get("forward") is original_forward
+
     @functools.wraps(original_forward)
     def forward(
         self,
@@ -128,6 +132,22 @@ def async_speculative_decoding(cls: type) -> type:
             else (result, last_accepted)
         )
 
+    # functools.wraps copies __module__ from the model. A precompile package
+    # then restores the graph aliases into that module, not this one. The warm
+    # start fails with a NameError. Point __module__ back at this module.
+    forward.__module__ = __name__
+
     cls.forward = forward
     cls._async_spec_decoded = True
+
+    # cls.forward now points at the wrapper, so the guard pickler can't reach the
+    # closed-over original_forward by qualname (it saves a sentinel, breaking warm
+    # restore). Expose it under its own name; skip the rename for an inherited
+    # forward, which a base shares across subclasses.
+    cls._original_forward = original_forward
+    # Applied only to leaf model classes that own forward; no decorated class
+    # subclasses another, so this renames the owner's original exactly once.
+    if cls_owns_forward:
+        original_forward.__qualname__ = f"{cls.__qualname__}._original_forward"
+
     return cls

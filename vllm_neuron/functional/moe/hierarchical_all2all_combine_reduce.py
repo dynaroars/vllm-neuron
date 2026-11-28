@@ -23,7 +23,7 @@ _SUPPORTED_INPUT_DTYPES = [nl.bfloat16, nl.float16]
 def hierarchical_all2all_combine_reduce(
     input: torch.Tensor,
     T_max: int,
-    token_base_index: int,
+    token_base_index: torch.Tensor,
     token_group_stride: int = 1,
     token_group_size: int = 1,
 ):
@@ -45,7 +45,10 @@ def hierarchical_all2all_combine_reduce(
         input: [N, H+2] bf16. Each row is [hidden | packed int32 token id]; padding
             rows carry token id -1.
         T_max: Max number of distinct token ids this rank can own (> 1).
-        token_base_index: First (smallest) token id this rank owns, 1-indexed.
+        token_base_index: [1] int32 runtime tensor — the first (smallest) token
+            id this rank owns, 1-indexed. Passed as a tensor (read from the
+            stamped rank_in_group_tensor) so the traced graph is identical across
+            ranks (SPMD).
         token_group_stride: Per-group stride; group-start distance is group_stride * G.
         token_group_size: Number of contiguous ids per group (G).
 
@@ -87,7 +90,11 @@ def _can_use_kernel():
 
 
 def _torch_impl(
-    input, T_max, token_base_index, token_group_stride=1, token_group_size=1
+    input,
+    T_max,
+    token_base_index: torch.Tensor,
+    token_group_stride=1,
+    token_group_size=1,
 ):
     """Torch impl of hierarchical_all2all_combine_reduce (CPU reference).
 
@@ -109,11 +116,9 @@ def _torch_impl(
         match = indices == tok_id
         if bool(match.any()):
             out[row, :H] = input[match, :H].sum(dim=0)
-            out[row, -2:] = (
-                torch.tensor([tok_id], dtype=torch.int32)
-                .view(input.dtype)
-                .to(input.device)
-            )
+            out[row, -2:] = torch.tensor(
+                [tok_id], dtype=torch.int32, device=input.device
+            ).view(input.dtype)
             row += 1
     return out
 
@@ -122,7 +127,7 @@ def _torch_impl(
 def _hierarchical_all2all_combine_reduce_nki(
     input: nl.NkiTensor,
     T_max: int,
-    token_base_index: int = 1,
+    token_base_index: nl.NkiTensor,
     token_group_stride: int = 1,
     token_group_size: int = 1,
 ):

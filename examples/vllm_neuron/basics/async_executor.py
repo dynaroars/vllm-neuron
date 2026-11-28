@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 
 import vllm_neuron as vllm_neuron  # noqa: F401
+from vllm_neuron import envs
 from vllm_neuron.executor import MPExecutor
 from vllm_neuron.nn import ColumnParallelLinear as CPL
 from vllm_neuron.nn import RowParallelLinear as RPL
@@ -28,7 +29,7 @@ def model_load(checkpoint_path: str):
     checkpoint = torch.load(checkpoint_path)
     model.load_state_dict(checkpoint)
     model.to("neuron:0")
-    model = torch.compile(model, backend="neuron")
+    model = torch.compile(model, backend=envs.get_compile_backend_name())
     return model
 
 

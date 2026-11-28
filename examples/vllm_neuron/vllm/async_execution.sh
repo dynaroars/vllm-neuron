@@ -5,7 +5,7 @@ rm -rf ./async
 export NEURON_RT_INSPECT_OUTPUT_DIR=./async
 export CUDA_VISIBLE_DEVICES=""
 
-MODEL_PATH="/shared/models/llama-3-8b"
+MODEL_PATH="meta-llama/Llama-3.1-8B-Instruct"
 
 timestamp=$(date '+%Y%m%d_%H%M%S')
 

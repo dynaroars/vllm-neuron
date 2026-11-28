@@ -13,7 +13,8 @@ from nkilib.core.utils.kernel_helpers import (
 )
 
 import torch
-import torch.distributed as dist
+
+from vllm.distributed.parallel_state import get_world_group
 
 from torch_neuronx.nki_hop import wrap_nki
 from vllm_neuron.utils.neuron_utils import can_run_kernel
@@ -56,7 +57,11 @@ def topk_reduce(
         is_sequence_parallel (bool): If True, token indices are expected to represent
             global token indices. Using local token indices with is_sequence_parallel=True,
             or using global token indices with is_sequence_parallel=False, will result in
-            out of bounds at runtime. Defaults to False.
+            out of bounds at runtime. In SP mode the per-rank token-id offset
+            (rank * T) is derived from the on-device
+            ``get_world_group().rank_in_group_tensor`` (stamped by
+            ``stamp_spmd_rank_tensors``) so the traced graph is identical across
+            ranks (SPMD). Defaults to False.
 
     Returns:
         torch.Tensor: [T, H] bf16/fp16. out[t] = sum of all rows with index
@@ -77,7 +82,20 @@ def topk_reduce(
         >>> out = topk_reduce(input, T=8, is_sequence_parallel=True)  # shape [8, 4]
     """
     _validate_inputs(input, T, K)
-    token_base_index = dist.get_rank() * T + 1 if is_sequence_parallel else 1
+    # SPMD: in SP mode the per-rank base id (rank * T + 1) is a runtime tensor
+    # read from the stamped ``get_world_group().rank_in_group_tensor``, so the
+    # traced graph is identical across ranks (one shared NEFF) — the kernel loads
+    # it into SBUF and broadcast-adds it rather than baking ``dist.get_rank()``
+    # into ``nisa.iota``'s offset. Non-SP is the rank-invariant constant 1.
+    # In the non-SP branch the value is the rank-invariant constant 1.
+    # Use ones() rather than torch.tensor([1], ...) so RankConstantCheckPass
+    # (which flags any small-int singleton built via torch.tensor / torch.full)
+    # doesn't fire on this genuinely-shared constant under SPMD strict.
+    token_base_index = (
+        get_world_group().rank_in_group_tensor * T + 1
+        if is_sequence_parallel
+        else torch.ones(1, dtype=torch.int32, device=input.device)
+    )
 
     if _can_use_kernel(input):
         wrapped = wrap_nki(_topk_reduce_nki)
@@ -124,7 +142,7 @@ def _can_use_kernel(input: torch.Tensor) -> bool:
 
 
 def _cpu_topk_reduce(
-    input: torch.Tensor, T: int, token_base_index: int = 1
+    input: torch.Tensor, T: int, token_base_index: torch.Tensor
 ) -> torch.Tensor:
     """CPU-only reference implementation using scatter_add."""
 
@@ -147,7 +165,7 @@ def _topk_reduce_nki(
     input: nl.NkiTensor,
     T: int,
     K: int,  # TODO: deprecate K arg (retained for the public topk_reduce() signature).
-    token_base_index: int,
+    token_base_index: nl.NkiTensor,
     is_hierarchical: bool = False,
     token_group_stride: int = 1,
     token_group_size: int = 1,
@@ -212,7 +230,7 @@ def _topk_reduce_nki(
     output_shape = (T, H_concat) if is_hierarchical else (T, H)
     output_hbm = nl.ndarray(output_shape, input.dtype, buffer=nl.shared_hbm)
 
-    # Load the packed token index per P-tile once, hoisted above the T-loop
+    # Load the packed token id per P-tile once, hoisted above the T-loop.
     index_sb_list = []
     for p in range(num_p_tiles):
         p_slice = nl.ds(p * P_TILE, P_TILE)
@@ -232,11 +250,16 @@ def _topk_reduce_nki(
     # Group-start distance: successive id groups are group_stride*G apart.
     group_dist = token_group_stride * token_group_size
 
+    # Load the base token id, broadcast across partitions for the per-tile offset add.
+    token_base_index_sb = nl.ndarray((P_TILE, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(
+        token_base_index_sb,
+        token_base_index.reshape((1, 1)).broadcast(dim=0, size=P_TILE),
+    )
+
     for t_tile_idx in range(num_t_tiles):
         t_offset = t_tile_idx * _T_TILE_MAX
         tile_T = min(_T_TILE_MAX, T - t_offset)
-        # First token id of this T-tile (tiles are group-aligned since G divides _T_TILE_MAX).
-        t_base = token_base_index + (t_offset // token_group_size) * group_dist
         t_slice = nl.ds(t_offset, tile_T)
 
         # Search ids for this T-tile, replicated across partitions; built once (independent of p) and reused below.
@@ -246,13 +269,32 @@ def _topk_reduce_nki(
             nisa.iota(
                 search_iota,
                 [[group_dist, tile_T // token_group_size], [1, token_group_size]],
-                offset=t_base,
+                offset=0,
             )
         else:
             # base=1,stride=4 -> [1, 5, 9, 13, ...]
             nisa.iota(
-                search_iota, [[token_group_stride, tile_T], [1, 1]], offset=t_base
+                search_iota,
+                [[token_group_stride, tile_T], [1, 1]],
+                offset=0,
             )
+
+        # Shift the zero-based iota by this tile's base id (base + tile's group offset).
+        tile_token_base_index = nl.ndarray(
+            (P_TILE, 1), dtype=nl.float32, buffer=nl.sbuf
+        )
+        nisa.tensor_scalar(
+            data=token_base_index_sb,
+            op0=nl.add,
+            operand0=(t_offset // token_group_size) * group_dist,
+            dst=tile_token_base_index,
+        )
+        nisa.tensor_scalar(
+            data=search_iota,
+            op0=nl.add,
+            operand0=tile_token_base_index,
+            dst=search_iota,
+        )
 
         # Build this T-tile's one-hot reduce matrix per P-tile.
         ones_sb_list = []

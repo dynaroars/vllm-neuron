@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import os
+import shlex
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +59,26 @@ def native_compile_options(
         "model_name": model_name,
         "use_tensorizer_backend": bool(use_tensorizer),
     }
+
+
+@contextmanager
+def scoped_compiler_args(args: list[str] | None):
+    """Apply graph-local flags through the TorchNeuron compiler environment."""
+    if args is None:
+        yield
+        return
+
+    saved_flags = os.environ.get("NEURON_CC_FLAGS")
+    os.environ["NEURON_CC_FLAGS"] = " ".join(
+        flag_set for flag_set in (saved_flags, shlex.join(args)) if flag_set
+    )
+    try:
+        yield
+    finally:
+        if saved_flags is None:
+            os.environ.pop("NEURON_CC_FLAGS", None)
+        else:
+            os.environ["NEURON_CC_FLAGS"] = saved_flags
 
 
 def require_native_capabilities() -> Any:

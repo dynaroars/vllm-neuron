@@ -83,6 +83,24 @@ def get_or_compute_goldens(
     try:
         data = compute_fn()
     except Exception as e:
+        # A golden that cannot be recomputed is torch-version-independent by
+        # definition: its content is fixed (a precomputed upload), so the
+        # torch component of the cache key can only orphan it, never protect
+        # against a stale-input comparison. Before surfacing the compute
+        # failure, retry the lookup under the version-exempt key — the layout
+        # existing uploads live under. Computable goldens never reach this
+        # path (their compute_fn succeeds) and keep strict version keying.
+        if not key_config.get("torch_independent"):
+            legacy_key = {**key_config, "torch_independent": True}
+            legacy = _load_from_disk_or_s3(legacy_key, metadata, resolved_cache_s3_uri)
+            if legacy is not None:
+                logger.warning(
+                    "[GoldenCache] Compute unavailable (%s); using the "
+                    "version-exempt precomputed golden %s",
+                    e,
+                    _build_dirname(legacy_key),
+                )
+                return legacy
         logger.error("[GoldenCache] Compute failed: %s", e)
         raise
     logger.info("[GoldenCache] Computed in %.2fs", time.time() - t0)
@@ -99,6 +117,24 @@ def get_or_compute_goldens(
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+
+def _load_from_disk_or_s3(
+    key_config: dict, metadata: Optional[dict], cache_s3_uri: str
+) -> Any:
+    """Plain 2-tier lookup (disk, then S3 with disk backfill); None on miss."""
+    data = _load_from_disk(key_config)
+    if data is not None:
+        return data
+    try:
+        data = _load_from_s3(key_config, cache_s3_uri)
+    except Exception as e:
+        logger.warning("[GoldenCache] S3 download failed: %s", e)
+        return None
+    if data is not None:
+        _atomic_save_pt(_golden_pt_path(key_config), data)
+        _save_metadata(key_config, metadata)
+    return data
 
 
 def _get_cache_dir() -> Path:
@@ -122,7 +158,28 @@ def _build_dirname(key_config: dict) -> str:
 
     Uses a short legible prefix from simple string/numeric values for
     debuggability, with the full sha256 hash for uniqueness.
+
+    The base torch version is folded into the key here (the single point
+    every disk path and S3 key derives from): goldens are a function of the
+    torch version, not just the test config — inputs are generated with
+    torch.manual_seed + torch.randn, and torch does not guarantee RNG-stream
+    stability across releases. A torch upgrade therefore invalidates every
+    cached golden instead of silently comparing device outputs against
+    references computed from different inputs. The '+cpu'/'+cuXXX' local
+    suffix is stripped: CPU-side RNG and reference math are build-variant
+    independent.
+
+    Exemption: a key_config entry ``"torch_independent": True`` opts the
+    golden out of torch-version keying and is itself removed from the key.
+    For goldens whose payload is fully self-contained — GPU-precomputed
+    uploads that store their own input tensors alongside the expected
+    outputs and have no runtime RNG in the test — the torch version cannot
+    affect validity, and the exempted key stays byte-identical to the
+    pre-versioning key so existing uploaded assets keep resolving.
     """
+    key_config = dict(key_config)
+    if not key_config.pop("torch_independent", False):
+        key_config["torch"] = torch.__version__.split("+")[0]
     legible_parts = []
     for k, v in sorted(key_config.items()):
         v_str = str(v)

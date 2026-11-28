@@ -33,7 +33,7 @@ Public API organized by domain:
 **Encoder cache analysis** (``vllm_neuron.accuracy.encoder_cache_analysis``):
     Extract and compare vision encoder outputs between HF and vLLM.
 
-    - :func:`extract_vllm_encoder_cache` — extract vision encoder cache from vLLM
+    - :func:`extract_vllm_encoder_cache` — extract the encoder cache from vLLM
     - :func:`compare_encoder_caches` — compare encoder outputs by mm_hash
     - :func:`compare_encoder_caches_by_index` — compare encoder outputs by order
 

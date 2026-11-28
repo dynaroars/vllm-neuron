@@ -8,7 +8,6 @@ from nki.isa import dge_mode
 from nkilib.core.utils.kernel_assert import kernel_assert
 
 import torch
-import torch.distributed as dist
 
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
@@ -82,7 +81,7 @@ def build_all2all_dispatch_metadata(
     current_node = None
     if num_experts_per_node is not None:
         ranks_per_node = get_world_group().world_size // get_node_count()
-        current_node = dist.get_rank() // ranks_per_node
+        current_node = get_world_group().rank_in_group_tensor // ranks_per_node
 
     if _can_use_kernel(expert_index, recv_displs, num_experts_per_node):
         wrapped = wrap_nki(_build_all2all_dispatch_metadata_one_token_nki)
@@ -154,7 +153,7 @@ def _torch_impl(
     replica_group_size: int,
     recv_displs: torch.Tensor = None,
     num_experts_per_node: int = None,
-    current_node: int = None,
+    current_node: torch.Tensor = None,
 ) -> torch.Tensor:
     """PyTorch implementation of build_all2all_dispatch_metadata."""
 

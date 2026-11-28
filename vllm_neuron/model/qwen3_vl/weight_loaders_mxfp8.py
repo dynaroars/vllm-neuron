@@ -34,7 +34,6 @@ import math
 import torch
 
 from vllm_neuron.functional.mlp import _PMAX, _Q_WIDTH, _TILE_SIZE
-from vllm_neuron.model.qwen3_vl.weight_pack_mxfp8 import x4_pack_fp8
 from vllm_neuron.utils.weight_loader import SafetensorsWeightLoader, pad_to_shape
 
 # ``build_per_head_block_table`` is the shared GQA decode helper; it now lives in
@@ -88,6 +87,42 @@ _FP8_DTYPE = torch.float8_e4m3fn
 # elements -> 512 / 32 = 16. (This is the leading "16" of the MX CTE scale layout, e.g.
 # gen_mlp_mxfp_weights' [16, H/512, I] base.)
 _SCALES_PER_TILE = _TILE_SIZE // MX_GROUP_SIZE  # 16
+
+
+def x4_pack_fp8(w: torch.Tensor, *, contraction_axis: int) -> torch.Tensor:
+    """Pack 4 consecutive fp8 bytes along ``contraction_axis`` into one uint32.
+
+    Output shape has ``shape[contraction_axis] // 4``; output dtype is
+    ``torch.uint32``. The pack is a bit-level reinterpret (no float math), so
+    the inverse round-trip with ``unpack_float8_e4m3fn_x4`` is bit-exact.
+    Copied from the former shared STATIC_MX weight-pack module (removed) so
+    this loader is self-contained; the qwen3 (dense) copy must stay in sync.
+    """
+    assert w.dtype == torch.float8_e4m3fn, (
+        f"x4_pack_fp8 expects torch.float8_e4m3fn, got {w.dtype}"
+    )
+    contraction_axis = contraction_axis % w.ndim
+    n = w.shape[contraction_axis]
+    assert n % 4 == 0, (
+        f"x4_pack_fp8 requires shape[{contraction_axis}]={n} divisible by 4"
+    )
+    # Move contraction axis to the last position, make contiguous, then view as
+    # uint8 -> uint32. The little-endian view is what nl.float8_e4m3fn_x4
+    # expects (byte 0 -> low 8 bits, byte 3 -> high 8 bits); see
+    # nkilib/core/utils/mx_torch_common.py::unpack_float8_e4m3fn_x4 for the
+    # canonical reverse transform.
+    moved = w.movedim(contraction_axis, -1).contiguous()
+    bytes_view = moved.view(torch.uint8)
+    new_last = n // 4
+    packed = bytes_view.reshape(*moved.shape[:-1], new_last, 4)
+    # int64 intermediate: older torch lacks a uint32 lshift kernel; fits in 32 bits.
+    packed_i64 = (
+        packed[..., 0].to(torch.int64)
+        | (packed[..., 1].to(torch.int64) << 8)
+        | (packed[..., 2].to(torch.int64) << 16)
+        | (packed[..., 3].to(torch.int64) << 24)
+    )
+    return packed_i64.to(torch.uint32).movedim(-1, contraction_axis).contiguous()
 
 
 def e8m0_to_scale(scale_u8: torch.Tensor) -> torch.Tensor:

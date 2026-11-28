@@ -27,6 +27,12 @@ class LlamaConfig:
     norm_before_fc: bool = False
     hidden_size: int = 2048
     unpadded_hidden_size: int | None = None
+    # Layout of the target's padded hidden dimension, for an Eagle3 draft that
+    # consumes target hidden states. 1 means the padding sits at the tail; a
+    # larger value means the target deinterleaves the padded axis by that many
+    # groups (MXFP4 GPT-OSS uses 4). The proposer sets this from the target
+    # model. See ``to_target_hidden_layout`` in ``eagle3_model.py``.
+    target_hidden_pad_groups: int = 1
     intermediate_size: int = 8192
     num_hidden_layers: int = 16
     num_attention_heads: int = 32
@@ -42,6 +48,10 @@ class LlamaConfig:
 
     # Framework config
     neuron_config: NeuronConfig | None = None
+
+    # Set on a draft config so its MLP reads the draft MLP groups, not the
+    # target's.
+    use_draft_mlp_groups: bool = False
 
     # Quantization spec parsed from the HuggingFace ``quantization_config``
     # (populated by :meth:`from_configs`). ``None`` means "not quantized".
@@ -72,6 +82,19 @@ class LlamaConfig:
 
         field_names = {f.name for f in cls.__dataclass_fields__.values()}
         filtered_dict = {k: v for k, v in config_dict.items() if k in field_names}
+
+        # For raw-dict configs, fold top-level rope_theta/rope_scaling into
+        # rope_parameters (they'd otherwise be dropped). No-op on the normal
+        # AutoConfig path, where transformers has already folded them.
+        if "rope_parameters" not in filtered_dict:
+            rope_scaling = config_dict.get("rope_scaling")
+            rope_theta = config_dict.get("rope_theta")
+            if rope_scaling or rope_theta is not None:
+                rope_parameters = dict(rope_scaling) if rope_scaling else {}
+                if rope_theta is not None:
+                    rope_parameters.setdefault("rope_theta", rope_theta)
+                rope_parameters.setdefault("rope_type", "default")
+                filtered_dict["rope_parameters"] = rope_parameters
 
         # Handle RedHat Eagle3 nested config: model params are inside
         # transformer_layer_config, with draft_vocab_size at the top level

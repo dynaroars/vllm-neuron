@@ -126,6 +126,9 @@ class NeuronConfig:
     embedding_dp_size: int = 1  # Shard Embedding across TP * this many DP ranks
     lm_head_dp_size: int = 1  # Shard LM Head across TP * this many DP ranks
     mlp_dp_size: int = 1  # Shard dense MLP across TP * this many DP ranks
+    # Shard the Eagle3 draft MLP across TP * this many DP ranks. None inherits
+    # mlp_dp_size.
+    draft_mlp_dp_size: int | None = None
     on_device_sampling_config: OnDeviceSamplingConfig | None = field(
         default_factory=OnDeviceSamplingConfig
     )
@@ -164,8 +167,17 @@ class NeuronConfig:
     # KV cache dtype is float8_e4m3fn), K is stored as
     # [num_blocks, kv_heads, block_size // 2, head_size, 2] so the attention
     # kernels can bf16-reinterpret + DMA-transpose the K load. Only models wired
-    # for the packed layout (currently GPT-OSS and Llama3, incl. Eagle3) support
-    # it; left off by default so other models keep the standard 4-D FP8 cache.
+    # for the packed layout (currently GPT-OSS and Llama3 incl. Eagle3)
+    # support it; left off by default so other models keep
+    # the standard 4-D FP8 cache.
+    #
+    # Packed-KV caveat: the QK-swap decode kernel path (packed K,
+    # block-KV, long context) has a vector-DGE out-of-bounds defect that
+    # swap-on/off testing has not fully cleared. Root cause is unresolved in
+    # the shared attention_tkg kernel as of this writing.
+    # vllm_neuron/envs.py forces NKILIB_EXPERIMENTAL_ATTN_TKG_NO_SWAP on
+    # unconditionally at import time, so fp8_packed_kv is safe to enable
+    # here; no separate flag needed.
     fp8_packed_kv: bool = False
     # Explicit decoder-layer partition across pipeline stages: one positive
     # count per stage, summing to the model's decoder-layer count. Left None
@@ -175,6 +187,24 @@ class NeuronConfig:
     # ``vllm_neuron.parallel.pipeline.partition_layers`` for the exact rules
     # and docs/design/vllm/pipeline-parallelism.md for how to choose counts.
     pipeline_layer_counts: list[int] | None = None
+    # Maximum number of jump forward tokens to accept per request during a single iteration.
+    # Only impacts flow execution when structured outputs is enabled. Defaults to 0
+    # (disabled) so existing SO servers do not silently opt into JF decoding on upgrade;
+    # set max_jump_forward_tokens > 0 to enable.
+    max_jump_forward_tokens: int = 0
+    # GPT-OSS decode giga-kernel. Derived by the factory heuristic
+    # (should_use_gk_decode) in platform check_and_update_config, not customer-set.
+    gk_decode: bool = False
+    # The pool serves decode only, so a model can skip its prefill-only weights.
+    # Derived from kv_role in platform check_and_update_config, not customer-set.
+    # True only for kv_role="kv_consumer". A kv_both pool serves prefill too.
+    decode_only_weights: bool = False
+    # All-to-all hop sizes for the GPT-OSS chunked decode tail. The gate supports
+    # only (8, 16). Keep (128,) parseable for older configurations; the gate uses
+    # the Torch fallback for unsupported values.
+    gpt_oss_tail_hops: tuple[int, ...] = (8, 16)
+    # Decode SP: all-reduce -> reduce-scatter + all-gather on token shards; Qwen3-32B MXFP8, tokens % TP == 0 only.
+    enable_decode_sequence_parallel: bool = False
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "NeuronConfig":
@@ -234,6 +264,7 @@ class NeuronConfig:
             embedding_dp_size=config_dict.get("embedding_dp_size", 1),
             lm_head_dp_size=config_dict.get("lm_head_dp_size", 1),
             mlp_dp_size=config_dict.get("mlp_dp_size", 1),
+            draft_mlp_dp_size=config_dict.get("draft_mlp_dp_size"),
             on_device_sampling_config=on_device_sampling_config,
             max_logprobs=config_dict.get("max_logprobs", 0),
             tensor_capture=tensor_capture,
@@ -253,6 +284,14 @@ class NeuronConfig:
             ),
             fp8_packed_kv=config_dict.get("fp8_packed_kv", False),
             pipeline_layer_counts=config_dict.get("pipeline_layer_counts"),
+            max_jump_forward_tokens=config_dict.get("max_jump_forward_tokens", 0),
+            gk_decode=config_dict.get("gk_decode", False),
+            decode_only_weights=config_dict.get("decode_only_weights", False),
+            # JSON and YAML give a list, and the kernel wants a tuple.
+            gpt_oss_tail_hops=tuple(config_dict.get("gpt_oss_tail_hops", (8, 16))),
+            enable_decode_sequence_parallel=config_dict.get(
+                "enable_decode_sequence_parallel", False
+            ),
         )
 
     def __post_init__(self):
@@ -276,6 +315,13 @@ class NeuronConfig:
         if not isinstance(self.mlp_dp_size, int) or self.mlp_dp_size < 1:
             raise ValueError(
                 f"mlp_dp_size must be a positive integer, got {self.mlp_dp_size}"
+            )
+        if self.draft_mlp_dp_size is None:
+            self.draft_mlp_dp_size = self.mlp_dp_size
+        if not isinstance(self.draft_mlp_dp_size, int) or self.draft_mlp_dp_size < 1:
+            raise ValueError(
+                "draft_mlp_dp_size must be a positive integer, "
+                f"got {self.draft_mlp_dp_size}"
             )
         if not isinstance(self.enable_structured_outputs, bool):
             raise ValueError(
@@ -304,31 +350,63 @@ class NeuronConfig:
                         "positive integer. Every stage must own at least one "
                         "layer; empty stages are rejected."
                     )
+        if not isinstance(self.enable_decode_sequence_parallel, bool):
+            raise ValueError(
+                "enable_decode_sequence_parallel must be a boolean, "
+                f"got {self.enable_decode_sequence_parallel}"
+            )
+        if (
+            not isinstance(self.max_jump_forward_tokens, int)
+            or self.max_jump_forward_tokens < 0
+        ):
+            raise ValueError(
+                "max_jump_forward_tokens must be a valid int, "
+                f"got {self.max_jump_forward_tokens}"
+            )
+        if not self.enable_structured_outputs:
+            self.max_jump_forward_tokens = 0
+        self.gpt_oss_tail_hops = tuple(self.gpt_oss_tail_hops)
+        if not self.gpt_oss_tail_hops or any(
+            not isinstance(h, int) or h < 1 for h in self.gpt_oss_tail_hops
+        ):
+            raise ValueError(
+                "gpt_oss_tail_hops must be a non-empty sequence of positive integers, "
+                f"got {self.gpt_oss_tail_hops}. Give the hop sizes of the all-to-all, "
+                "for example (8, 16). The sizes must multiply to the lm_head TP group size."
+            )
 
 
 @dataclass
-class VisionNeuronConfig:
-    """Neuron-specific configuration for vision encoders.
+class EncoderNeuronConfig:
+    """Neuron-specific configuration for one encoder.
+
+    This config holds the fields and the logic that every encoder shares:
+    token bucketing, chunked-attention block size, TP/DP degrees, the
+    on-device encoder cache, and the EPD construction-role flags. One config
+    class serves every encoder modality. It matches the single ``NeuronConfig``
+    for every decoder.
 
     Args:
-        num_vision_tokens_buckets: Bucket sizes for vision token sequences.
-            Each bucket defines a compiled graph for that token count.
-        vision_attention_block_size: Block size for chunked vision attention.
-            Vision sequences are split into blocks of this size for attention.
-        tp_size: Tensor parallelism degree for the vision encoder.
+        num_encoder_input_buckets: Bucket sizes for the encoder input. Each
+            bucket defines one compiled graph. The model sets the unit: a
+            vision encoder counts pre-merge tokens, and an audio encoder
+            counts blocks.
+        encoder_attention_block_size: Block size for chunked encoder attention.
+            The encoder sequence splits into blocks of this size for attention.
+        tp_size: Tensor parallelism degree for the encoder.
             Default 1. When > 1, encoder weights are sharded across tp_size ranks.
-        dp_size: Data parallelism degree for the vision encoder.
-            Default 1. When > 1, vision blocks are scattered across dp_size ranks.
+        dp_size: Data parallelism degree for the encoder.
+            Default 1. When > 1, encoder blocks are scattered across dp_size ranks.
             Must satisfy tp_size * dp_size == world_size after resolution.
-        max_vision_seq_len: Optional cap on the auto-generated max bucket
+        max_encoder_seq_len: Optional cap on the auto-generated max bucket
             size. Limits compilation to only the bucket range the workload
-            needs. Ignored when num_vision_tokens_buckets is set explicitly.
-        mm_encoder_only: Build vision-only (skip the language model) — the Vision
-            Encoder (VE) pool. Sourced from upstream ``--mm-encoder-only``; set by
-            the model runner, not parsed from the vision config dict.
-        mm_language_model_only: Build language-only (skip the vision tower) — the
-            Prefill/Decode (PD) pool. Upstream has no equivalent because its
-            disaggregated-encoder consumer loads the full model (vision tower
+            needs. Ignored when num_encoder_input_buckets is set explicitly.
+        mm_encoder_only: Build encoder-only (skip the language model) — the
+            encoder-only (E) pool. Sourced from upstream ``--mm-encoder-only``; set
+            by the model runner, not parsed from the encoder config dict.
+        mm_language_model_only: Build language-only (skip the encoder tower) —
+            the Prefill/Decode (PD) pool. Upstream has no equivalent because its
+            disaggregated-encoder consumer loads the full model (encoder tower
             built but unused), so this is a plugin flag from ``additional_config``;
             set by the model runner. Mutually exclusive with ``mm_encoder_only``.
         encoder_cache_num_blocks: Override for on-device encoder cache block
@@ -337,30 +415,36 @@ class VisionNeuronConfig:
             increase capacity beyond the scheduler budget, e.g. to compensate
             for per-block padding waste or hold-time backlog under high
             concurrency.
+            On an encoder-cache producer this count also sets the scheduler's
+            encoder-cache budget, so the scheduler retains exactly the items the
+            buffer holds. See
+            ``NeuronPlatform._resolve_ec_producer_encoder_cache_size``.
+            An encoder engine holds each item until a remote consumer pulls it.
+            The scheduler's default budget cannot express that hold.
             TODO: The scheduler's EncoderCacheManager sizes and evicts based
             on token counts, unaware of block-level padding waste. This
             mismatch means the scheduler may cache more items than the block
             allocator can hold (each item uses a full block regardless of
             token count). A proper fix requires integrating block layout
             awareness into the scheduler's EncoderCacheManager. Until then,
-            set this field explicitly for workloads with many small images.
+            set this field explicitly for workloads with many small items.
         encoder_cache_min_hold_time_ms: Minimum time (ms) a cache block stays
             allocated after write before it can be freed. Prevents premature
             reuse when a remote reader (DE/RDMA) hasn't finished pulling the
             data. None = auto (0 for monolithic, 100ms for EPD).
     """
 
-    num_vision_tokens_buckets: list[int] | None = None
-    vision_attention_block_size: int = 2048
+    num_encoder_input_buckets: list[int] | None = None
+    encoder_attention_block_size: int = 2048
     tp_size: int = 1
     dp_size: int = 1
-    # Default: vision_attention_block_size (compile only the minimum
+    # Default: encoder_attention_block_size (compile only the minimum
     # single-block graph). Resolved in __post_init__.
-    max_vision_seq_len: int | None = None
+    max_encoder_seq_len: int | None = None
 
     # Encoder cache block configs
     # When the cache can only hold one request's embedding, as long as the hold time
-    # is less than prefill latency we should not observe any stall in VE.
+    # is less than prefill latency we should not observe any stall in the encoder.
     # When the cache is big enough to hold multiple requests' embeddings,
     # we should not observe stall as well.
     encoder_cache_num_blocks: int | None = None
@@ -371,10 +455,10 @@ class VisionNeuronConfig:
     mm_language_model_only: bool = False
 
     # Derived fields — set by resolve_tp_dp
-    num_total_vision_attention_blocks: list[int] | None = None
+    num_total_encoder_attention_blocks: list[int] | None = None
 
     def resolve_tp_dp(self, world_size: int) -> tuple[int, int]:
-        """Resolve vision TP and DP sizes, inferring whichever is at default.
+        """Resolve encoder TP and DP sizes, inferring whichever is at default.
 
         Resolution rules:
           - Both at default (1) → tp_size=1, dp_size=world_size
@@ -383,14 +467,14 @@ class VisionNeuronConfig:
           - Both set (neither is 1) → validate tp_size * dp_size == world_size
 
         After resolution, self.tp_size and self.dp_size hold concrete values
-        and num_total_vision_attention_blocks is recomputed with dp-aligned
+        and num_total_encoder_attention_blocks is recomputed with dp-aligned
         padding.
 
         Args:
             world_size: Total number of ranks.
 
         Returns:
-            (vision_tp_size, vision_dp_size) tuple.
+            (tp_size, dp_size) tuple.
 
         Raises:
             ValueError: If constraints are violated.
@@ -404,20 +488,20 @@ class VisionNeuronConfig:
             if world_size % tp != 0:
                 raise ValueError(
                     f"world_size ({world_size}) must be divisible by "
-                    f"vision tp_size ({tp})"
+                    f"encoder tp_size ({tp})"
                 )
             dp = world_size // tp
         elif dp > 1 and tp == 1:
             if world_size % dp != 0:
                 raise ValueError(
                     f"world_size ({world_size}) must be divisible by "
-                    f"vision dp_size ({dp})"
+                    f"encoder dp_size ({dp})"
                 )
             tp = world_size // dp
         else:
             if tp * dp != world_size:
                 raise ValueError(
-                    f"vision tp_size ({tp}) * dp_size ({dp}) = "
+                    f"encoder tp_size ({tp}) * dp_size ({dp}) = "
                     f"{tp * dp} must equal world_size ({world_size})"
                 )
 
@@ -425,60 +509,60 @@ class VisionNeuronConfig:
         self.dp_size = dp
 
         # Recompute block counts with dp-aligned padding
-        if self.num_vision_tokens_buckets is not None:
-            self.num_total_vision_attention_blocks = [
-                math.ceil(math.ceil(bucket / self.vision_attention_block_size) / dp)
+        if self.num_encoder_input_buckets is not None:
+            self.num_total_encoder_attention_blocks = [
+                math.ceil(math.ceil(bucket / self.encoder_attention_block_size) / dp)
                 * dp
-                for bucket in self.num_vision_tokens_buckets
+                for bucket in self.num_encoder_input_buckets
             ]
 
         return tp, dp
 
     def __post_init__(self):
         """Validate fields and derive initial block counts."""
-        if self.max_vision_seq_len is None:
-            self.max_vision_seq_len = self.vision_attention_block_size
+        if self.max_encoder_seq_len is None:
+            self.max_encoder_seq_len = self.encoder_attention_block_size
         if self.tp_size < 1:
             raise ValueError(
-                f"vision tp_size must be a positive integer, got {self.tp_size}"
+                f"encoder tp_size must be a positive integer, got {self.tp_size}"
             )
         if self.dp_size < 1:
             raise ValueError(
-                f"vision dp_size must be a positive integer, got {self.dp_size}"
+                f"encoder dp_size must be a positive integer, got {self.dp_size}"
             )
-        if self.max_vision_seq_len < 1:
+        if self.max_encoder_seq_len < 1:
             raise ValueError(
-                f"max_vision_seq_len must be a positive integer, got {self.max_vision_seq_len}"
+                f"max_encoder_seq_len must be a positive integer, got {self.max_encoder_seq_len}"
             )
-        if self.num_vision_tokens_buckets is not None:
-            self.num_total_vision_attention_blocks = [
-                math.ceil(bucket / self.vision_attention_block_size)
-                for bucket in self.num_vision_tokens_buckets
+        if self.num_encoder_input_buckets is not None:
+            self.num_total_encoder_attention_blocks = [
+                math.ceil(bucket / self.encoder_attention_block_size)
+                for bucket in self.num_encoder_input_buckets
             ]
             if self.dp_size > 1:
-                self.num_total_vision_attention_blocks = [
+                self.num_total_encoder_attention_blocks = [
                     math.ceil(nb / self.dp_size) * self.dp_size
-                    for nb in self.num_total_vision_attention_blocks
+                    for nb in self.num_total_encoder_attention_blocks
                 ]
 
     @classmethod
-    def from_dict(cls, config_dict: dict) -> "VisionNeuronConfig":
-        """Build VisionNeuronConfig from a dictionary.
+    def from_dict(cls, config_dict: dict) -> "EncoderNeuronConfig":
+        """Build an encoder neuron config from a dictionary.
 
         Args:
-            config_dict: Dictionary with vision neuron configuration options.
+            config_dict: Dictionary with encoder neuron configuration options.
 
         Returns:
-            VisionNeuronConfig instance with parsed values.
+            An instance of the called class with parsed values.
         """
         return cls(
-            num_vision_tokens_buckets=config_dict.get("num_vision_tokens_buckets"),
-            vision_attention_block_size=config_dict.get(
-                "vision_attention_block_size", 2048
+            num_encoder_input_buckets=config_dict.get("num_encoder_input_buckets"),
+            encoder_attention_block_size=config_dict.get(
+                "encoder_attention_block_size", 2048
             ),
             tp_size=config_dict.get("tp_size", 1),
             dp_size=config_dict.get("dp_size", 1),
-            max_vision_seq_len=config_dict.get("max_vision_seq_len"),
+            max_encoder_seq_len=config_dict.get("max_encoder_seq_len"),
             encoder_cache_num_blocks=config_dict.get("encoder_cache_num_blocks"),
             encoder_cache_min_hold_time_ms=config_dict.get(
                 "encoder_cache_min_hold_time_ms"
@@ -492,7 +576,7 @@ class VisionNeuronConfig:
         ``model_config.multimodal_config`` (``None`` for non-multimodal models);
         ``mm_language_model_only`` is a plugin field read from
         ``additional_config``. The two are mutually exclusive — a pool is either
-        vision-only (VE) or language-only (PD), not both.
+        encoder-only (E) or language-only (PD), not both.
         """
         self.mm_encoder_only = bool(
             multimodal_config is not None and multimodal_config.mm_encoder_only
@@ -503,12 +587,12 @@ class VisionNeuronConfig:
         if self.mm_encoder_only and self.mm_language_model_only:
             raise ValueError(
                 "mm_encoder_only and mm_language_model_only are mutually "
-                "exclusive: a pool is either vision-only (VE) or language-only "
+                "exclusive: a pool is either encoder-only (E) or language-only "
                 "(PD), not both."
             )
 
         # Resolve hold time now that EPD flags are known.
-        # Monolithic needs no guard (prefill reads immediately after VE writes
+        # Monolithic needs no guard (prefill reads immediately after the encoder writes
         # on same device). EPD needs 100ms for the remote reader (DE/RDMA) to
         # pull data before blocks are freed.
         if self.encoder_cache_min_hold_time_ms is None:

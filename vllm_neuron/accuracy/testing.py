@@ -335,6 +335,18 @@ def assert_close(
     return last_result
 
 
+def _floored_ratio(tgt: float, base: float, floor: float) -> float:
+    """Ratio of target error to reference error with a denominator floor.
+
+    With ``floor == 0.0`` this matches plain ratio semantics, including the
+    zero-denominator convention (0/0 -> 0.0, x/0 -> inf for x > 0).
+    """
+    eff_base = max(base, floor)
+    if eff_base > 0:
+        return tgt / eff_base
+    return 0.0 if tgt == 0 else float("inf")
+
+
 def assert_close_three_way(
     baseline: Union[torch.Tensor, list],
     expected: Union[torch.Tensor, list],
@@ -343,6 +355,8 @@ def assert_close_three_way(
     bc_threshold: float = 0.99,
     max_linf_ratio: float = 5.0,
     max_l2_ratio: float = 3.0,
+    base_linf_floor: float = 0.0,
+    base_l2_floor: float = 0.0,
     plot_on_failure: bool = False,
     output_dir: str = None,
 ) -> ThreeWayAssertResult:
@@ -358,6 +372,16 @@ def assert_close_three_way(
     Additionally, hard guards ensure no extreme element-wise deviations:
     - worst L-inf ratio must be < ``max_linf_ratio`` (default 5.0)
     - worst L2 ratio must be < ``max_l2_ratio`` (default 3.0)
+
+    The guard denominators (per-input reference errors) are sample statistics
+    of bf16 rounding and can be heavy-tailed: an input where the reference
+    happens to round nearly exactly yields a near-zero denominator, turning an
+    ordinary target error into an extreme ratio. ``base_linf_floor`` and
+    ``base_l2_floor`` clamp the per-input denominators from below (in the same
+    relative units as the errors: fraction of the baseline's abs-max / L2
+    norm) so the guards compare against a representative reference-error
+    scale instead of a lucky draw. A floor of 0.0 (default) preserves exact
+    ratio semantics.
 
     When ``plot_on_failure=True`` (default), automatically generates error
     distribution and QQ-plot diagnostics on failure.
@@ -389,8 +413,12 @@ def assert_close_three_way(
     for i, (b, e, a) in enumerate(zip(base_list, exp_list, act_list)):
         tag = f"{name}[{i}]" if len(base_list) > 1 else name
         r = compare_tensors_three_way(b, e, a, name=tag)
-        worst_linf_ratio = max(worst_linf_ratio, r.linf_ratio)
-        worst_l2_ratio = max(worst_l2_ratio, r.l2_ratio)
+        worst_linf_ratio = max(
+            worst_linf_ratio, _floored_ratio(r.tgt_linf, r.base_linf, base_linf_floor)
+        )
+        worst_l2_ratio = max(
+            worst_l2_ratio, _floored_ratio(r.tgt_l2, r.base_l2, base_l2_floor)
+        )
         if r.base_errors is not None:
             all_base_errors.append(r.base_errors)
             all_tgt_errors.append(r.tgt_errors)

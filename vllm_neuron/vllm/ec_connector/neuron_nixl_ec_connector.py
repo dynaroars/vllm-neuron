@@ -13,7 +13,7 @@ Users select it via ec_transfer_config:
 (platform.py auto-injects ec_connector_module_path for this name.)
 
 Classes in this file:
-- NeuronECConnectorOutput     — ECConnectorOutput subclass carrying the locator
+- NeuronECWorkerMetadata      — ECConnectorWorkerMetadata subclass carrying the locator
                                 worker->scheduler (survives the pickle transport).
 - NeuronECConnectorMetadata   — scheduler->worker per-step load list (mm_hash -> locator).
 - NeuronNixlECConnector       — dispatcher; subclasses ECConnectorBase, delegates by role.
@@ -37,9 +37,11 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
     ECConnectorMetadata,
     ECConnectorRole,
+    ECConnectorWorkerMetadata,
 )
 from vllm.logger import init_logger
-from vllm.v1.outputs import ECConnectorOutput
+
+from vllm_neuron.vllm.worker.encoder_cache_blocks import mm_hash_fingerprint
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -61,8 +63,12 @@ class NeuronNixlECAgentMetadata(
 
 
     - agent_metadata: opaque bytes from nixl_wrapper.get_agent_metadata().
-    - base_addr / num_blocks / block_len: the region's address + geometry, so the
-      consumer can build remote descriptors at READ time.
+    - base_addr / num_blocks / block_len: the embedding region's address + geometry,
+      so the consumer can build remote descriptors at READ time.
+    - model_id / dtype: producer identity, so the consumer can reject a pool serving
+      a different model or dtype at handshake time (before any bytes move).
+    - tag_base_addr / tag_block_len: the parallel per-block mm_hash tag region, so the
+      consumer can pull the tag with the embedding and validate receipt (Part D).
     """
 
     engine_id: str
@@ -71,22 +77,31 @@ class NeuronNixlECAgentMetadata(
     num_blocks: int
     block_len: int
     device_id: int
+    model_id: str
+    dtype: str
+    tag_base_addr: int
+    tag_block_len: int
 
 
 @dataclass
-class NeuronECConnectorOutput(ECConnectorOutput):
-    """ECConnectorOutput + embed_locator, carrying locators worker->scheduler.
+class NeuronECWorkerMetadata(ECConnectorWorkerMetadata):
+    """Worker->scheduler carrier for encoder-cache locators.
 
     embed_locator: mm_hash -> {engine_id, host, port, remote_block_ids, num_tokens}.
     remote_block_ids index the producer's buffer (remote addressing only); the
     consumer builds the NIXL descriptor from them + the producer base_addr +
     page_stride, and supplies its own local landing positions at READ time.
 
-    Rides on ModelRunnerOutput.ec_connector_output over the MultiprocExecutor
-    pickle MessageQueue.
+    This metadata is aggregated across worker ranks (aggregate merges the
+    locator maps) before reaching the scheduler-side connector.
     """
 
     embed_locator: dict[str, Any] = field(default_factory=dict)
+
+    def aggregate(self, other: ECConnectorWorkerMetadata) -> "NeuronECWorkerMetadata":
+        assert isinstance(other, NeuronECWorkerMetadata)
+        self.embed_locator.update(other.embed_locator)
+        return self
 
 
 @dataclass
@@ -205,6 +220,25 @@ class NeuronNixlECConnectorWorker:
         self._local_xfer_handle: int | None = None
         self._agent_metadata: NeuronNixlECAgentMetadata | None = None
         self._block_len: int = 0
+        # Local identity, compared against the remote at handshake time.
+        self._model_id: str = self.vllm_config.model_config.model
+        self._dtype: str = ""
+        # Parallel per-block mm_hash tag region. The tag has its own xfer
+        # handle and READs AFTER the embedding lands, so the consumer reads the
+        # embedding before the tag. With the producer writing the tag before the
+        # embedding, a matching tag then proves the embedding matches too.
+        # self._local_tags is the local tag tensor, read to validate receipt.
+        # It is None when there is no tag region (tag_block_len stays 0), which
+        # is the single "tags disabled" signal.
+        self._local_tag_xfer_handle: int | None = None
+        self._local_tags: Any = None
+        self._tag_block_len: int = 0
+        # Tag READs deferred until the embedding lands:
+        # mm_hash -> (remote_tag_handle, local_block_ids, remote_block_ids).
+        self._pending_tag_reads: dict[str, tuple[int, list[int], list[int]]] = {}
+        # Per in-flight READ: mm_hash -> (local_block_ids, expected_fingerprint).
+        # The tag compare runs after the tag transfer lands.
+        self._pending_validation: dict[str, tuple[list[int], int]] = {}
 
         # Producer handshake-server address (set by start_handshake_server), put on
         # the locator so a consumer can open the one-time metadata handshake. Port
@@ -238,7 +272,7 @@ class NeuronNixlECConnectorWorker:
 
         self.nixl_memory_type = current_platform.get_nixl_memory_type() or "VRAM"
 
-    def register_encoder_cache(self, transfer_buffer) -> None:
+    def register_encoder_cache(self, transfer_buffer, tag_buffer=None) -> None:
         """Register the encoder-cache buffer as ONE contiguous NIXL region.
 
         transfer_buffer is the device tensor backing the cache (the VE's
@@ -247,6 +281,10 @@ class NeuronNixlECConnectorWorker:
         single region; per-block descriptors are derived at READ time from the
         block stride. After this, the VE has agent metadata to serve over the
         handshake.
+
+        tag_buffer is the parallel per-block mm_hash tag tensor (int64
+        [num_blocks]); it is registered as a second region and pulled alongside
+        the embedding so the consumer can validate receipt (Part D).
         """
         self._ensure_nixl()
         base_addr = transfer_buffer.data_ptr()
@@ -255,6 +293,7 @@ class NeuronNixlECConnectorWorker:
         # Bytes per block row -- the unit a single embedding block transfers.
         self._block_len = region_len // num_blocks
         self.device_id = max(transfer_buffer.get_device(), 0)
+        self._dtype = str(transfer_buffer.dtype)
 
         descs = self.nixl_wrapper.get_reg_descs(
             [(base_addr, region_len, self.device_id, "")], self.nixl_memory_type
@@ -262,9 +301,23 @@ class NeuronNixlECConnectorWorker:
         self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
         self._registered_descs.append(descs)
 
-        # Prep the LOCAL xfer-side handle over our own region: one descriptor per
-        # block row, indexed by block id. A READ targets local positions by these
-        # descriptor ids (NIXL_INIT_AGENT = the local agent).
+        # Register the parallel mm_hash tag region, if it exists. The consumer
+        # pulls the tag with the embedding for the Part D receipt check.
+        self._local_tags = tag_buffer
+        tag_base_addr = 0
+        if tag_buffer is not None:
+            tag_base_addr = tag_buffer.data_ptr()
+            tag_region_len = tag_buffer.numel() * tag_buffer.element_size()
+            self._tag_block_len = tag_region_len // num_blocks
+            tag_descs = self.nixl_wrapper.get_reg_descs(
+                [(tag_base_addr, tag_region_len, self.device_id, "")],
+                self.nixl_memory_type,
+            )
+            self.nixl_wrapper.register_memory(tag_descs, backends=self.nixl_backends)
+            self._registered_descs.append(tag_descs)
+
+        # Prep the LOCAL embedding xfer handle: one descriptor per block row,
+        # indexed by block id. A READ targets local positions by these ids.
         local_blocks = [
             (base_addr + i * self._block_len, self._block_len, self.device_id)
             for i in range(num_blocks)
@@ -276,6 +329,24 @@ class NeuronNixlECConnectorWorker:
             "NIXL_INIT_AGENT", local_descs
         )
 
+        # Prep a separate LOCAL tag xfer handle, one 8-byte descriptor per block.
+        # The tag READs on its own transfer, after the embedding lands.
+        if self._local_tags is not None:
+            local_tag_blocks = [
+                (
+                    tag_base_addr + i * self._tag_block_len,
+                    self._tag_block_len,
+                    self.device_id,
+                )
+                for i in range(num_blocks)
+            ]
+            local_tag_descs = self.nixl_wrapper.get_xfer_descs(
+                local_tag_blocks, self.nixl_memory_type
+            )
+            self._local_tag_xfer_handle = self.nixl_wrapper.prep_xfer_dlist(
+                "NIXL_INIT_AGENT", local_tag_descs
+            )
+
         self._agent_metadata = NeuronNixlECAgentMetadata(
             engine_id=self.engine_id,
             agent_metadata=self.nixl_wrapper.get_agent_metadata(),
@@ -283,21 +354,28 @@ class NeuronNixlECConnectorWorker:
             num_blocks=num_blocks,
             block_len=self._block_len,
             device_id=self.device_id,
+            model_id=self._model_id,
+            dtype=self._dtype,
+            tag_base_addr=tag_base_addr,
+            tag_block_len=self._tag_block_len,
         )
 
-    def register_and_serve(self, transfer_buffer, tp_rank: int = 0) -> None:
+    def register_and_serve(
+        self, transfer_buffer, tag_buffer=None, tp_rank: int = 0
+    ) -> None:
         """Register the cache buffer and (producer) start the handshake server.
 
         Called once at worker init, after the encoder-cache device buffer exists.
         Both roles register the same on-device EncoderCacheBlocks buffer with NIXL
-        (the VE serves it as the READ source; the PD reads into it). The producer
-        also starts its ZMQ metadata server and records its host/port (per TP rank:
-        base_port + tp_rank) so the locator can carry the address. Calling again
-        is a no-op (returns early if already registered).
+        (the VE serves it as the READ source; the PD reads into it), plus the
+        parallel mm_hash tag region. The producer also starts its ZMQ metadata
+        server and records its host/port (per TP rank: base_port + tp_rank) so the
+        locator can carry the address. Calling again is a no-op (returns early if
+        already registered).
         """
         if self._local_xfer_handle is not None:
             return  # already registered
-        self.register_encoder_cache(transfer_buffer)
+        self.register_encoder_cache(transfer_buffer, tag_buffer)
         if self.ec_config.is_ec_producer:
             base_port = int(
                 self.ec_config.get_from_extra_config("side_channel_port", 0) or 0
@@ -379,8 +457,8 @@ class NeuronNixlECConnectorWorker:
         finally:
             ctx.destroy(linger=0)
 
-    def _ensure_handshake(self, engine_id, host, port) -> tuple[str, int]:
-        """Handshake to `engine_id` once and cache (agent_name, remote_xfer_handle).
+    def _ensure_handshake(self, engine_id, host, port) -> tuple[str, int, int]:
+        """Handshake to `engine_id` once; cache (agent_name, remote_handle, remote_tag_handle).
 
         Done once per producer engine: a later request to the same engine finds
         the cached entry and skips the handshake. Returns the cached tuple.
@@ -405,29 +483,68 @@ class NeuronNixlECConnectorWorker:
                 f"{self._block_len}. VE and PD must share block_size x fat_dim x "
                 f"itemsize (check bucket/merge-factor/dtype agreement)."
             )
+        # Identity: block_len equality cannot distinguish two different models (or
+        # dtypes) that happen to share byte geometry. Reject incorrectly wired pool here,
+        # before any embedding bytes move.
+        if meta.model_id != self._model_id:
+            raise ValueError(
+                f"EC model_id mismatch: remote engine {engine_id} serves model "
+                f"{meta.model_id!r} but local pool expects {self._model_id!r}. "
+                f"The VE and PD pools must serve the same model."
+            )
+        if meta.dtype != self._dtype:
+            raise ValueError(
+                f"EC dtype mismatch: remote engine {engine_id} serves dtype "
+                f"{meta.dtype!r} but local region is {self._dtype!r}."
+            )
+        # A tag-enabled consumer needs a tag-enabled producer. Reject the mismatch
+        # at handshake time. Both pools must run the same encoder-cache build.
+        if self._local_tags is not None and not meta.tag_block_len:
+            raise ValueError(
+                f"EC tag region missing: remote engine {engine_id} advertises no "
+                f"mm_hash tag region, but the local pool expects one. Run the same "
+                f"encoder-cache build on both pools."
+            )
         agent_name = self.nixl_wrapper.add_remote_agent(meta.agent_metadata)
-        # Prep the remote xfer-side handle: one descriptor per remote block row.
+        # Prep the remote embedding xfer handle: one descriptor per remote block.
         blocks_data = [
             (meta.base_addr + i * meta.block_len, meta.block_len, meta.device_id)
             for i in range(meta.num_blocks)
         ]
         descs = self.nixl_wrapper.get_xfer_descs(blocks_data, self.nixl_memory_type)
         remote_handle = self.nixl_wrapper.prep_xfer_dlist(agent_name, descs)
-        self._remote_agents[engine_id] = (agent_name, remote_handle)
+        # Prep a separate remote tag xfer handle for the deferred tag READ.
+        remote_tag_handle = -1
+        if self._local_tags is not None:
+            tag_blocks = [
+                (
+                    meta.tag_base_addr + i * meta.tag_block_len,
+                    meta.tag_block_len,
+                    meta.device_id,
+                )
+                for i in range(meta.num_blocks)
+            ]
+            tag_descs = self.nixl_wrapper.get_xfer_descs(
+                tag_blocks, self.nixl_memory_type
+            )
+            remote_tag_handle = self.nixl_wrapper.prep_xfer_dlist(agent_name, tag_descs)
+        self._remote_agents[engine_id] = (agent_name, remote_handle, remote_tag_handle)
         return self._remote_agents[engine_id]
 
     def start_load_caches(self, encoder_cache, metadata=None, **kwargs) -> None:
-        """Issue a NIXL READ for each item in the bound metadata's load list.
+        """Issue the embedding NIXL READ for each item in the load list.
 
         Each item's locator gives the producer (engine_id + host/port) and the
         remote block ids (remote_block_ids); the consumer lifecycle supplies the
-        PD-local landing positions (local_block_ids).
+        PD-local landing positions (local_block_ids). The tag READ does not run
+        here. wait_for_load issues it after the embedding lands, so the consumer
+        reads the embedding before the tag.
         """
         if metadata is None:
             return
         for mm_hash, locator in metadata.load.items():
             engine_id = locator["engine_id"]
-            _agent_name, remote_handle = self._ensure_handshake(
+            _agent_name, remote_handle, remote_tag_handle = self._ensure_handshake(
                 engine_id, locator["host"], locator["port"]
             )
             remote_ids = list(locator["remote_block_ids"])
@@ -442,6 +559,17 @@ class NeuronNixlECConnectorWorker:
             )
             self.nixl_wrapper.transfer(handle)
             self._recving_transfers[mm_hash].append(handle)
+            if self._local_tags is not None:
+                # Defer the tag READ until the embedding lands (see wait_for_load).
+                self._pending_tag_reads[mm_hash] = (
+                    remote_tag_handle,
+                    local_ids,
+                    remote_ids,
+                )
+                self._pending_validation[mm_hash] = (
+                    local_ids,
+                    mm_hash_fingerprint(mm_hash),
+                )
 
     def save_caches(self, encoder_cache, mm_hash, **kwargs) -> None:
         # Nothing to persist here: the embedding is already in the registered
@@ -488,15 +616,15 @@ class NeuronNixlECConnectorWorker:
                 failed_mm_hashes.add(mm_hash)
         return failed_mm_hashes
 
-    def wait_for_load(self) -> set[str]:
-        """Block until this step's NIXL READs land; return the failed mm_hashes.
+    def _drain_recving(self) -> set[str]:
+        """Poll the in-flight transfers to completion; return the failed mm_hashes.
 
-        The READ is async, so the prefill gather must wait here before reading a
-        landing block. Polls the worker's own outstanding transfers, so a step with
-        no READ (text-only / cache-hit / no locator) returns at once.
-        Implements the upstream ECConnectorBase.wait_for_load (vllm #40695).
+        Apply the transfer timeout as a backstop: a stuck transfer fails loud
+        rather than hangs. Return as soon as no transfer remains in flight.
         """
         failed: set[str] = set()
+        if not self._recving_transfers:
+            return failed
         deadline = time.monotonic() + self._transfer_timeout_s
         while self._recving_transfers:
             failed |= self._poll_recving_once()
@@ -511,13 +639,94 @@ class NeuronNixlECConnectorWorker:
                     del self._recving_transfers[mm_hash]
                     failed.add(mm_hash)
                 logger.error(
-                    "EC wait_for_load timed out after %.1fs; failing mm_hashes %s",
+                    "EC transfer timed out after %.1fs; failing mm_hashes %s",
                     self._transfer_timeout_s,
                     failed,
                 )
                 break
             time.sleep(self._poll_interval_s)
         return failed
+
+    def wait_for_load(self) -> set[str]:
+        """Block until this step's NIXL READs land; return the failed mm_hashes.
+
+        The READ is async, so the prefill gather must wait here before it reads a
+        landing block. A step with no READ (text-only / cache-hit / no locator)
+        returns at once. Implements the upstream ECConnectorBase.wait_for_load
+        (#40695).
+
+        The tag READ runs in a second phase, after the embedding lands, so the
+        consumer reads the embedding before the tag. With the producer writing the
+        tag before the embedding, a matching tag then proves the embedding matches.
+        """
+        # Phase 1: the embedding READs land.
+        failed = self._drain_recving()
+        # Phase 2: issue the tag READ for each item whose embedding landed. The
+        # embedding is now in HBM, so this read observes memory after the embedding
+        # read did.
+        for mm_hash, (
+            remote_tag_handle,
+            local_ids,
+            remote_ids,
+        ) in self._pending_tag_reads.items():
+            if mm_hash in failed:
+                continue
+            tag_handle = self.nixl_wrapper.make_prepped_xfer(
+                "READ",
+                self._local_tag_xfer_handle,
+                local_ids,
+                remote_tag_handle,
+                remote_ids,
+                (mm_hash + ":tag").encode(),
+            )
+            self.nixl_wrapper.transfer(tag_handle)
+            self._recving_transfers[mm_hash].append(tag_handle)
+        self._pending_tag_reads = {}
+        # Phase 3: the tag READs land.
+        failed |= self._drain_recving()
+        # Phase 4: compare each pulled tag to the expected fingerprint.
+        failed |= self._validate_pulled_tags(failed)
+        return failed
+
+    def _validate_pulled_tags(self, already_failed: set[str]) -> set[str]:
+        """Compare each successfully-pulled mm_hash tag to its expected fingerprint.
+
+        A mismatch means the remote block we READ no longer held (or never held)
+        this mm_hash's embedding -- a stale/reused/wrong-content block that
+        block_len geometry and transfer-state checks cannot catch. Returns the
+        mm_hashes whose tag did not match; drains the pending-validation map.
+        """
+        newly_failed: set[str] = set()
+        pending = self._pending_validation
+        self._pending_validation = {}
+        if self._local_tags is None:
+            return newly_failed
+        to_check = {h: v for h, v in pending.items() if h not in already_failed}
+        if not to_check:
+            return newly_failed
+        # Read every needed tag slot to host in a SINGLE device->host copy, then
+        # compare on the host. The tag comparison must reach the host to gate the
+        # raise, so one sync is unavoidable; batching keeps it to one per step
+        # (not one per mm_hash), and it runs after wait_for_load already drained
+        # the transfers, off the transfer-overlap path.
+        needed_ids = sorted(
+            {i for local_ids, _ in to_check.values() for i in local_ids}
+        )
+        tag_by_id = dict(zip(needed_ids, self._local_tags[needed_ids].tolist()))
+        for mm_hash, (local_ids, expected_fp) in to_check.items():
+            got = [tag_by_id[i] for i in local_ids]
+            if any(tag != expected_fp for tag in got):
+                logger.error(
+                    "EC receipt validation failed for mm_hash %s: expected "
+                    "fingerprint %d, got tags %s at local blocks %s (stale/reused "
+                    "remote block or wrong content)",
+                    mm_hash,
+                    expected_fp,
+                    got,
+                    local_ids,
+                )
+                newly_failed.add(mm_hash)
+        return newly_failed
 
 
 class NeuronNixlECConnector(ECConnectorBase):
@@ -568,9 +777,13 @@ class NeuronNixlECConnector(ECConnectorBase):
     # Worker-side
     # ==============================
 
-    def register_and_serve(self, transfer_buffer, tp_rank: int = 0) -> None:
+    def register_and_serve(
+        self, transfer_buffer, tag_buffer=None, tp_rank: int = 0
+    ) -> None:
         assert self.connector_worker is not None
-        self.connector_worker.register_and_serve(transfer_buffer, tp_rank=tp_rank)
+        self.connector_worker.register_and_serve(
+            transfer_buffer, tag_buffer, tp_rank=tp_rank
+        )
 
     @property
     def side_channel_address(self) -> tuple[str | None, int | None]:

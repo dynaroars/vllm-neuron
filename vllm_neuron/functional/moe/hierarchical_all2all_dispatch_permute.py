@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
-import torch.distributed as dist
 
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
@@ -48,7 +47,7 @@ def hierarchical_all2all_dispatch_permute(
     """
 
     ranks_per_node = get_world_group().world_size // get_node_count()
-    current_node = dist.get_rank() // ranks_per_node
+    current_node = get_world_group().rank_in_group_tensor // ranks_per_node
 
     return _torch_impl(
         internode_dispatch_output=internode_dispatch_output,

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, fields
 import torch
 from transformers import PretrainedConfig
 
-from vllm_neuron.model.neuron_config import NeuronConfig, VisionNeuronConfig
+from vllm_neuron.model.neuron_config import NeuronConfig, EncoderNeuronConfig
 
 
 def _from_hf_sub_config(cls, hf_sub_config, neuron_config=None):
@@ -125,14 +125,16 @@ class Qwen3VLVisionConfig:
     spatial_merge_size: int = 2
     temporal_patch_size: int = 2
 
-    neuron_config: VisionNeuronConfig | None = None
+    neuron_config: EncoderNeuronConfig | None = None
 
     def __post_init__(self):
         if self.deepstack_visual_indexes is None:
             self.deepstack_visual_indexes = [8, 16, 24]
 
     @classmethod
-    def from_hf_config(cls, hf_vision_config, neuron_config: VisionNeuronConfig = None):
+    def from_hf_config(
+        cls, hf_vision_config, neuron_config: EncoderNeuronConfig = None
+    ):
         """Build vision config from the vision_config sub-object of HF config."""
         return _from_hf_sub_config(cls, hf_vision_config, neuron_config)
 
@@ -160,7 +162,7 @@ class Qwen3VLConfig:
         cls,
         hf_config: PretrainedConfig | dict | str,
         text_neuron_config: NeuronConfig = None,
-        vision_neuron_config: VisionNeuronConfig = None,
+        encoder_neuron_config: EncoderNeuronConfig = None,
     ):
         """Top-level factory: decompose HF config and build nested vllm-neuron config.
 
@@ -168,7 +170,7 @@ class Qwen3VLConfig:
             hf_config: HuggingFace PretrainedConfig (or path/dict) with nested
                 text_config and vision_config.
             text_neuron_config: NeuronConfig for the text decoder.
-            vision_neuron_config: NeuronConfig for the vision encoder.
+            encoder_neuron_config: NeuronConfig for the vision encoder.
         """
         if isinstance(hf_config, (str, bytes)):
             with open(hf_config) as f:
@@ -189,7 +191,7 @@ class Qwen3VLConfig:
 
         text_config = Qwen3VLTextConfig.from_hf_config(hf_text, text_neuron_config)
         vision_config = Qwen3VLVisionConfig.from_hf_config(
-            hf_vision, vision_neuron_config
+            hf_vision, encoder_neuron_config
         )
 
         # tie_word_embeddings lives at the top level in HF config.json,

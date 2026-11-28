@@ -21,6 +21,7 @@ CPU Mode:
 
 import logging
 import os
+import time
 import traceback
 from queue import Empty
 
@@ -32,6 +33,13 @@ import ml_dtypes
 import vllm.config  # noqa: F401 — Pre-load so forked children inherit it
 import vllm.v1.executor  # noqa: F401 — Eager-load scipy chain (~570ms)
 import vllm.v1.executor.ray_utils  # noqa: F401 — Eager-load ray chain (~310ms)
+
+# Pin fork: py3.14 defaults to forkserver on Linux, but MPExecutor requires
+# fork semantics (module pre-loading, fork-after-NRT-init diagnostics).
+mp = mp.get_context("fork")
+
+from vllm_neuron import envs
+from vllm_neuron.parallel.neuron_parallel_state import stamp_spmd_rank_tensors
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +55,44 @@ _FP8_NUMPY_DTYPES = {
 # persists across tests and holds a TCPStore on its assigned port — if we used 29500,
 # any test that spawns its own process group on the default port would get EADDRINUSE.
 # Port 61234 + core_id is reserved for NEURON_RT_ROOT_COMM_ID.
-_BASE_COLLECTIVES_PORT = 48920
+#
+# VLLM_NEURON_MPEXECUTOR_PORT_OFFSET separates the base ports per concurrent
+# MPExecutor group. Each derived port is base + offset + core_id. The offset
+# must keep the highest root-comm port inside the valid TCP range. Reject an
+# offset that moves a port out of range.
+_MP_EXECUTOR_PORT_OFFSET = envs.VLLM_NEURON_MPEXECUTOR_PORT_OFFSET
+_MAX_CORE_ID = 128
+_MAX_PORT_OFFSET = 65535 - 61234 - _MAX_CORE_ID
+if not 0 <= _MP_EXECUTOR_PORT_OFFSET <= _MAX_PORT_OFFSET:
+    raise ValueError(
+        f"VLLM_NEURON_MPEXECUTOR_PORT_OFFSET={_MP_EXECUTOR_PORT_OFFSET} moves a "
+        f"port out of the valid TCP range. Use a value from 0 to "
+        f"{_MAX_PORT_OFFSET}."
+    )
+_BASE_COLLECTIVES_PORT = 48920 + _MP_EXECUTOR_PORT_OFFSET
+_BASE_ROOT_COMM_PORT = 61234 + _MP_EXECUTOR_PORT_OFFSET
+
+
+def _get_unique_root_comm_id(core_id: int) -> str:
+    """Derive the CCOM bootstrap endpoint from the first core ID of the allocation.
+
+    Keyed on the group's first core so every worker in the group agrees on one
+    endpoint and separate allocations get separate ports.
+
+    Args:
+        core_id: The first logical core ID of the allocation.
+
+    Returns:
+        str: A ``"host:port"`` CCOM root address.
+
+    Example:
+        >>> _get_unique_root_comm_id(0)
+        '127.0.0.1:61234'
+        >>> _get_unique_root_comm_id(8)
+        '127.0.0.1:61242'
+    """
+    master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
+    return f"{master_addr}:{_BASE_ROOT_COMM_PORT + core_id}"
 
 
 def _get_unique_collectives_port(core_id: int) -> str:
@@ -96,6 +141,41 @@ class _ReinitFailed(Exception):
     """
 
 
+# Teardown budgets for the pooled worker group. The Neuron core is free only
+# after the worker process exits. Each budget belongs to the whole group, not to
+# one worker, so the teardown cost does not grow with the worker count.
+_WORKER_STOP_TIMEOUT_S = 5.0
+_WORKER_TERMINATE_TIMEOUT_S = 10.0
+_WORKER_KILL_TIMEOUT_S = 10.0
+_LOAD_TIMEOUT_S = 300.0
+
+
+def _join_group(processes: list, timeout: float) -> list:
+    """Join every process against one shared deadline. Return the survivors.
+
+    The budget is shared, so a large worker group costs the same as a small one.
+    A per-worker timeout gives a 64-worker group a 1600s worst case. An outer
+    timeout can then kill the parent before the last worker gets a signal, and
+    that leaks the Neuron cores which this teardown must free.
+
+    Args:
+        processes: The worker processes to wait for.
+        timeout: The budget in seconds for the whole group.
+
+    Returns:
+        The processes that are still alive after the budget expires.
+
+    Example:
+        >>> survivors = _join_group(pool._processes, 5.0)
+        >>> [p.pid for p in survivors]
+        []
+    """
+    deadline = time.monotonic() + timeout
+    for p in processes:
+        p.join(timeout=max(0.0, deadline - time.monotonic()))
+    return [p for p in processes if p.is_alive()]
+
+
 # TODO(CHRS-746): Make WorkerPool threadsafe.
 class _WorkerPool:
     """Module-level singleton that keeps at most one worker group alive.
@@ -137,9 +217,11 @@ class _WorkerPool:
         embedding_dp_size=1,
         lm_head_dp_size=1,
         mlp_dp_size=1,
-        vision_tp_size=1,
-        vision_dp_size=1,
+        draft_mlp_dp_size=None,
+        encoder_tp_size=1,
+        encoder_dp_size=1,
         dcp_size=1,
+        load_timeout=_LOAD_TIMEOUT_S,
     ):
         """Acquire workers. Reuses existing group if config matches, else respawns.
 
@@ -182,7 +264,7 @@ class _WorkerPool:
                     if model_load is not None:
                         for rank in range(num_local_ranks):
                             self._input_queues[rank].put(("LOAD", model_load))
-                        self._wait_for_load(num_local_ranks)
+                        self._wait_for_load(num_local_ranks, load_timeout)
                     return (
                         num_local_ranks,
                         self._processes,
@@ -224,14 +306,15 @@ class _WorkerPool:
             embedding_dp_size=embedding_dp_size,
             lm_head_dp_size=lm_head_dp_size,
             mlp_dp_size=mlp_dp_size,
-            vision_tp_size=vision_tp_size,
-            vision_dp_size=vision_dp_size,
+            draft_mlp_dp_size=draft_mlp_dp_size,
+            encoder_tp_size=encoder_tp_size,
+            encoder_dp_size=encoder_dp_size,
             dcp_size=dcp_size,
             nnodes=nnodes,
             model_load=model_load,
         )
         if model_load is not None:
-            self._wait_for_load(num_local_ranks)
+            self._wait_for_load(num_local_ranks, load_timeout)
         self._key = key
         self._parallel_kwargs = parallel_kwargs
         return (
@@ -241,10 +324,11 @@ class _WorkerPool:
             self._output_pipes,
         )
 
-    def _wait_for_load(self, num_local_ranks):
+    def _wait_for_load(self, num_local_ranks, load_timeout=_LOAD_TIMEOUT_S):
         """Wait for LOAD_OK/ERROR from all workers."""
+        timeout = float(load_timeout)
         for rank in range(num_local_ranks):
-            if self._output_pipes[rank].poll(timeout=300.0):
+            if self._output_pipes[rank].poll(timeout=timeout):
                 item = self._output_pipes[rank].recv()
                 if item[0] == "LOAD_OK":
                     continue
@@ -256,7 +340,8 @@ class _WorkerPool:
                     )
             else:
                 raise TimeoutError(
-                    f"Worker {rank} did not respond to LOAD within timeout of 300 seconds."
+                    f"Worker {rank} did not respond to LOAD within timeout of "
+                    f"{timeout:g} seconds."
                 )
 
     def _wait_for_reinit(self, num_local_ranks):
@@ -319,8 +404,9 @@ class _WorkerPool:
         embedding_dp_size=1,
         lm_head_dp_size=1,
         mlp_dp_size=1,
-        vision_tp_size=1,
-        vision_dp_size=1,
+        draft_mlp_dp_size=None,
+        encoder_tp_size=1,
+        encoder_dp_size=1,
         dcp_size=1,
         nnodes=1,
         model_load=None,
@@ -350,6 +436,7 @@ class _WorkerPool:
             start_core_id = 0
 
         self._master_port = _get_unique_collectives_port(start_core_id)
+        root_comm_id = _get_unique_root_comm_id(start_core_id)
 
         self._processes = []
         self._input_queues = []
@@ -383,11 +470,13 @@ class _WorkerPool:
                     embedding_dp_size,
                     lm_head_dp_size,
                     mlp_dp_size,
-                    vision_tp_size,
-                    vision_dp_size,
+                    draft_mlp_dp_size,
+                    encoder_tp_size,
+                    encoder_dp_size,
                     dcp_size,
                     nnodes,
                     model_load,
+                    root_comm_id,
                 ),
             )
             p.start()
@@ -399,13 +488,39 @@ class _WorkerPool:
         logger.info("WorkerPool: spawned %d workers", num_local_ranks)
 
     def _shutdown_workers(self):
-        # Send STOP for graceful exit
+        # Escalate over the whole group in phases. A live worker keeps its Neuron
+        # core, so the next test fails in nrt_init with "cores busy, ret=-16".
+        # Signal every survivor first, then wait once, so one wedged worker
+        # cannot delay the signal to the others.
         for q in self._input_queues:
             q.put(("STOP",))
-        for p in self._processes:
-            p.join(timeout=5.0)
-            if p.is_alive():
+        alive = _join_group(self._processes, _WORKER_STOP_TIMEOUT_S)
+
+        if alive:
+            # Give SIGTERM time to unwind the runtime before the forced exit.
+            for p in alive:
                 p.terminate()
+            alive = _join_group(alive, _WORKER_TERMINATE_TIMEOUT_S)
+
+        if alive:
+            logger.warning(
+                "WorkerPool: %d worker(s) did not exit after SIGTERM (pids=%s). "
+                "Sending SIGKILL to release the Neuron cores.",
+                len(alive),
+                [p.pid for p in alive],
+            )
+            for p in alive:
+                p.kill()
+            alive = _join_group(alive, _WORKER_KILL_TIMEOUT_S)
+
+        if alive:
+            logger.error(
+                "WorkerPool: %d worker(s) survived SIGKILL (pids=%s). The Neuron "
+                "cores stay busy for the next test. The workers are most likely "
+                "wedged in a driver call.",
+                len(alive),
+                [p.pid for p in alive],
+            )
         for pipe in self._output_pipes:
             pipe.close()
         self._processes = []
@@ -460,7 +575,7 @@ class MPExecutor:
         >>> def model_load():
         ...     model = MyModel()
         ...     model.to("neuron:0")
-        ...     return torch.compile(model, backend="vllm_neuron")
+        ...     return torch.compile(model, backend=envs.get_compile_backend_name())
         >>>
         >>> # Create executor
         >>> executor = MPExecutor(
@@ -489,10 +604,12 @@ class MPExecutor:
             Defaults to 1 (disabled). Passed to initialize_neuron_parallel_state.
         sampling_dp_degree (int): Sampling data-parallelism degree.
             Defaults to 1 (disabled). Passed to initialize_neuron_parallel_state.
-        vision_tp_size (int): Vision encoder tensor-parallelism degree.
+        encoder_tp_size (int): Encoder tensor-parallelism degree.
             Defaults to 1 (disabled). Passed to initialize_neuron_parallel_state.
-        vision_dp_size (int): Vision encoder data-parallelism degree.
+        encoder_dp_size (int): Encoder data-parallelism degree.
             Defaults to 1 (disabled). Passed to initialize_neuron_parallel_state.
+        load_timeout (float): Seconds to wait for each worker's LOAD handshake.
+            Defaults to 300. Covers reading the checkpoint
     """
 
     def __init__(
@@ -509,9 +626,11 @@ class MPExecutor:
         embedding_dp_size=1,
         lm_head_dp_size=1,
         mlp_dp_size=1,
-        vision_tp_size=1,
-        vision_dp_size=1,
+        draft_mlp_dp_size=None,
+        encoder_tp_size=1,
+        encoder_dp_size=1,
         dcp_size=1,
+        load_timeout=_LOAD_TIMEOUT_S,
     ) -> None:
         self.world_size = world_size
         self.dp_size = dp_size
@@ -536,9 +655,11 @@ class MPExecutor:
             embedding_dp_size=embedding_dp_size,
             lm_head_dp_size=lm_head_dp_size,
             mlp_dp_size=mlp_dp_size,
-            vision_tp_size=vision_tp_size,
-            vision_dp_size=vision_dp_size,
+            draft_mlp_dp_size=draft_mlp_dp_size,
+            encoder_tp_size=encoder_tp_size,
+            encoder_dp_size=encoder_dp_size,
             dcp_size=dcp_size,
+            load_timeout=load_timeout,
         )
 
     def dispatch(self, *args):
@@ -824,11 +945,13 @@ def worker_process(
     embedding_dp_size=1,
     lm_head_dp_size=1,
     mlp_dp_size=1,
-    vision_tp_size=1,
-    vision_dp_size=1,
+    draft_mlp_dp_size=None,
+    encoder_tp_size=1,
+    encoder_dp_size=1,
     dcp_size=1,
     nnodes=1,
     initial_model_load=None,
+    root_comm_id=None,
 ):
     """Worker for MPExecutor. Initializes runtime once, then loops
     over LOAD/RUN/STOP commands.
@@ -847,6 +970,8 @@ def worker_process(
         dp_size (int): vLLM data parallelism degree
         initial_model_load (callable, optional): Function to load the model
             at spawn time. If None, model is loaded via LOAD command.
+        root_comm_id (str, optional): CCOM bootstrap endpoint shared by the
+            whole worker group.
     """
 
     # Limit threads to avoid OpenMP conflicts in forked processes
@@ -854,6 +979,12 @@ def worker_process(
 
     # Determine if running in CPU mode
     cpu_mode = device == "cpu"
+    num_local_ranks = world_size // nnodes
+    local_rank = rank % num_local_ranks
+
+    from vllm_neuron.envs import get_dist_backend, is_native_backend
+
+    native_backend = not cpu_mode and is_native_backend()
 
     # Configure environment for this process.
     # Use the deterministic port derived from core allocation (61234 + start_core_id)
@@ -868,16 +999,25 @@ def worker_process(
         core_id = rank
     if not cpu_mode:
         os.environ["NEURON_RT_NUM_CORES"] = "1"
-        from vllm_neuron.envs import is_native_backend
+        # Pin this child to its allocated physical core before process-group
+        # initialization, which initializes NRT for the native backend.
+        os.environ["NEURON_RT_VISIBLE_CORES"] = f"{core_id}"
 
-        if not is_native_backend():
-            os.environ["NEURON_RT_VISIBLE_CORES"] = f"{core_id}"
+        # Set here rather than inherited: a forked child only gets what the parent
+        # exported before mp.Process.start(), and NRT refuses to load a NEFF with
+        # collective operations without it. setdefault so an explicit pin wins.
+        if root_comm_id is not None:
+            os.environ.setdefault("NEURON_RT_ROOT_COMM_ID", root_comm_id)
+
+        if native_backend:
+            # These are topology metadata; the process-local tensor device
+            # remains neuron:0 after the physical core is narrowed above.
+            os.environ["LOCAL_RANK"] = str(local_rank)
+            os.environ["LOCAL_WORLD_SIZE"] = str(num_local_ranks)
 
     os.environ["NCCL_DEBUG"] = "ERROR"
 
-    from vllm_neuron.envs import get_dist_backend
-
-    dist_backend = "gloo" if cpu_mode else get_dist_backend()
+    dist_backend = get_dist_backend()
     master_addr = os.environ["MASTER_ADDR"]
     init_method = f"tcp://{master_addr}:{master_port}"
     dist.init_process_group(
@@ -901,16 +1041,24 @@ def worker_process(
         embedding_dp_size=embedding_dp_size,
         lm_head_dp_size=lm_head_dp_size,
         mlp_dp_size=mlp_dp_size,
-        vision_tp_size=vision_tp_size,
-        vision_dp_size=vision_dp_size,
+        draft_mlp_dp_size=draft_mlp_dp_size,
+        encoder_tp_size=encoder_tp_size,
+        encoder_dp_size=encoder_dp_size,
         dcp_size=dcp_size,
         nnodes=nnodes,
         tp_global_ranks=tp_global_ranks,
-        local_rank=rank,
+        local_rank=local_rank,
     )
 
-    if not cpu_mode and is_native_backend():
-        device = f"neuron:{torch.accelerator.current_device_index()}"
+    if native_backend:
+        # Lite initializes NRT while constructing the native process group and
+        # exposes one process-local device after narrowing visible cores.
+        # torch.accelerator.current_device_index() remains -1 in compile-only
+        # mode, and physical/local rank IDs are not valid tensor device indices.
+        device = "neuron:0"
+
+    # Stamp each parallel group's rank_in_group onto it as an on-device tensor, for SPMD compatibility
+    _spmd_rank_tensors = stamp_spmd_rank_tensors(device)  # noqa: F841
 
     from vllm.config import VllmConfig, ParallelConfig, set_current_vllm_config
 
@@ -997,6 +1145,8 @@ def worker_process(
                     _create_neuron_groups(**parallel_kwargs)
                     _patch_getters()
                     _patch_destroy()
+                    # Re-stamp groups
+                    _spmd_rank_tensors = stamp_spmd_rank_tensors(device)
                     logger.info("Worker %d: parallel groups reinitialized", rank)
                     output_pipe.send(("REINIT_OK", rank))
                 except Exception as e:

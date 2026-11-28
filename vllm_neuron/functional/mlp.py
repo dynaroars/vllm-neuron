@@ -6,43 +6,38 @@ import torch
 from torch import Tensor
 
 from nkilib.core.mlp.mlp import mlp as nkilib_mlp
+from nkilib.core.mlp.mlp_parameters import BS_TILE_SIZE, TKG_BS_SEQLEN_THRESHOLD
 from nkilib.core.utils.common_types import (
     ActFnType,
+    ComputationMode,
     DtypeMode,
     NormType,
     QuantizationType,
 )
 from vllm_neuron import envs
+from torch_neuronx.utils import get_platform_target
 from torch_neuronx.nki_hop import wrap_nki
+from vllm_neuron.functional.rmsnorm_quant import rmsnorm_quant
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
-
-if envs.VLLM_NEURON_MLP_FORCE_TKG:
-    import nki.isa as nisa
-    from nkilib.core.mlp import mlp as _nkilib_mlp_module
-    from nkilib.core.mlp import mlp_parameters
-
-    _orig_is_mlp_tkg = mlp_parameters.is_mlp_tkg
-
-    def _force_tkg_for_fp8(params):
-        if (
-            params.quant_params.is_quant()
-            and not params.quant_params.is_dtype_mx()
-            and nisa.get_nc_version() >= nisa.nc_version.gen3
-        ):
-            return True
-        return _orig_is_mlp_tkg(params)
-
-    mlp_parameters.is_mlp_tkg = _force_tkg_for_fp8
-    _nkilib_mlp_module.is_mlp_tkg = _force_tkg_for_fp8
 
 wrapped_mlp = wrap_nki(nkilib_mlp)
 
-# nkilib kernel tiling constraints for grid=2 (lnc=2).
+# nkilib kernel tiling constraints; some checks depend on the active LNC degree.
 # from nkilib source code
 # TODO: feature request - constants below needs to be exported by nki API
 _NUM_HW_PSUM_BANKS = 8
 _SRC_PROJ_INT_DIM_TILE_SIZE = 512
-_TKG_BS_SEQLEN_THRESHOLD = 128
+# This module wraps the kernel at ``wrapped_mlp[get_logical_nc_config()]``, which is also
+# the core count nkilib shards over (get_verified_program_sharding_info returns it as
+# num_shards whenever H-sharding is live: "H1 must be evenly divisible by num_shards").
+# The shape checks below read it rather than assume 2, since at lnc=1 the sharding
+# constraints are always satisfiable.
+# The T bound below which _can_use_kernel applies a TKG constraint under AUTO --
+# NOT nkilib's TKG/CTE split (TKG_BS_SEQLEN_THRESHOLD = 96); 96 would push T in
+# (96, 128] onto the I-tiling check and reject large-I shapes that work today.
+# DECODE takes TKG at any T, so it takes a TKG constraint regardless of this bound.
+_TKG_H_SHARDING_T_LIMIT = 128
 _MIN_H_FOR_I_SHARDING = 7168
 _MIN_I_FOR_I_SHARDING = 1024
 _MAX_T_FOR_I_SHARDING = 256
@@ -82,9 +77,180 @@ _PACKED_INPUT_QUANT_TYPES = (
 # tiles of 128 partitions x 4 x4-packed fp8 bytes. The per-model MX weight loaders
 # (e.g. qwen3_vl) import these so the packed nn.Parameter shapes and the loader
 # swizzle share one definition.
-_PMAX = 128  # partition dim (nl.tile_size.pmax)
+_PMAX = 128  # partition dim (nl.tile_size.pmax); also nkilib's H0, so H1 = H // _PMAX
 _Q_WIDTH = 4  # 4 float8_e4m3fn bytes per nl.float8_e4m3fn_x4 / uint32 element
 _TILE_SIZE = _PMAX * _Q_WIDTH  # 512 -- the 512-element H/I tile of the MX layout
+
+# Targets on which the fused static-FP8 decode MLP (in-kernel RMSNorm + static
+# quant) has been validated on hardware.
+# TODO: add trn3pre once it has a module run of its own. trn2 is listed on the
+# strength of the decode work this change serves, not of a module run: the module
+# test's three-way comparison is Trn3-only by construction, because Trn2's 240/448
+# fp8 weight downscale is not mirrored in its references.
+_FUSED_DECODE_NORM_TARGETS = ("trn2", "trn3")
+
+
+def _target_supports_fused_decode_norm(target: str) -> bool:
+    """Whether a platform-target string names a validated fused-decode target.
+
+    Prefix-matched, not exact: ``get_platform_target()`` may return a revision-suffixed
+    target (``trn3-rev2``). ``normalize_target_family()`` is deliberately NOT used --
+    it folds ``trn3pre`` into ``trn3``, and ``trn3pre`` is excluded here.
+
+    Example:
+        >>> _target_supports_fused_decode_norm("trn3-rev2")
+        True
+        >>> _target_supports_fused_decode_norm("trn3pre")
+        False
+    """
+    return any(
+        target == validated or target.startswith(f"{validated}-")
+        for validated in _FUSED_DECODE_NORM_TARGETS
+    )
+
+
+def _compute_fused_decode_norm_supported() -> bool:
+    """Resolve the platform once, at import, outside any traced region.
+
+    ``get_platform_target()`` instantiates ``torch.classes.neuron.Runtime()`` to
+    query the runtime when no ``NEURON_PLATFORM_TARGET_OVERRIDE`` is set. That is
+    a torchbind construction, so it must not sit in a ``torch.compile`` graph --
+    hence the module-level constant below, mirroring ``_USE_ALLGATHER_FALLBACK``
+    in ``functional/collectives/all_to_all.py``.
+
+    Returns:
+        True if this host's target has a validated fused decode kernel. False if
+        the platform cannot be detected, which keeps the pre-quantizing path.
+    """
+    if envs.VLLM_NEURON_CPU_MODE:
+        return False
+    try:
+        return _target_supports_fused_decode_norm(get_platform_target())
+    except Exception:
+        # No detectable Neuron platform; stay on the pre-quantizing path. Broad on
+        # purpose: this runs at import of a module every model path imports, so
+        # anything narrower turns a probe failure into an unimportable package.
+        # Unlike _USE_ALLGATHER_FALLBACK the import stays at module scope: the module
+        # attribute is the seam two tests patch to assert the probe is never reached
+        # per call, and a function-local import removes that seam.
+        return False
+
+
+# Resolved at import, never per forward: see _compute_fused_decode_norm_supported.
+_FUSED_DECODE_NORM_SUPPORTED = _compute_fused_decode_norm_supported()
+
+# Quantization types whose CTE path folds a static input scale into the dequant.
+# nkilib gates that on ``is_logical_quant_static()``, i.e. QuantizationType
+# .is_logical_static() == (STATIC, STATIC_MX) -- both the basic and MX CTE
+# kernels. Spelled as a tuple rather than calling ``is_logical_static()`` because
+# a bound-method call is not Dynamo-traceable (see the note on _column_tiling).
+_STATIC_INPUT_SCALE_QUANT_TYPES = (
+    QuantizationType.STATIC,
+    QuantizationType.STATIC_MX,
+)
+
+
+def _tkg_runs_shape(T: int, H: int) -> bool:
+    """Whether nkilib's TKG kernel can run a ``[T, H]`` activation at the active grid.
+
+    TKG picks its sharding *axis* by T. It shards on T when
+    ``T >= BS_TILE_SIZE * lnc`` and ``T % lnc == 0``, which gives each core all of H,
+    so no H constraint applies. Otherwise it shards on H, and ``H1 = H // 128`` must
+    divide across the ``lnc`` cores -- ``H % 256 == 0`` at lnc=2, and at lnc=1 both
+    arms hold for any 128-divisible H.
+
+    One definition, used by both the decode-fusion decision and the eligibility gate:
+    if they disagreed, a shape could be routed to TKG and then rejected by the gate,
+    which is how a static-FP8 call ends up on the no-dequant torch fallback.
+
+    Example:
+        >>> _tkg_runs_shape(256, 8320), _tkg_runs_shape(129, 8320)
+        (True, False)
+    """
+    if H % _PMAX != 0:
+        # H1 = H // 128 would truncate, so no sharding axis can run it. Checked here and
+        # not only in the gate: this predicate also decides whether to claim DECODE, and
+        # the two must not disagree.
+        return False
+    lnc = get_logical_nc_config()
+    if T >= BS_TILE_SIZE * lnc and T % lnc == 0:
+        return True
+    return (H // _PMAX) % lnc == 0
+
+
+def _can_fuse_decode_norm(hidden: Tensor, quantization_type: QuantizationType) -> bool:
+    """Whether ``mlp`` can fold the pre-MLP RMSNorm into the static-FP8 kernel.
+
+    True only for static-FP8, on a target where the fused decode path is
+    hardware-validated, **and** for a shape TKG can actually run: fusing the norm
+    commits the call to TKG (it is what selects ``DECODE``), so claiming it for a
+    shape TKG must reject would strand the call on the torch fallback, which applies
+    no dequant. Declining instead sends it back to the pre-quantize route, which reaches
+    CTE -- and runs any ``H % 128 == 0`` -- for ``T > _TKG_H_SHARDING_T_LIMIT``. For T in
+    ``(TKG_BS_SEQLEN_THRESHOLD, _TKG_H_SHARDING_T_LIMIT]`` the pre-quantize fires but the
+    gate still applies the TKG H-sharding test, so an odd ``H1`` there still reaches the
+    fallback, now with an fp8 activation. That band is unchanged from before ``mlp`` owned
+    the decision and is the false-reject gap :func:`_can_use_kernel` documents.
+
+    ``mlp`` consults this to choose between folding the norm into the kernel and
+    pre-quantizing the activation itself (see
+    :func:`_needs_prequantized_static_input`); callers pass ``RMS_NORM`` and let
+    ``mlp`` decide.
+
+    Args:
+        hidden: The activation ``mlp`` will dispatch, for its ``[T, H]`` shape.
+        quantization_type: The quantization type the caller will pass to ``mlp``.
+
+    Returns:
+        True if ``mlp`` fuses the norm for this configuration, False if it must
+        pre-normalize and pre-quantize instead.
+
+    Example:
+        >>> from nkilib.core.utils.common_types import QuantizationType
+        >>> _can_fuse_decode_norm(torch.zeros(32, 256), QuantizationType.NONE)
+        False
+    """
+    # Pass the activation, exactly as the eligibility gate does. Without it the device
+    # defaults to "" and reads as non-CPU, so a CPU tensor outside CPU mode would claim
+    # DECODE here and be rejected by the gate -- the disagreement this shares
+    # _tkg_runs_shape to avoid.
+    if not can_run_kernel(hidden):
+        return False
+    if quantization_type != QuantizationType.STATIC:
+        return False
+    T, H = hidden.shape
+    if not _tkg_runs_shape(T, H):
+        return False
+    # Reads the import-time constant: this runs inside the traced graph, so it
+    # must not probe the runtime here.
+    return _FUSED_DECODE_NORM_SUPPORTED
+
+
+def _needs_prequantized_static_input(
+    hidden: Tensor,
+    norm_type: NormType,
+    quantization_type: QuantizationType,
+) -> bool:
+    """Whether ``mlp`` must normalize and quantize the activation before dispatch.
+
+    True only for ``STATIC``, the one type :func:`rmsnorm_quant` can produce;
+    ``STATIC_MX`` hits the same CTE hole but has no fused-quant path here, so it stays
+    the caller's responsibility and :func:`_check_static_input_is_quantized` rejects it.
+
+    This is the route a shape TKG cannot run falls back to, and it is the one the
+    model layer used for large-batch decode before ``mlp`` owned the decision: quantize
+    here, pass ``NO_NORM``, and let CTE run it -- CTE does not shard H, so it has no
+    ``H % 256`` requirement. That holds above ``_TKG_H_SHARDING_T_LIMIT``; between
+    nkilib's threshold and that bound the gate still takes a TKG constraint, so the
+    quantized activation can still be refused there (the pre-existing false-reject gap).
+    """
+    if quantization_type != QuantizationType.STATIC:
+        return False
+    if norm_type != NormType.RMS_NORM:
+        return False
+    if hidden.shape[0] <= TKG_BS_SEQLEN_THRESHOLD:
+        return False
+    return not _can_fuse_decode_norm(hidden, quantization_type)
 
 
 #: FP8 activation dtypes nkilib recognizes as a quantized input
@@ -182,6 +348,7 @@ def mlp(
     up_clamp_upper_limit: float | None = None,
     up_clamp_lower_limit: float | None = None,
     gate_up_w_layout=None,
+    column_tiling: bool | None = None,
 ) -> Tensor | tuple[Tensor, Tensor]:
     """MLP API that automatically selects between nkilib NKI kernel and PyTorch fallback.
 
@@ -218,6 +385,11 @@ def mlp(
         gate_clamp_lower_limit: Lower clamp bound for gate projection results.
         up_clamp_upper_limit: Upper clamp bound for up projection results.
         up_clamp_lower_limit: Lower clamp bound for up projection results.
+        column_tiling: Column tiling override for the gate-up and down projections
+            on the decode path. ``None`` keeps the default: on for non-MX dtypes,
+            off for all MX dtypes. ``False`` turns tiling off regardless of dtype.
+            ``True`` is a no-op (the default already enables tiling for non-MX and
+            the kernel requires tiling off for MX, so ``True`` cannot force it on).
 
     Returns:
         Tensor with shape [T, H] normally, or tuple[Tensor, Tensor] when
@@ -236,9 +408,37 @@ def mlp(
         >>> output.shape
         torch.Size([32, 256])
     """
+    # Placing the pre-MLP norm is this function's decision, not the caller's:
+    # where the kernel cannot fuse it, normalize and quantize here so both the
+    # kernel and the torch fallback below see the same activation.
+    if _needs_prequantized_static_input(hidden, norm_type, quantization_type):
+        hidden = rmsnorm_quant(
+            hidden,
+            ln_w=ln_w,
+            input_dequant_scale=gate_up_in_scale,
+            eps=eps,
+            quantization_type=QuantizationType.STATIC,
+        )
+        norm_type = NormType.NO_NORM
+        ln_w = None
+
     T, H = hidden.shape
 
-    if _can_use_kernel(hidden, gate_w, gate_b, up_b, down_b, quantization_type):
+    # Fused static-FP8 RMSNorm is the decode contract; prefill is prequantized.
+    # DECODE keeps the fused path at any T -- only claim it where the kernel is
+    # validated and can run the shape, so an unvalidated target or a shape TKG must
+    # reject takes nkilib's own T-based choice instead. Derived before the eligibility
+    # gate, which validates whichever of the CTE/TKG constraint sets this mode selects.
+    computation_mode = (
+        ComputationMode.DECODE
+        if norm_type == NormType.RMS_NORM
+        and _can_fuse_decode_norm(hidden, quantization_type)
+        else ComputationMode.AUTO
+    )
+
+    if _can_use_kernel(
+        hidden, gate_w, gate_b, up_b, down_b, quantization_type, computation_mode
+    ):
         # Reshape [T, H] -> [1, T, H] for kernel (kernel expects [B, S, H])
         hidden_3d = hidden.unsqueeze(0)
 
@@ -264,7 +464,31 @@ def mlp(
             QuantizationType.ROW_MX,
         )
 
-        result = wrapped_mlp[2](
+        # The caller turns the tiling off for both projections. Keep the MX rule
+        # above, because the kernel asserts on tiling for an MX dtype, so a
+        # caller cannot turn the tiling on for an MX dtype.
+        if column_tiling is not None:
+            _column_tiling = _column_tiling and column_tiling
+
+        _check_static_input_is_quantized(
+            hidden, norm_type, quantization_type, computation_mode
+        )
+
+        # The MX prefill kernel has no norm stage, so it ignores norm_type silently.
+        if (
+            quantization_type == QuantizationType.MX
+            and norm_type != NormType.NO_NORM
+            and computation_mode != ComputationMode.DECODE
+            and T > TKG_BS_SEQLEN_THRESHOLD
+        ):
+            raise ValueError(
+                f"norm_type={norm_type.name} with MX and T={T} is larger than "
+                f"{TKG_BS_SEQLEN_THRESHOLD}. This routes to the prefill kernel, "
+                "which ignores norm_type. Normalize the activation first, then "
+                "pass norm_type=NO_NORM."
+            )
+
+        result = wrapped_mlp[get_logical_nc_config()](
             hidden_tensor=hidden_3d,
             gate_proj_weights_tensor=gate_w,
             up_proj_weights_tensor=up_w,
@@ -298,6 +522,7 @@ def mlp(
             gate_clamp_lower_limit=gate_clamp_lower_limit,
             up_clamp_upper_limit=up_clamp_upper_limit,
             up_clamp_lower_limit=up_clamp_lower_limit,
+            mode=computation_mode,
             force_cte_mode=False,
             dtype_mode=DtypeMode.AUTO,
             **(
@@ -372,6 +597,66 @@ def mlp(
         )
 
 
+def _check_static_input_is_quantized(
+    hidden: Tensor,
+    norm_type: NormType,
+    quantization_type: QuantizationType,
+    computation_mode: ComputationMode,
+) -> None:
+    """Reject a static-quant call that would silently corrupt its NKI-kernel output.
+
+    The CTE path selects its quantized projection on the *weights*
+    (``quant_params.is_quant()``), never on the activation's dtype, and folds
+    ``gate_up_in_scale`` into the dequant unconditionally. A statically quantized call
+    that reaches CTE without a quantized activation therefore gets a scale applied to a
+    value that was never quantized: valid shapes, valid dtypes, wrong numbers, no assert.
+    nkilib gates the fold on ``is_logical_quant_static()``, so the MX CTE kernel has the
+    same hole.
+
+    In practice only ``STATIC_MX`` reaches the raise: ``mlp`` runs
+    :func:`_needs_prequantized_static_input` first and rewrites ``norm_type`` to
+    ``NO_NORM`` for ``STATIC``, which is the condition below. The check still covers both,
+    because what makes it safe for STATIC is a caller ordering rather than anything the
+    type system holds.
+
+    Keyed on ``norm_type``, never on ``hidden.dtype``: ``NO_NORM`` is the caller declaring
+    it already normalized and quantized (the prefill contract), while a dtype sniff would
+    make the shipping prefill path depend on how the fp8 dtype surfaces through
+    ``rmsnorm_quant`` and the all-gather, which the caller does not control.
+
+    Guards the NKI-kernel path only, since ``mlp`` calls it inside the
+    ``_can_use_kernel`` branch. The same combination reaching the torch fallback is wrong
+    by a different mechanism -- ``_torch_mlp_impl`` applies no dequant at all -- and is
+    left unguarded rather than hoisted, because hoisting changes the failure mode of a
+    path no current measurement covers. That no-dequant fallback is also why
+    :func:`_can_fuse_decode_norm` declines a shape TKG cannot run instead of claiming
+    ``DECODE`` for it: declining routes the call to pre-quantize, which reaches CTE -- where
+    the activation *is* quantized -- above ``_TKG_H_SHARDING_T_LIMIT``. In
+    ``(TKG_BS_SEQLEN_THRESHOLD, _TKG_H_SHARDING_T_LIMIT]`` an odd ``H1`` still reaches this
+    fallback, now with an fp8 activation, byte-identically to before ``mlp`` owned the
+    decision; that band is the false-reject gap :func:`_can_use_kernel` documents.
+
+    Raises:
+        ValueError: If the call would reach CTE with an unquantized activation.
+    """
+    if quantization_type not in _STATIC_INPUT_SCALE_QUANT_TYPES:
+        return
+    if norm_type != NormType.RMS_NORM:
+        return
+    if computation_mode == ComputationMode.DECODE:
+        return
+    if hidden.shape[0] <= TKG_BS_SEQLEN_THRESHOLD:
+        return
+    raise ValueError(
+        f"{quantization_type.name} quantization with norm_type={norm_type.name} "
+        f"and T={hidden.shape[0]} > {TKG_BS_SEQLEN_THRESHOLD} routes to the CTE "
+        "kernel, which fuses neither the norm nor the quant, so it would apply "
+        "gate_up_in_scale to an activation that was never quantized and silently "
+        "produce wrong results. Quantize the activation first (see rmsnorm_quant) "
+        "and pass norm_type=NO_NORM."
+    )
+
+
 def _can_use_kernel(
     hidden: Tensor,
     gate_w: Tensor,
@@ -379,19 +664,56 @@ def _can_use_kernel(
     up_b: Tensor | None = None,
     down_b: Tensor | None = None,
     quantization_type: QuantizationType = QuantizationType.NONE,
+    computation_mode: ComputationMode = ComputationMode.AUTO,
 ) -> bool:
     """Check if the nkilib NKI kernel can be used for the given dimensions.
 
     Returns False when ``VLLM_NEURON_CPU_MODE`` is enabled, the hidden tensor is on
     CPU, hidden dimension is not aligned to 128, or the model dimensions
-    violate nkilib tiling constraints for grid=2 (lnc=2).
+    violate nkilib tiling constraints for the active LNC grid.
 
-    The grid=2 constraints checked are:
-    - **TKG mode** (T <= 96): Hidden dim is sharded across 2 cores, so
-      ``H // 128`` must be even, i.e. ``H % 256 == 0``.
-    - **CTE mode** (T > 96): Intermediate dim tiles must fit in PSUM banks.
-      ``ceil(effective_I / 512) <= 8`` where ``effective_I`` is ``I // 2``
-      when I-sharding is active, otherwise ``I``.
+    Which constraint applies follows the path nkilib will take, so it must
+    track ``is_mlp_tkg``: TKG whenever ``computation_mode`` is ``DECODE`` (at *any*
+    T), or under ``AUTO`` for small T; CTE otherwise.
+    - TKG: whichever constraint its **sharding axis** carries. TKG shards on T when
+      ``T >= BS_TILE_SIZE * lnc`` and ``T % lnc == 0``, giving each core all of H, so
+      no H constraint applies. Otherwise it shards on H, and ``H1 = H // 128`` must
+      divide across the ``lnc`` cores, i.e. ``H % 256 == 0`` at lnc=2. Keying the
+      H constraint on ``DECODE`` alone would reject a large-batch decode that TKG
+      runs correctly on the T axis.
+    - CTE: the I-tiling constraint. Intermediate dim tiles must fit in PSUM banks,
+      ``ceil(effective_I / 512) <= 8`` where ``effective_I`` is ``I // lnc`` when
+      I-sharding is active, otherwise ``I``.
+
+    ``lnc`` above is :func:`get_logical_nc_config`. At lnc=1 the sharding constraints
+    are always satisfiable, leaving only ``H % 128`` and the unsharded
+    ``ceil(I / 512) <= 8`` bound.
+
+    ``DECODE`` never reaches the H-sharding rejection: :func:`_can_fuse_decode_norm`
+    applies the same :func:`_tkg_runs_shape` test before claiming ``DECODE``, so a shape
+    TKG must reject resolves to ``AUTO`` and :func:`_needs_prequantized_static_input`
+    routes it to pre-quantize. That matters because a ``False`` here selects
+    ``_torch_mlp_impl``, which applies no dequant. Above
+    ``_TKG_H_SHARDING_T_LIMIT`` the re-routed call lands on CTE and runs; at or below it
+    the gate takes a TKG constraint again, so the pre-quantized call can still be
+    refused -- the first residual gap below, unchanged by this routing.
+
+    Two residual gaps, both latent because every shipping hidden size is a multiple
+    of 256:
+    - False-reject: ``AUTO`` splits at ``TKG_BS_SEQLEN_THRESHOLD`` (96) while this
+      uses ``_TKG_H_SHARDING_T_LIMIT`` (128), so for T in (96, 128] the H-sharding
+      constraint is applied to a T that routes to CTE, and a shape with
+      ``H % 128 == 0`` but not ``% 256`` (e.g. H=8320) is rejected where CTE would
+      have run it. Lowering the bound to 96 trades that for a worse gap: T in
+      (96, 128] would take the I-tiling check, which rejects large-I shapes that work
+      today (e.g. H=8192, I=28672), because I-sharding only halves I when H >= 7168,
+      I >= 1024 and T <= 256.
+    - Silent-fallback, **pre-existing and unchanged by the mode plumbing**: a static
+      call that lands on ``False`` here reaches the no-dequant fallback. That is true
+      for the rejections above this one (CPU mode, ``H % 128 != 0``) and for a static
+      call at ``T <= 128`` with an odd ``H1``, whether its activation is raw bf16 or
+      already pre-quantized. It is the gap :func:`_check_static_input_is_quantized`
+      records; closing it needs a config-time rejection, not a change here.
 
     Native-MX (``QuantizationType.MX``) is a special case, and it is path-neutral
     here (CTE *and* TKG share this gate; nkilib's ``is_mlp_tkg`` does the CTE/TKG
@@ -417,6 +739,8 @@ def _can_use_kernel(
         up_b: Optional up projection bias with shape [1, I].
         down_b: Optional down projection bias with shape [1, H].
         quantization_type: Quantization type; ``MX`` takes the packed-input path.
+        computation_mode: The ``mode`` ``mlp`` will pass the kernel. ``DECODE`` routes
+            to TKG at any T, so it selects a TKG constraint above.
 
     Returns:
         True if the NKI kernel can be used, False otherwise.
@@ -430,6 +754,7 @@ def _can_use_kernel(
     if not can_run_kernel(hidden):
         return False
     T, H = hidden.shape
+    lnc_degree = get_logical_nc_config()
 
     # Native-MX: strip a row-packed +4 tail when present (see _MX_PACKED_SCALE_BYTES),
     # then require 128-alignment. A real MX weight always has H % 128 == 0 (the
@@ -455,22 +780,16 @@ def _can_use_kernel(
     if H % 128 != 0:
         return False
 
-    if T <= _TKG_BS_SEQLEN_THRESHOLD:
-        # A ROW-packed activation is a *prefill* input and is not validated on
-        # this path. nkilib reads the packed per-token scale in the CTE loader
-        # (``mlp_cte_basic_tensor_io.load_packed_hidden_scales``); the TKG
-        # decode path quantizes a bf16 input on device and has no need to
-        # unpack one. Returning True here would hand the decode kernel a
-        # tensor whose last four bytes are a scale it will treat as data, so
-        # say no and let the caller's guard raise with the reason -- rather
-        # than silently taking an unvalidated path or a scale-unaware
-        # fallback. The FP8 model never gets here: it packs only on prefill.
-        if packed_row_input:
-            return False
-        # TKG: hidden dim sharded across 2 cores, H1 = H//128 must be even
-        if H % 256 != 0:
-            return False
-        return True
+    # DECODE cannot be keyed on T: nkilib's is_mlp_tkg returns True for it at any T,
+    # so a TKG constraint applies even above the AUTO bound -- but which one depends on
+    # the axis TKG shards, which it picks by T. Same predicate the DECODE claim used, so
+    # this arm agrees with it by construction; the checks ABOVE (CPU, H % 128) are the
+    # ones that can still reject a DECODE call.
+    # Returning here also skips the CTE I-tiling check below, deliberately: TKG tiles the
+    # intermediate dim itself and fails loud if a config does not fit, so I and the biases
+    # are not constraints on this arm.
+    if computation_mode == ComputationMode.DECODE or T <= _TKG_H_SHARDING_T_LIMIT:
+        return not packed_row_input and _tkg_runs_shape(T, H)
 
     # A ROW-packed FP8 activation defers to the kernel's own PSUM budgeting.
     # The CTE tiling for a *pre-quantized* input is not the tiling the 2D check
@@ -491,7 +810,7 @@ def _can_use_kernel(
         and T <= _MAX_T_FOR_I_SHARDING
         and not has_bias
     )
-    effective_i = I // 2 if can_shard_on_i else I
+    effective_i = I // lnc_degree if can_shard_on_i else I
     return math.ceil(effective_i / _SRC_PROJ_INT_DIM_TILE_SIZE) <= _NUM_HW_PSUM_BANKS
 
 

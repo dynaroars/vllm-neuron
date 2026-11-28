@@ -17,8 +17,24 @@ class NeuronDeviceCommunicator(DeviceCommunicatorBase):
         device: torch.device | None = None,
         device_group: ProcessGroup | None = None,
         unique_name: str = "",
+        global_ranks: list[int] | None = None,
+        global_world_size: int | None = None,
+        use_all2all: bool = False,
     ):
-        super().__init__(cpu_group, device, device_group, unique_name)
+        # vLLM 0.27 DeviceCommunicatorBase grew global_ranks, global_world_size,
+        # and use_all2all; GroupCoordinator now passes use_all2all to every
+        # device communicator (vllm/distributed/parallel_state.py). Accept and
+        # forward the full base signature. The base's use_all2all decision is
+        # then overridden below with Neuron semantics.
+        super().__init__(
+            cpu_group,
+            device,
+            device_group,
+            unique_name,
+            global_ranks=global_ranks,
+            global_world_size=global_world_size,
+            use_all2all=use_all2all,
+        )
 
         # Override all2all enablement, since vLLM's --all2all-backend Literal does
         # not include 'neuron'. NeuronAll2AllManager should be mounted to Neuron's

@@ -190,8 +190,8 @@ def test_the_decode_mask_is_built_once_and_reused(monkeypatch, tiny_config):
     def fake_attention_decode(**kwargs):
         tokens = batch * s_decode
         output = torch.zeros(tokens, config.hidden_size)
-        k_new = torch.zeros(tokens, nkh, config.head_dim)
-        v_new = torch.zeros(tokens, nkh * config.head_dim)
+        k_new = torch.zeros(config.head_dim, batch, nkh, s_decode)
+        v_new = torch.zeros(batch, nkh, s_decode, config.head_dim)
         return output, k_new, v_new
 
     monkeypatch.setattr(NF, "gen_attention_decode_mask", counting_gen_mask)
@@ -231,8 +231,8 @@ def test_a_fresh_step_builds_a_fresh_mask(monkeypatch, tiny_config):
         "attention_decode",
         lambda **kwargs: (
             torch.zeros(batch * s_decode, config.hidden_size),
-            torch.zeros(batch * s_decode, nkh, config.head_dim),
-            torch.zeros(batch * s_decode, nkh * config.head_dim),
+            torch.zeros(config.head_dim, batch, nkh, s_decode),
+            torch.zeros(batch, nkh, s_decode, config.head_dim),
         ),
     )
 

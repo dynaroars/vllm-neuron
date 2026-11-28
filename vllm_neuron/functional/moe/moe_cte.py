@@ -34,7 +34,7 @@ from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 def moe_cte(
     hidden_states: Tensor,
-    expert_affinities_masked: Tensor,
+    expert_affinities_masked: Optional[Tensor],
     gate_up_proj_weight: Tensor,
     down_proj_weight: Tensor,
     token_position_to_id: Tensor,
@@ -51,6 +51,10 @@ def moe_cte(
     # (shard_on_block_mx only; consumed when n_dynamic_blocks is out of range).
     top_k: int = 1,
     ep_degree: int = 1,
+    # EP-rank ([1, 1] int32 TENSOR) for the packed-affinity read; the kernel derives the
+    # global expert base on-device (ep_rank * num_local_experts). None on non-packed / decode
+    # paths, which the kernel treats as EP-rank 0.
+    ep_rank: Optional[Tensor] = None,
     # shard_on_i and shard_on_i_dropping parameters
     checkpoint_activation: bool = False,
     expert_affinity_multiply_on_I: bool = False,
@@ -112,7 +116,9 @@ def moe_cte(
             The T+1 variant reserves the last row as a padding sink.
         expert_affinities_masked: Expert routing weights with shape [T*E, 1].
             Entry [t*E + e, 0] is the affinity of token t for expert e.
-            Zero for non-selected experts.
+            Zero for non-selected experts. Pass ``None`` for the packed-affinity path
+            (shard_on_block_mx), where the kernel reads the affinities from the packed
+            ``hidden_states`` tail instead of a separate tensor.
         gate_up_proj_weight: Combined gate and up projection weights. Shape depends on implementation:
             - shard_on_block, shard_on_i variants: [E, H, 2, I_TP]
             - shard_on_block_mx, shard_on_i_mx variants: [E, 128, 2, H//512, I_TP]
@@ -370,6 +376,7 @@ def moe_cte(
             n_dynamic_blocks=n_dynamic_blocks,
             top_k=top_k,
             ep_degree=ep_degree,
+            ep_rank=ep_rank,
             checkpoint_activation=checkpoint_activation,
             expert_affinity_multiply_on_I=expert_affinity_multiply_on_I,
             num_static_block=num_static_block,
@@ -390,6 +397,7 @@ def moe_cte(
             gate_clamp_lower_limit=gate_clamp_lower_limit,
             up_clamp_upper_limit=up_clamp_upper_limit,
             up_clamp_lower_limit=up_clamp_lower_limit,
+            use_packed_scales=use_packed_scales,
         )
 
         if is_tensor_update_accumulating and implementation in [
@@ -653,6 +661,8 @@ def _build_moe_cte_spec(
     expert_affinity_multiply_on_I: bool = False,
     # shard_on_i_hybrid parameters
     num_static_block: Optional[int] = None,
+    # shard_on_block_mx: packed-scale HBM layout
+    use_packed_scales: bool = False,
 ) -> MoECTESpec:
     shard_on_block = ShardOnBlockConfig(
         n_block_per_iter=n_block_per_iter,
@@ -661,6 +671,7 @@ def _build_moe_cte_spec(
         n_dynamic_blocks=n_dynamic_blocks,
         top_k=top_k,
         ep_degree=ep_degree,
+        use_packed_scales=use_packed_scales,
     )
     shard_on_I = ShardOnIConfig(
         checkpoint_activation=checkpoint_activation,
@@ -677,7 +688,7 @@ def _build_moe_cte_spec(
 @nki.jit(mode="trace")
 def _torch_compatible_moe_cte_kernel(
     hidden_states: nl.NkiTensor,
-    expert_affinities_masked: nl.NkiTensor,
+    expert_affinities_masked: Optional[nl.NkiTensor],
     gate_up_proj_weight: nl.NkiTensor,
     down_proj_weight: nl.NkiTensor,
     token_position_to_id: nl.NkiTensor,
@@ -692,6 +703,8 @@ def _torch_compatible_moe_cte_kernel(
     n_dynamic_blocks: int = -1,
     top_k: int = 1,
     ep_degree: int = 1,
+    # PACKED-affinity EP-rank tensor ([1, 1] int32); None on the older kernel / non-EP path.
+    ep_rank: Optional[nl.NkiTensor] = None,
     # shard_on_i and shard_on_i_dropping parameters
     checkpoint_activation: bool = False,
     expert_affinity_multiply_on_I: bool = False,
@@ -716,6 +729,7 @@ def _torch_compatible_moe_cte_kernel(
     gate_clamp_lower_limit: Optional[float] = None,
     up_clamp_upper_limit: Optional[float] = None,
     up_clamp_lower_limit: Optional[float] = None,
+    use_packed_scales: bool = False,
 ):
     spec = _build_moe_cte_spec(
         implementation=implementation,
@@ -728,6 +742,7 @@ def _torch_compatible_moe_cte_kernel(
         checkpoint_activation=checkpoint_activation,
         expert_affinity_multiply_on_I=expert_affinity_multiply_on_I,
         num_static_block=num_static_block,
+        use_packed_scales=use_packed_scales,
     )
 
     quantization_config = QuantizationConfig(
@@ -736,6 +751,9 @@ def _torch_compatible_moe_cte_kernel(
 
     skip_dma = SkipMode(skip_token=skip_token, skip_weight=skip_weight)
 
+    # ep_rank is a first-class moe_cte kernel arg (the packed-affinity read derives the global
+    # expert base as ep_rank * num_local_experts). It is None on non-packed / decode paths, which
+    # the kernel treats as EP-rank 0.
     return nki_moe_cte_kernel(
         hidden_states=hidden_states,
         expert_affinities_masked=expert_affinities_masked,
@@ -760,6 +778,7 @@ def _torch_compatible_moe_cte_kernel(
         gate_clamp_lower_limit=gate_clamp_lower_limit,
         up_clamp_upper_limit=up_clamp_upper_limit,
         up_clamp_lower_limit=up_clamp_lower_limit,
+        ep_rank=ep_rank,
     )
 
 

@@ -147,6 +147,14 @@ class QuantizationSpec:
             )
 
         quant_method = str(quantization_config.get("quant_method", "")).lower()
+        if not quant_method:
+            # A quantization_config that is present but carries no (or an empty)
+            # quant_method means "not quantized" — treat it as the bf16 weight
+            # path rather than an error. This happens for EAGLE3 draft heads
+            # (e.g. GPT-OSS's Llama3-based draft) served under a target
+            # --hf-overrides '{"quantization_config": {}}': the empty override
+            # can reach the draft config as a dict without a method.
+            return None
         if quant_method == "modelopt":
             return _parse_modelopt(quantization_config)
         if quant_method == "compressed-tensors":

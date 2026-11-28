@@ -7,7 +7,7 @@ echo "Prefill node: " $prefill_node_ip " Decode node: " $decode_node_ip
 # Model configs
 MAX_SEQ_LEN=512
 VLLM_BATCH=1
-MODEL_PATH="/shared/models/llama-3-8b"
+MODEL_PATH="meta-llama/Llama-3.1-8B-Instruct"
 TP_DEGREE=8
 
 # Log level settings
@@ -38,8 +38,7 @@ if [ "$PROXY" = "1" ]; then
 
     PROXY_PORT=8000
     # 1P1D setup
-    # The vanilla toy_proxy_server only supports single host setup. had to update it so it supports multi-host
-    PROXY_CMD="python3 /shared/yzdou/workspace/vLLM Neuron/main/toy_proxy_server.py --port $PROXY_PORT"
+    PROXY_CMD="python3 toy_proxy_server.py --port $PROXY_PORT"
     PROXY_CMD+=" --prefiller-host ${PREFILL_IP} --prefiller-ports ${PREFILL_PORT}"
     PROXY_CMD+=" --decoder-hosts ${DECODE_IP} --decoder-ports ${DECODE_PORT}"
 

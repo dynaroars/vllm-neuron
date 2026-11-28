@@ -31,7 +31,7 @@ def test_mla_ratios_preserve_native_block_addressing(ratio):
     )
     assert isinstance(spec, MLAAttentionSpec)
     assert spec.block_size == 128
-    assert spec.storage_block_size == 128 // ratio
+    assert spec.num_states == 128 // ratio
     assert spec.model_version == "deepseek_v4"
 
 

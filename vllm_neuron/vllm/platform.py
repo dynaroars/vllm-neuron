@@ -32,6 +32,14 @@ else:
 
 logger = logging.getLogger(__name__)
 
+# vLLM's upstream default for ParallelConfig.cp_kv_cache_interleave_size
+# (token-level interleaving). Verified against vLLM 0.24.0
+# (vllm/config/parallel.py). Used as the "unset" sentinel: DCP replaces it with
+# block_size, and an explicit non-default value is honored/validated as-is.
+# If a future vLLM bump changes this default, revisit the DCP interleave
+# defaulting in update_block_size_for_backend and _validate_dcp_config.
+_UPSTREAM_DCP_INTERLEAVE_DEFAULT = 1
+
 SO_DISABLED_MESSAGE = (
     "Structured outputs were requested, but this Neuron server was started "
     "with additional_config.neuron_config.enable_structured_outputs=false. "
@@ -90,6 +98,84 @@ def _patch_dcp_config_validation():
                     _apply_dcp_patch(mod.ModelConfig)
 
         sys.addaudithook(_audit_hook)
+
+
+# Detects an explicit `optimization_level` kwarg on the offline `LLM()`
+# constructor. vLLM's own EngineArgs/VllmConfig defaulting can't distinguish
+# "caller passed O2" from "O2 is just the dataclass default" once the value
+# lands on VllmConfig, so we capture the signal one layer up -- from the raw
+# kwargs dict `LLM.__init__` forwards into `EngineArgs(**kwargs)` -- while it
+# still carries that information. Mirrors the CLI-side `sys.argv` check in
+# `apply_config_platform_defaults` below for the offline API.
+_llm_init_explicit_optimization_level = False
+_llm_init_patched = False
+
+
+def _patch_llm_init_optimization_level():
+    """Patch LLM.__init__ to record whether `optimization_level` was passed.
+
+    Called during plugin registration, where `vllm.entrypoints.llm` usually
+    can't be imported yet (circular import: it pulls in `vllm.config`,
+    which isn't finished initializing while the platform plugin is still
+    being resolved). Unlike the DCP patch's `sys.addaudithook` fallback --
+    whose "import" event fires *before* the target module is registered in
+    `sys.modules`, so a later re-check inside the same hook invocation sees
+    nothing and the patch silently never lands -- this wraps `__import__`
+    itself and checks `sys.modules` right after each real import call
+    returns, when the module is guaranteed fully loaded. Self-removes after
+    the first successful patch.
+    """
+    global _llm_init_patched
+    if _llm_init_patched:
+        return
+    _llm_init_patched = True
+
+    try:
+        from vllm.entrypoints.llm import LLM
+
+        _apply_llm_init_patch(LLM)
+    except (ImportError, AttributeError):
+        import builtins
+
+        _orig_import = builtins.__import__
+        _applied = [False]
+
+        def _tracking_import(name, globals=None, locals=None, fromlist=(), level=0):
+            result = _orig_import(name, globals, locals, fromlist, level)
+            if not _applied[0]:
+                mod = sys.modules.get("vllm.entrypoints.llm")
+                if mod is not None and hasattr(mod, "LLM"):
+                    _applied[0] = True
+                    builtins.__import__ = _orig_import
+                    _apply_llm_init_patch(mod.LLM)
+            return result
+
+        builtins.__import__ = _tracking_import
+
+
+def _apply_llm_init_patch(LLM):
+    """Monkey-patch LLM.__init__ to set a module-level flag around the call.
+
+    `EngineArgs`/`VllmConfig` construction happens synchronously inside the
+    original `__init__` (no fork yet), so `apply_config_platform_defaults`
+    can read the flag while it's still set.
+    """
+    if getattr(LLM.__dict__.get("__init__"), "_neuron_optlevel_patched", False):
+        return
+
+    _orig_init = LLM.__init__
+
+    def _patched_init(self, *args, **kwargs):
+        global _llm_init_explicit_optimization_level
+        prev = _llm_init_explicit_optimization_level
+        _llm_init_explicit_optimization_level = "optimization_level" in kwargs
+        try:
+            _orig_init(self, *args, **kwargs)
+        finally:
+            _llm_init_explicit_optimization_level = prev
+
+    _patched_init._neuron_optlevel_patched = True
+    LLM.__init__ = _patched_init
 
 
 def _apply_dcp_patch(ModelConfig):
@@ -222,14 +308,14 @@ class NeuronPlatform(Platform):
                 num_kv_heads=1,
                 head_size=512,
                 dtype=torch.bfloat16,
-                compress_ratio=4,
+                tokens_per_state=4,
             ),
             MLAAttentionSpec(
                 block_size=128,
                 num_kv_heads=1,
                 head_size=512,
                 dtype=torch.bfloat16,
-                compress_ratio=128,
+                tokens_per_state=128,
             ),
             SlidingWindowMLASpec(
                 block_size=32,
@@ -266,15 +352,35 @@ class NeuronPlatform(Platform):
     device_control_env_var: str = "NEURON_VISIBLE_DEVICES"
     _device_count: int = -1
     _termination_timeout_patched: bool = False
-    # Max embeds a single image can produce. Set once in check_and_update_config.
-    # None means "no vision validation". In embed (post-merge) space so
-    # validate_request can compare directly against mm_pos.length.
+    # Max embeds one multimodal item can produce. Set once in
+    # check_and_update_config. None means "no encoder validation". In embed
+    # (post-merge) space, so validate_request can compare directly against
+    # mm_pos.get_num_embeds().
     _max_embeds_per_image: int | None = None
     # Structured outputs are request-level, while the SO-off perf mode is a
     # server-level compile choice. Validate requests before they reach the
     # engine so a bad request returns a normal request error.
     _enable_structured_outputs: bool = False
     _deepseek_dense_csa_bound = None
+
+    @classmethod
+    def import_kernels(cls) -> None:
+        """Import platform C kernels without leaking the caller's stack.
+
+        The base implementation passes the live ImportError to
+        ``logger.warning_once``, whose ``lru_cache`` retains the exception --
+        and through ``__traceback__`` every frame on the import path,
+        including the ``LLM`` instance under construction. ``vllm._C`` never
+        exists on Neuron, so that would pin each process's first ``LLM``
+        (and its EngineCore, and its NeuronCores) until interpreter exit.
+        Suppress the imports without capturing the exception instead.
+        """
+        import contextlib
+
+        with contextlib.suppress(ImportError):
+            import vllm._C  # noqa: F401
+        with contextlib.suppress(ImportError):
+            import vllm._moe_C_stable_libtorch  # noqa: F401
 
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
@@ -287,6 +393,14 @@ class NeuronPlatform(Platform):
         """Register Neuron model architectures before ModelConfig validation."""
         import os
 
+        from vllm_neuron.vllm.model_runner_v2_policy import (
+            patch_vllm_config_for_neuron,
+        )
+
+        # VllmConfig.__post_init__ reads and validates this property, so install
+        # the Neuron policy before ModelConfig validation constructs the config.
+        patch_vllm_config_for_neuron()
+
         if os.environ.get("VLLM_NEURON_SYNTHETIC_MODEL") == "1":
             from vllm.model_executor.models.registry import ModelRegistry
 
@@ -294,57 +408,170 @@ class NeuronPlatform(Platform):
                 "SyntheticNeuronModel",
                 "vllm_neuron.model.synthetic:SyntheticNeuronModel",
             )
+            # SyntheticStackedNeuronModel (GK stacked-KV DI adaptor test) is a
+            # SyntheticNeuronModel subclass; register it under the same synthetic
+            # gate so it resolves in every worker subprocess.
+            ModelRegistry.register_model(
+                "SyntheticStackedNeuronModel",
+                "vllm_neuron.model.synthetic:SyntheticStackedNeuronModel",
+            )
 
     @classmethod
     def update_block_size_for_backend(cls, vllm_config: "VllmConfig") -> None:
-        """Default block_size to 32 for Neuron when the user didn't override."""
+        """Default block_size to 32 for Neuron when the user didn't override.
+
+        Also default the DCP KV-cache interleave size to the (now-final)
+        block_size. This runs in the worker after upstream has settled
+        block_size, so block_size is authoritative here — unlike
+        check_and_update_config, which runs on earlier passes where block_size
+        may still be the upstream default. Keying on the upstream interleave
+        default (1) both leaves a user's explicit value alone (CLI or offline
+        override_neuron_config) and avoids re-clobbering across passes.
+        """
         cache_config = vllm_config.cache_config
-        if cache_config.user_specified_block_size:
-            return
-        cache_config.block_size = 32
+        if not cache_config.user_specified_block_size:
+            cache_config.block_size = 32
+
+        parallel_config = vllm_config.parallel_config
+        if (
+            parallel_config.decode_context_parallel_size > 1
+            and parallel_config.cp_kv_cache_interleave_size
+            == _UPSTREAM_DCP_INTERLEAVE_DEFAULT
+        ):
+            parallel_config.cp_kv_cache_interleave_size = cache_config.block_size
 
     @classmethod
     def apply_config_platform_defaults(cls, vllm_config: "VllmConfig") -> None:
-        """Default optimization_level to O1 on Neuron (vLLM defaults to O2).
+        """Default the optimization level to O2 on the native route.
 
-        O1 preserves the optlevel vllm-neuron has always compiled with.
-        vLLM doesn't track whether the user set the level explicitly, so an
-        explicit O2 is detected from argv (CLI only); other levels pass
-        through. Offline LLM(optimization_level=O2) is indistinguishable
-        from the default and also maps to O1 — pass O3 to force -O3.
+        vLLM defaults optimization_level to O2. The native (backend=neuron)
+        route keeps O2. -O1 has nondeterministic instruction scheduling that
+        makes native compiles flaky, so the native route compiles at O2.
+        The XLA route keeps its O1 default.
+
+        An explicit level is always honored: `--optimization-level` (CLI) or
+        the offline `LLM(optimization_level=...)` API (detected via
+        `_llm_init_explicit_optimization_level`).
+
+        TODO: address the -O1 issue so the native route does not need a
+        different default.
         """
         from vllm.config.vllm import OptimizationLevel
 
-        explicit = any(a.startswith("--optimization-level") for a in sys.argv)
+        explicit = (
+            any(a.startswith("--optimization-level") for a in sys.argv)
+            or _llm_init_explicit_optimization_level
+        )
+        # Record the signal for the model runner. An explicit level from the
+        # caller must win over a model's per-graph default (see
+        # compiler_args_for). This hook is the only point where the signal is
+        # valid: the CLI argv and the offline-API flag are both still readable
+        # here, before EngineArgs defaulting hides them.
+        vllm_config._neuron_optimization_level_explicit = explicit
         if explicit:
             logger.info(
                 "Explicit --optimization-level: keeping O%s",
                 vllm_config.optimization_level.value,
             )
             return
-        # Not explicit on the CLI. Non-O2 values can only come from the
-        # offline API — respect them; only the ambiguous default lowers.
+        # The native route keeps vLLM's O2 default. Do not downgrade it.
+        if envs.is_native_backend():
+            logger.info(
+                "Using default optimization level O%s on the Neuron native route",
+                vllm_config.optimization_level.value,
+            )
+            return
+        # XLA route: keep the historical O1 default. Non-O2 values come only
+        # from the offline API, so lower the ambiguous O2 default alone.
         if vllm_config.optimization_level == OptimizationLevel.O2:
             vllm_config.optimization_level = OptimizationLevel.O1
-            logger.info("Defaulting optimization level to O1 on Neuron")
+            logger.info("Defaulting optimization level to O1 on the XLA route")
+
+    @classmethod
+    def _resolve_ec_producer_encoder_cache_size(
+        cls, vllm_config: "VllmConfig", model_config, scheduler_config
+    ) -> None:
+        """Derive the encoder-cache budget from the block count on an EC producer.
+
+        Upstream derives ``scheduler_config.encoder_cache_size`` from
+        ``max_num_batched_tokens``, a language-model batching budget. That fits one
+        engine that encodes an item and consumes it itself, because the item leaves
+        the cache after the prefill that reads it.
+
+        A disaggregated vision engine instead holds each encoded item until a remote
+        prefill engine pulls it. Its cache must cover every item that is encoded but
+        not read yet, which the batching budget cannot express.
+
+        This runs before the engine builds the scheduler and the model runner, so
+        both the scheduler's EncoderCacheManager and the worker's device buffer
+        follow the new size.
+
+        A consumer and a monolithic engine keep the upstream value. Upstream also
+        raises the budget to hold one largest single item, so a block count below
+        that item has no effect.
+
+        Args:
+            vllm_config: The engine configuration.
+            model_config: The model configuration, for the vision merge factor.
+            scheduler_config: The scheduler configuration to update.
+        """
+        ec_config = getattr(vllm_config, "ec_transfer_config", None)
+        if ec_config is None or not ec_config.is_ec_producer:
+            return
+
+        encoder_config_dict = vllm_config.additional_config.get("encoder_neuron_config")
+        if not encoder_config_dict:
+            return
+        num_blocks = encoder_config_dict.get("encoder_cache_num_blocks")
+        if not num_blocks:
+            return
+
+        from vllm_neuron.model.neuron_config import EncoderNeuronConfig
+        from vllm_neuron.utils.mm_utils import get_encoder_cache_block_size
+
+        encoder_config = EncoderNeuronConfig.from_dict(encoder_config_dict)
+        # One block is scratch: it absorbs encoder padding writes and never holds
+        # an item, so it cannot count toward the budget.
+        cache_block_size = get_encoder_cache_block_size(
+            model_config.hf_config, encoder_config.encoder_attention_block_size
+        )
+        budget = (num_blocks - 1) * cache_block_size
+        if budget <= scheduler_config.encoder_cache_size:
+            return
+
+        logger.info(
+            "Encoder-cache budget for this encoder-cache producer: %d -> %d embeds "
+            "(%d blocks of %d). The default comes from max_num_batched_tokens, "
+            "which does not cover the items a remote consumer has not read yet.",
+            scheduler_config.encoder_cache_size,
+            budget,
+            num_blocks - 1,
+            cache_block_size,
+        )
+        scheduler_config.encoder_cache_size = budget
 
     @classmethod
     def _resolve_vision_auto_config(
         cls, vllm_config: "VllmConfig", model_config
     ) -> None:
-        """Auto-generate vision token buckets when not explicitly configured. Only called for models with hf_config.vision_config."""
-        from vllm_neuron.model.neuron_config import VisionNeuronConfig
+        """Auto-generate vision token buckets when not explicitly configured.
+
+        Vision only: each value counts pre-merge vision tokens, and an audio
+        encoder counts blocks in the same field. The caller gates on
+        ``hasattr(hf_config, "vision_config")``.
+        """
+        from vllm_neuron.model.neuron_config import EncoderNeuronConfig
         from vllm_neuron.utils.bucket_utils import (
-            get_default_num_vision_tokens_buckets,
+            get_default_num_encoder_input_buckets,
             next_power_of_2,
         )
 
-        if "vision_neuron_config" not in vllm_config.additional_config:
-            vllm_config.additional_config["vision_neuron_config"] = {}
-        vnc_dict = vllm_config.additional_config["vision_neuron_config"]
-        block_size = vnc_dict.get(
-            "vision_attention_block_size",
-            VisionNeuronConfig.vision_attention_block_size,
+        if "encoder_neuron_config" not in vllm_config.additional_config:
+            vllm_config.additional_config["encoder_neuron_config"] = {}
+        encoder_config_dict = vllm_config.additional_config["encoder_neuron_config"]
+        block_size = encoder_config_dict.get(
+            "encoder_attention_block_size",
+            EncoderNeuronConfig.encoder_attention_block_size,
         )
 
         mm_config = getattr(model_config, "multimodal_config", None)
@@ -352,88 +579,131 @@ class NeuronPlatform(Platform):
         if mm_config and mm_config.mm_processor_kwargs:
             user_max_pixels = mm_config.mm_processor_kwargs.get("max_pixels")
         if user_max_pixels:
-            from vllm_neuron.utils.vision_utils import get_max_pixels_token_count
+            from vllm_neuron.utils.mm_utils import get_max_pixels_token_count
 
             per_image_tokens = get_max_pixels_token_count(
                 model_config.hf_config, user_max_pixels
             )
             if per_image_tokens is not None and per_image_tokens > block_size:
                 block_size = next_power_of_2(per_image_tokens)
-                vnc_dict["vision_attention_block_size"] = block_size
+                encoder_config_dict["encoder_attention_block_size"] = block_size
                 logger.warning(
                     "Block size increased to %d to fit max_pixels=%d. Performance may be degraded for lower-resolution inputs.",
                     block_size,
                     user_max_pixels,
                 )
 
-        if vnc_dict.get("num_vision_tokens_buckets"):
-            if vnc_dict.get("max_vision_seq_len"):
+        if encoder_config_dict.get("num_encoder_input_buckets"):
+            if encoder_config_dict.get("max_encoder_seq_len"):
                 raise ValueError(
-                    "Cannot set both num_vision_tokens_buckets and max_vision_seq_len in vision_neuron_config. Use num_vision_tokens_buckets for explicit control, or max_vision_seq_len to cap auto-generated buckets."
+                    "Cannot set both num_encoder_input_buckets and max_encoder_seq_len in encoder_neuron_config. Use num_encoder_input_buckets for explicit control, or max_encoder_seq_len to cap auto-generated buckets."
                 )
-            max_explicit = max(vnc_dict["num_vision_tokens_buckets"])
+            max_explicit = max(encoder_config_dict["num_encoder_input_buckets"])
             if max_explicit < block_size:
                 raise ValueError(
-                    f"Largest bucket ({max_explicit}) is smaller than vision_attention_block_size ({block_size}). Increase num_vision_tokens_buckets or reduce max_pixels."
+                    f"Largest bucket ({max_explicit}) is smaller than encoder_attention_block_size ({block_size}). Increase num_encoder_input_buckets or reduce max_pixels."
                 )
             return
 
-        from vllm_neuron.utils.vision_utils import get_vision_token_merge_factor
+        from vllm_neuron.utils.mm_utils import get_vision_token_merge_factor
 
         merge_factor = get_vision_token_merge_factor(model_config.hf_config)
         max_model_len = vllm_config.model_config.max_model_len
         max_bucket = next_power_of_2(max_model_len * merge_factor)
 
-        max_vision_seq_len = vnc_dict.get("max_vision_seq_len") or block_size
-        if max_vision_seq_len < block_size:
+        max_encoder_seq_len = (
+            encoder_config_dict.get("max_encoder_seq_len") or block_size
+        )
+        if max_encoder_seq_len < block_size:
             raise ValueError(
-                f"max_vision_seq_len ({max_vision_seq_len}) must be >= "
-                f"vision_attention_block_size ({block_size})."
+                f"max_encoder_seq_len ({max_encoder_seq_len}) must be >= "
+                f"encoder_attention_block_size ({block_size})."
             )
-        max_bucket = min(max_bucket, max_vision_seq_len)
+        max_bucket = min(max_bucket, max_encoder_seq_len)
 
-        buckets = get_default_num_vision_tokens_buckets(max_bucket, block_size)
-        vnc_dict["num_vision_tokens_buckets"] = buckets
+        buckets = get_default_num_encoder_input_buckets(max_bucket, block_size)
+        encoder_config_dict["num_encoder_input_buckets"] = buckets
 
         logger.info(
-            "Auto-generated vision buckets %s (max_model_len=%d, max_vision_seq_len=%d).",
+            "Auto-generated encoder buckets %s (max_model_len=%d, max_encoder_seq_len=%d).",
             buckets,
             max_model_len,
-            max_vision_seq_len,
+            max_encoder_seq_len,
         )
-        if max_vision_seq_len < next_power_of_2(max_model_len * merge_factor):
+        if max_encoder_seq_len < next_power_of_2(max_model_len * merge_factor):
             logger.info(
-                "Vision buckets are capped by max_vision_seq_len=%d. "
-                "Set max_vision_seq_len in vision_neuron_config to increase.",
-                max_vision_seq_len,
+                "Encoder buckets are capped by max_encoder_seq_len=%d. "
+                "Set max_encoder_seq_len in encoder_neuron_config to increase.",
+                max_encoder_seq_len,
             )
 
-    @staticmethod
-    def _reject_v2_model_runner() -> None:
-        """Reject an explicit request for vLLM's V2 model runner.
+    # Deprecated encoder option names, mapped to current name.
+    _DEPRECATED_ENCODER_OPTIONS = {
+        "num_vision_tokens_buckets": "num_encoder_input_buckets",
+        "vision_attention_block_size": "encoder_attention_block_size",
+        "max_vision_seq_len": "max_encoder_seq_len",
+    }
 
-        Neuron always runs its own v1-style NeuronModelRunner and has no V2 model
-        runner. When V2 is enabled, the base scheduler stops sending
-        CachedRequestData.all_token_ids, which our worker reads -- so honoring V2
-        would crash mid-decode with a KeyError -> EngineDeadError. The plugin's
-        _init_backend defaults VLLM_USE_V2_MODEL_RUNNER to "0" so V2 is never
-        turned on implicitly; this guard catches the case where a user sets it
-        truthy explicitly, failing fast with an actionable message instead of the
-        confusing runtime crash.
-        """
-        raw = os.environ.get("VLLM_USE_V2_MODEL_RUNNER")
-        if raw is not None and raw.strip().lower() in ("1", "true", "yes", "on"):
-            raise ValueError(
-                "VLLM_USE_V2_MODEL_RUNNER is set to a truthy value, but the "
-                "Neuron platform does not implement vLLM's V2 model runner "
-                "(it always uses the v1-style NeuronModelRunner). Unset the "
-                "variable or set VLLM_USE_V2_MODEL_RUNNER=0."
+    @classmethod
+    def _migrate_deprecated_encoder_config(cls, vllm_config: "VllmConfig") -> None:
+        """Accept the old ``vision_neuron_config`` option names."""
+
+        additional_config = vllm_config.additional_config
+        if "vision_neuron_config" in additional_config:
+            if additional_config.get("encoder_neuron_config"):
+                raise ValueError(
+                    "'vision_neuron_config' is deprecated and conflicts with "
+                    "'encoder_neuron_config'. Remove 'vision_neuron_config'."
+                )
+            logger.warning(
+                "'vision_neuron_config' is deprecated. Its value applies as "
+                "'encoder_neuron_config'. Rename the option to "
+                "'encoder_neuron_config'."
             )
+            additional_config["encoder_neuron_config"] = additional_config.pop(
+                "vision_neuron_config"
+            )
+
+        encoder_config = additional_config.get("encoder_neuron_config")
+        if not isinstance(encoder_config, dict):
+            return
+
+        for old_name, new_name in cls._DEPRECATED_ENCODER_OPTIONS.items():
+            if old_name not in encoder_config:
+                continue
+            if new_name in encoder_config:
+                raise ValueError(
+                    f"'{old_name}' is deprecated and conflicts with "
+                    f"'{new_name}'. Remove '{old_name}'."
+                )
+            logger.warning(
+                "'%s' is deprecated. Its value applies as '%s'. Rename the "
+                "option to '%s'.",
+                old_name,
+                new_name,
+                new_name,
+            )
+            encoder_config[new_name] = encoder_config.pop(old_name)
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
         """Configure vLLM for vLLM Neuron platform."""
-        cls._reject_v2_model_runner()
+        from vllm_neuron.vllm.model_runner_v2_policy import (
+            cache_neuron_model_runner_decision,
+            patch_engine_core_for_neuron,
+        )
+
+        # Resolve once on the server while the config still contains its full
+        # parallelism state. Config copies then carry this bool to child processes.
+        cache_neuron_model_runner_decision(vllm_config)
+        # EngineCore uses spawn and does not inherit class patches; its wrapper
+        # reinstalls the getter before upstream can normalize DP state.
+        patch_engine_core_for_neuron()
+
+        # EPD patch for VE SHM receive, no-op for non-EPD setups
+        from vllm_neuron.vllm.patches.epd_shm_patch import apply_epd_shm_patch
+
+        apply_epd_shm_patch()
 
         # Assert the upstream symbols the platform-config patches below depend on
         # still look the way they expect. Runs first so drift is reported before
@@ -441,6 +711,18 @@ class NeuronPlatform(Platform):
         apply_phase(Phase.PLATFORM_CONFIG)
 
         cls._patch_termination_timeouts()
+
+        cache_config = vllm_config.cache_config
+        if (
+            cache_config is not None
+            and envs.get_kv_headroom_env() is not None
+            and cache_config.gpu_memory_utilization != 1.0
+        ):
+            logger.info(
+                "Neuron uses a KV cache headroom budget. "
+                "gpu_memory_utilization is set to 1.0."
+            )
+            cache_config.gpu_memory_utilization = 1.0
 
         model_config = vllm_config.model_config
         if model_config is None:
@@ -459,7 +741,70 @@ class NeuronPlatform(Platform):
         if model_config.multimodal_config is not None:
             os.environ.setdefault("OMP_NUM_THREADS", str(min(8, os.cpu_count() or 1)))
 
+        # Rename each deprecated encoder option before any code reads it.
+        cls._migrate_deprecated_encoder_config(vllm_config)
+
         neuron_config = vllm_config.additional_config.get("neuron_config", {})
+
+        # vLLM-Neuron owns the GPT-OSS decode giga-kernel selection; the customer
+        # does not set gk_decode. Derive it here, where kv_transfer_config is
+        # available, and write it to the shared neuron_config dict so the model
+        # factory and the NIXL connector observe the same decision.
+        architectures = getattr(model_config.hf_config, "architectures", None) or []
+        if "GptOssForCausalLM" in architectures:
+            from vllm_neuron.model.gpt_oss.factory import should_use_gk_decode
+            from torch_neuronx.utils import get_platform_target
+
+            kv_cfg = vllm_config.kv_transfer_config
+            kv_role = kv_cfg.kv_role if kv_cfg is not None else None
+            neuron_config = vllm_config.additional_config.setdefault(
+                "neuron_config", {}
+            )
+            neuron_config["gk_decode"] = should_use_gk_decode(
+                neuron_config.get("quantization"), get_platform_target(), kv_role
+            )
+            if neuron_config["gk_decode"]:
+                # envs.py forces NKILIB_EXPERIMENTAL_ATTN_TKG_NO_SWAP=1 on
+                # every process as the Qwen3-MoE packed-KV workaround.
+                # The GPT-OSS decode giga-kernel is correct only on nkilib's
+                # default QK-swap path. On the non-swap path, its single-pass
+                # attention over a long prior context returns wrong values.
+                # The model then loses the prompt. Restore the default here.
+                # This runs in the launcher process, before the engine and
+                # worker processes inherit the environment and import
+                # nkilib. nkilib reads the variable once at import time.
+                # The write is unconditional on purpose: an explicit "1" in
+                # the environment is indistinguishable from the envs.py
+                # default, and the giga-kernel decode must not run on the
+                # non-swap path. Log it, so the trace shows the kernel path.
+                logger.info(
+                    "[gk_decode] Set NKILIB_EXPERIMENTAL_ATTN_TKG_NO_SWAP=0: "
+                    "the giga-kernel decode uses the kernel default QK-swap "
+                    "attention path."
+                )
+                os.environ["NKILIB_EXPERIMENTAL_ATTN_TKG_NO_SWAP"] = "0"
+
+        # Qwen3-ASR runs the Whisper mel/fbank extractor (torch.stft, OpenMP)
+        # during multimodal encoder-budget profiling in scheduler init. Under
+        # the default fork start method, the threaded STFT deadlocks in the
+        # forked EngineCore. Force spawn so this profiling runs in a clean
+        # process. Scope this to Qwen3-ASR; other models keep fork.
+        if "Qwen3ASRForConditionalGeneration" in architectures:
+            os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+
+        # vLLM-Neuron owns the decode-only weight decision; the customer does not
+        # set decode_only_weights. A model reads it to skip its prefill-only
+        # weight copies. The gate matches the prefill-warmup gate in
+        # NeuronWorker.compile_or_warm_up_model: a kv_consumer pool traces no
+        # prefill graph, so its prefill weights are unreachable HBM. A kv_both
+        # pool serves prefill too, so it keeps them.
+        kv_cfg = vllm_config.kv_transfer_config
+        # kv_role == "kv_consumer" is the same test as
+        # `is_kv_consumer and not is_kv_producer`, because kv_both sets both.
+        decode_only = bool(kv_cfg is not None and kv_cfg.kv_role == "kv_consumer")
+        neuron_config = vllm_config.additional_config.setdefault("neuron_config", {})
+        neuron_config["decode_only_weights"] = decode_only
+
         enable_structured_outputs = neuron_config.get(
             "enable_structured_outputs", False
         )
@@ -469,6 +814,36 @@ class NeuronPlatform(Platform):
                 f"got {enable_structured_outputs}"
             )
         cls._enable_structured_outputs = enable_structured_outputs
+
+        # JF decoding was initially built for xgrammar only. vLLM-Neuron also
+        # supports llguidance, but it is not yet compatible with JF decoding.
+        if neuron_config.get("max_jump_forward_tokens", 0) > 0:
+            # guard for none for SO
+            so_config = vllm_config.structured_outputs_config
+            backend = so_config.backend if so_config is not None else None
+            if backend != "xgrammar":
+                raise ValueError(
+                    "max_jump_forward_tokens > 0 requires the xgrammar structured "
+                    "outputs backend, but the configured backend is "
+                    f"'{backend}'. Set structured_outputs_config.backend to "
+                    "'xgrammar' or disable jump-forward decoding."
+                )
+
+        # Jump-forward and speculative decoding are mutually exclusive. Resolve the
+        # conflict here, on the shared neuron_config dict, before the engine-core and
+        # worker processes each build their own NeuronConfig from it -- so both the
+        # scheduler and the model runner observe max_jump_forward_tokens=0 and the
+        # worker skips warming the (now unused) JF NEFF.
+        if (
+            neuron_config.get("max_jump_forward_tokens", 0) > 0
+            and vllm_config.speculative_config is not None
+        ):
+            logger.warning(
+                "max_jump_forward_tokens > 0 and speculative decoding are both "
+                "configured, despite being mutually exclusive. "
+                "Defaulting to spec-decoding only."
+            )
+            neuron_config["max_jump_forward_tokens"] = 0
 
         # Component DP on dense models needs the MoE/DP engine path to
         # preserve data_parallel_size across engine core subprocesses.
@@ -522,19 +897,26 @@ class NeuronPlatform(Platform):
         if hasattr(model_config.hf_config, "vision_config"):
             cls._resolve_vision_auto_config(vllm_config, model_config)
 
-        # Compute per-image embed limit for request validation.
-        # Buckets are in raw-token space; mm_pos.length is in embed space.
-        # Convert once here: max_embeds = max_bucket / merge_factor.
-        vision_config_dict = vllm_config.additional_config.get("vision_neuron_config")
-        if vision_config_dict:
-            buckets = vision_config_dict.get("num_vision_tokens_buckets")
+        # Compute the per-item embed limit for request validation.
+        # get_max_encoder_embed_budget converts the buckets to embed-token space.
+        # Vision buckets are raw pre-merge tokens. Audio buckets are block
+        # counts. The model applies the correct conversion for each modality,
+        # so it replaces the vision-only max_bucket / merge_factor formula.
+        encoder_config_dict = vllm_config.additional_config.get("encoder_neuron_config")
+        if encoder_config_dict:
+            buckets = encoder_config_dict.get("num_encoder_input_buckets")
             if buckets:
-                from vllm_neuron.utils.vision_utils import (
-                    get_vision_token_merge_factor,
+                from vllm_neuron.model.neuron_config import EncoderNeuronConfig
+                from vllm_neuron.utils.mm_utils import get_max_encoder_embed_budget
+
+                encoder_cfg = EncoderNeuronConfig.from_dict(encoder_config_dict)
+                cls._max_embeds_per_image = get_max_encoder_embed_budget(
+                    model_config.hf_config, encoder_cfg
                 )
 
-                merge_factor = get_vision_token_merge_factor(model_config.hf_config)
-                cls._max_embeds_per_image = max(buckets) // max(merge_factor, 1)
+        cls._resolve_ec_producer_encoder_cache_size(
+            vllm_config, model_config, scheduler_config
+        )
 
         if envs.VLLM_NEURON_RUNTIME_INPUT_SNAPSHOT_ENABLE:
             # Capture copies a forward's inputs to host via a standalone op run
@@ -621,13 +1003,14 @@ class NeuronPlatform(Platform):
                 num_embeds = mm_pos.get_num_embeds()
                 if num_embeds > cls._max_embeds_per_image:
                     raise ValueError(
-                        f"A {modality} in this request produces "
-                        f"{num_embeds} embedding tokens, which exceeds "
-                        f"the maximum supported by the compiled vision "
-                        f"encoder ({cls._max_embeds_per_image}). Reduce the "
-                        f"image resolution (e.g. set max_pixels in "
-                        f"mm_processor_kwargs) or increase "
-                        f"num_vision_tokens_buckets in vision_neuron_config."
+                        f"One {modality} item in this request produces "
+                        f"{num_embeds} embedding tokens. This value is more "
+                        f"than the maximum that the compiled encoder "
+                        f"supports ({cls._max_embeds_per_image}). Send a "
+                        f"smaller {modality} item, or increase "
+                        f"num_encoder_input_buckets in "
+                        f"encoder_neuron_config. For an image, you can also "
+                        f"set max_pixels in mm_processor_kwargs."
                     )
 
     @classmethod
@@ -823,6 +1206,7 @@ class NeuronPlatform(Platform):
             neuron_config.get("attention_dp_size", 1) > 1
             or neuron_config.get("embedding_dp_size", 1) > 1
             or neuron_config.get("mlp_dp_size", 1) > 1
+            or neuron_config.get("draft_mlp_dp_size", 1) > 1
             or neuron_config.get("lm_head_dp_size", 1) > 1
         )
 
@@ -858,11 +1242,30 @@ class NeuronPlatform(Platform):
             "attention_dp_size": neuron_config.get("attention_dp_size", 1),
             "embedding_dp_size": neuron_config.get("embedding_dp_size", 1),
             "mlp_dp_size": neuron_config.get("mlp_dp_size", 1),
+            "draft_mlp_dp_size": neuron_config.get("draft_mlp_dp_size", 1),
             "lm_head_dp_size": neuron_config.get("lm_head_dp_size", 1),
         }
         active = {k: v for k, v in dp_configs.items() if v > 1}
         if not active:
             return
+
+        # On a MoE model the experts shard with EP, so mlp_dp_size only
+        # duplicates the rows of the static cross-DP-EP dispatch. The all2all-v
+        # dispatch is exempt: it keeps the rows sequence parallel and never
+        # gathers over the DP group.
+        expert_parallel = (
+            vllm_config.parallel_config.enable_expert_parallel
+            or neuron_config.get("ep_degree", 1) > 1
+        )
+        all2all = neuron_config.get("all2all_backend") == "neuron"
+        if dp_configs["mlp_dp_size"] > 1 and expert_parallel and not all2all:
+            raise ValueError(
+                f"mlp_dp_size ({dp_configs['mlp_dp_size']}) must be 1 with "
+                "expert parallelism and the static cross-DP-EP dispatch. A MoE "
+                "model shards its experts with EP, so mlp_dp_size only "
+                "duplicates the dispatch rows. Set draft_mlp_dp_size to shard "
+                'the Eagle3 draft MLP instead, or set all2all_backend="neuron".'
+            )
 
         kv_config = vllm_config.kv_transfer_config
         if kv_config is None:
@@ -1152,6 +1555,43 @@ class NeuronPlatform(Platform):
                 f"mesh covers every rank (tp={tp_size}, dcp={dcp_size})"
             )
 
+        # Neuron DCP requires the KV-cache interleave granularity to equal the
+        # physical block size (the segmented-CP kernel and the slot-mapping
+        # ownership math both assume block-granular interleaving). The default is
+        # applied in update_block_size_for_backend (which runs in the worker,
+        # where block_size is final); here we only reject an explicit, conflicting
+        # value. The default sentinel (1) is left alone so the not-yet-defaulted
+        # early passes of check_and_update_config don't false-positive — the
+        # worker's update_block_size_for_backend replaces it with block_size.
+        block_size = vllm_config.cache_config.block_size
+        interleave_size = vllm_config.parallel_config.cp_kv_cache_interleave_size
+        if (
+            interleave_size != _UPSTREAM_DCP_INTERLEAVE_DEFAULT
+            and interleave_size != block_size
+        ):
+            raise ValueError(
+                "DCP requires cp_kv_cache_interleave_size to equal the physical "
+                f"KV cache block size (interleave={interleave_size}, "
+                f"block_size={block_size}). Omit --cp-kv-cache-interleave-size to "
+                "default it to block_size, or set it to match --block-size."
+            )
+
+        # TEMPORARY: DCP ownership is computed from one active position per request.
+        # Lifting this needs that math generalized to a token span, not just this
+        # gate deleted (with test_dcp_with_speculative_decoding_rejected).
+        if vllm_config.speculative_config is not None:
+            raise ValueError(
+                "DCP does not support speculative decoding. Disable speculative "
+                "decoding or set decode_context_parallel_size=1."
+            )
+
+        # NOTE: whether a DCP prefill can consume an FP8 KV cache is model
+        # specific (it depends on the attention kernel the model routes to and
+        # whether that model wrote a packed layout), so it is NOT validated here
+        # in the shared DCP config check. Each model enforces its own rule in its
+        # modeling code — e.g. llama3 calls
+        # ``_validate_dcp_prefill_kv_cache`` (rejects FP8 unless packed).
+
         if tp_size > num_q_heads:
             logger.warning(
                 "tensor_parallel_size (%d) > num_attention_heads (%d). "
@@ -1258,6 +1698,16 @@ class NeuronPlatform(Platform):
         kv_config = vllm_config.kv_transfer_config
         if kv_config is None:
             return
+        if kv_config.kv_connector == "NixlConnector":
+            # The base connector cannot register Neuron's K/V-slab cache
+            # layout (it assumes one packed region per layer); the Neuron
+            # subclass registers two regions per layer. Redirect so every
+            # nixl deployment gets the layout-aware connector.
+            kv_config.kv_connector = "NeuronNixlConnector"
+            logger.info(
+                "Neuron platform: redirecting kv_connector NixlConnector "
+                "-> NeuronNixlConnector (Neuron K/V-slab cache layout)"
+            )
         if (
             kv_config.kv_connector == "NeuronNixlConnector"
             and not kv_config.kv_connector_module_path

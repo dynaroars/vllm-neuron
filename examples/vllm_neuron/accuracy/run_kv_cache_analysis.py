@@ -63,6 +63,7 @@ from vllm_neuron.accuracy.kv_cache_analysis import (
     reconstruct_contiguous_kv,
     aggregate_kv_bc_across_prompts,
     cleanup_kv_snapshot,
+    enable_kv_snapshot,
 )
 from vllm_neuron.accuracy.kv_cache_visualize import (
     export_html_report as export_kv_html_report,
@@ -450,6 +451,11 @@ def main():
     )
     kv_config = extract_vllm_kv_cache_config(llm)
     generate_fn = make_generate_fn(llm, args.num_tokens)
+
+    # Arm block-table snapshotting BEFORE any generate(): a request's block
+    # rows can be freed before generate() returns, and only an armed forward
+    # pass keeps the host-side copy that extract_vllm_block_tables reads.
+    enable_kv_snapshot(llm)
 
     # --- Per-prompt analysis ---
     all_meta = []

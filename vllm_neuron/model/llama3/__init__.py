@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from .config import LlamaConfig
-from .factory import Eagle3LlamaForCausalLM, LlamaForCausalLM
+from .factory import Eagle3LlamaForCausalLM, LlamaForCausalLM, PEagleLlamaForCausalLM
 from .model import (
     LlamaAttention,
     LlamaMLP,
@@ -13,6 +13,7 @@ __all__ = [
     "LlamaConfig",
     "LlamaForCausalLM",
     "Eagle3LlamaForCausalLM",
+    "PEagleLlamaForCausalLM",
     "LlamaAttention",
     "LlamaMLP",
     "LlamaRMSNorm",

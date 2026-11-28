@@ -27,11 +27,16 @@ Why this exists:
        ``_TP`` and creates Neuron groups in one shot.
 """
 
+import contextlib
 import logging
 from contextlib import contextmanager
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 import vllm.distributed.parallel_state as vllm_parallel_state
+
+if TYPE_CHECKING:
+    import torch
 from vllm.distributed import (
     ensure_model_parallel_initialized,
     init_distributed_environment,
@@ -39,10 +44,269 @@ from vllm.distributed import (
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     get_world_group,
-    init_model_parallel_group,
 )
 
+from vllm_neuron.parallel.neuron_group_coordinator import NeuronGroupCoordinator
+
 logger = logging.getLogger(__name__)
+
+_TRN2_PHYSICAL_NCS_PER_DEVICE = 8
+
+_SWEPT_GROUP_NAMES = frozenset(
+    {
+        "neuron_encoder_dp",
+        "neuron_attention_dp",
+    }
+)
+
+# Rank strides that Trn2 refuses, per LNC degree.
+# Measured: 98 shapes on trn2.48xlarge, both degrees.
+_REFUSED_STRIDES_BY_LNC: dict[int, frozenset[int]] = {
+    2: frozenset({2, 8, 32}),  # 4 cores per device; strides 1, 4 and 16 work
+    1: frozenset({2, 4, 16, 64}),  # 8 cores per device; strides 1, 8 and 32 work
+}
+
+
+def _group_stride(ranks: list[int]) -> int | None:
+    """Return the constant rank stride of a group, or None when it varies."""
+    if len(ranks) < 2:
+        return 1
+    stride = ranks[1] - ranks[0]
+    for a, b in zip(ranks, ranks[1:]):
+        if b - a != stride:
+            return None
+    return stride
+
+
+def _trn2_group_shape_is_supported(ranks: list[int], lnc: int) -> bool:
+    """Tell if a sweep measured this rank group as refused on Trn2.
+
+    Trn2 only. The strides come from a Trn2 sweep, so a False here is not a
+    verdict for Inf2, Trn1 or Trn3. The caller checks the family first.
+
+    Returns True for every shape the sweep did not measure as refused, so this
+    reports a known-bad configuration and does not predict a new one.
+
+    Args:
+        ranks: The global ranks of one group, in ascending order.
+        lnc: The LNC degree the process runs at, 1 or 2.
+
+    Returns:
+        bool: False when the sweep measured this shape as refused.
+
+    Examples:
+        >>> _trn2_group_shape_is_supported([0, 4, 8, 12], lnc=2)
+        True
+        >>> _trn2_group_shape_is_supported([0, 4, 8, 12], lnc=1)
+        False
+    """
+    refused = _REFUSED_STRIDES_BY_LNC.get(lnc)
+    if refused is None or len(ranks) < 2:
+        return True  # unknown degree, or nothing to check
+
+    stride = _group_stride(ranks)
+    if stride is None:
+        return True  # no constant stride, so outside the measured set
+
+    cores_per_device = _TRN2_PHYSICAL_NCS_PER_DEVICE // lnc
+    if ranks[0] // cores_per_device == ranks[-1] // cores_per_device:
+        return True  # one device, and every such group passed
+
+    return stride not in refused
+
+
+def _check_group_shapes(group_ranks: list[list[int]], group_name: str | None) -> None:
+    """Stop, or warn, when a rank group matches a shape that Trn2 refuses."""
+    from vllm_neuron import envs
+
+    if envs.VLLM_NEURON_CPU_MODE:
+        return
+
+    from vllm_neuron.utils.hardware_config import (
+        get_instance_family,
+        get_logical_nc_config,
+    )
+
+    try:
+        if get_instance_family() != "trn2":
+            return
+    except RuntimeError as e:
+        logger.warning(
+            "Cannot read the instance family (%s). Skipping the Trn2 "
+            "group-shape check for the process group %r.",
+            e,
+            group_name,
+        )
+        return
+
+    lnc = get_logical_nc_config()
+    cores_per_device = _TRN2_PHYSICAL_NCS_PER_DEVICE // lnc
+
+    for ranks in group_ranks:
+        ordered = sorted(ranks)
+        if _trn2_group_shape_is_supported(ordered, lnc):
+            continue
+        detail = (
+            f"Process group {group_name!r} has the ranks {ordered} and a stride "
+            f"of {_group_stride(ordered)}. A sweep measured this shape as "
+            f"unsupported on Trn2 at LNC {lnc}, where one device holds "
+            f"{cores_per_device} logical cores. The runtime cannot build a "
+            f"collective for it, and it aborts at NEFF load. Use a stride of 1, "
+            f"or of {'4 or 16' if lnc == 2 else '8 or 32'}."
+        )
+        if group_name in _SWEPT_GROUP_NAMES:
+            raise ValueError(detail)
+        logger.warning("%s", detail)
+        return
+
+
+def init_model_parallel_group(
+    group_ranks: list[list[int]],
+    local_rank: int,
+    backend: str,
+    use_message_queue_broadcaster: bool = False,
+    group_name: str | None = None,
+    use_device_communicator: bool = True,
+    use_all2all: bool = False,
+    mesh: list[list[int]] | None = None,
+) -> GroupCoordinator:
+    """Create a Neuron GroupCoordinator that declares its full replica mesh.
+
+    Drop-in replacement for vLLM's ``init_model_parallel_group`` that builds a
+    :class:`NeuronGroupCoordinator` so every group registers its full partition
+    (the mesh) for SPMD-consistent XLA collective lowering. The mesh defaults to
+    ``group_ranks`` and may be overridden via ``mesh`` for the rare case where
+    the partition passed to the coordinator is not itself the intended mesh.
+
+    Args:
+        group_ranks: The complete partition of the world into replica groups.
+        local_rank: Local device rank.
+        backend: Distributed backend (e.g. "gloo").
+        use_message_queue_broadcaster: Passed through to the coordinator.
+        group_name: Optional group name.
+        use_device_communicator: Whether to build a device communicator.
+        mesh: Explicit full mesh; defaults to ``group_ranks``.
+
+    Returns:
+        The constructed :class:`NeuronGroupCoordinator`.
+
+    Example:
+        >>> tp = init_model_parallel_group([[0, 1], [2, 3]], 0, "gloo")
+
+    """
+    _check_group_shapes(group_ranks, group_name)
+    return NeuronGroupCoordinator(
+        group_ranks=group_ranks,
+        local_rank=local_rank,
+        torch_distributed_backend=backend,
+        use_device_communicator=use_device_communicator,
+        use_message_queue_broadcaster=use_message_queue_broadcaster,
+        group_name=group_name,
+        use_all2all=use_all2all,
+        mesh=mesh,
+    )
+
+
+_vllm_factory_patched = False
+
+
+def _patch_vllm_init_model_parallel_group() -> None:
+    """Route vLLM's own group creation through the mesh-declaring factory.
+
+    vLLM's ``initialize_model_parallel`` builds its internal groups (_TP, _DP,
+    _EP, _DCP, _PP, ...) by calling the module-global
+    ``init_model_parallel_group``. Those groups can be non-world-spanning (e.g.
+    the cross-DP _DP group ``[[0,4],[1,5],[2,6],[3,7]]``) and are resolved by
+    mesh-needing collectives, so they must declare their full partition too.
+
+    We cannot edit vLLM, so we replace that module attribute with the Neuron
+    factory (which builds :class:`NeuronGroupCoordinator`, defaulting the mesh to
+    each group's ``group_ranks``). Idempotent; safe to call before every
+    ``initialize_model_parallel``.
+
+    Example:
+        >>> _patch_vllm_init_model_parallel_group()
+    """
+    global _vllm_factory_patched
+    if _vllm_factory_patched:
+        return
+    vllm_parallel_state.init_model_parallel_group = init_model_parallel_group
+    _vllm_factory_patched = True
+    logger.debug("Patched vllm.distributed.parallel_state.init_model_parallel_group")
+
+
+_vllm_world_group_patched = False
+
+
+def init_world_group(
+    ranks: list[int], local_rank: int, backend: str
+) -> GroupCoordinator:
+    """Build the world group as a mesh-declaring Neuron coordinator.
+
+    Drop-in replacement for vLLM's ``init_world_group``, matching its arguments
+    exactly (including ``use_device_communicator=False`` and
+    ``group_name="world"``) so the only difference is the class: a
+    :class:`NeuronGroupCoordinator`, which declares its mesh and therefore
+    exposes the ``rank_in_group_tensor`` property.
+
+    That property matters because the a2av token-permute and combine-reduce read
+    ``get_world_group().rank_in_group_tensor`` to derive per-rank token offsets
+    at runtime. Leaving ``_WORLD`` as a bare ``GroupCoordinator`` would make
+    those reads hit an un-typed instance attribute instead.
+
+    Args:
+        ranks: All world ranks.
+        local_rank: Local device rank.
+        backend: Distributed backend.
+
+    Returns:
+        The world :class:`NeuronGroupCoordinator`.
+
+    Example:
+        >>> world = init_world_group([0, 1, 2, 3], 0, "gloo")
+    """
+    return NeuronGroupCoordinator(
+        group_ranks=[ranks],
+        local_rank=local_rank,
+        torch_distributed_backend=backend,
+        use_device_communicator=False,
+        group_name="world",
+    )
+
+
+def _patch_vllm_init_world_group() -> None:
+    """Route vLLM's world-group creation through the Neuron coordinator.
+
+    ``init_distributed_environment`` builds ``_WORLD`` via the module-global
+    ``init_world_group``, which is separate from ``init_model_parallel_group``
+    and so needs its own patch. Idempotent; must run before
+    ``init_distributed_environment``.
+
+    Example:
+        >>> _patch_vllm_init_world_group()
+    """
+    global _vllm_world_group_patched
+    if _vllm_world_group_patched:
+        return
+    vllm_parallel_state.init_world_group = init_world_group
+    _vllm_world_group_patched = True
+    logger.debug("Patched vllm.distributed.parallel_state.init_world_group")
+
+
+def _install_mesh_patches() -> None:
+    """Re-install the replica-mesh patches at a distributed-init entry point.
+
+    Delegates to ``vllm_neuron.vllm.patches.replica_mesh_patch``, which owns both
+    hooks (see that module for why they are needed and why they run at import
+    time). Re-applied here because torch_xla rebinds ``dist.new_group`` at its
+    own import time, which can land after vllm_neuron was imported and drop our
+    wrapper. Both hooks are idempotent.
+    """
+    from vllm_neuron.vllm.patches.replica_mesh_patch import (
+        apply_replica_mesh_patches,
+    )
+
+    apply_replica_mesh_patches()
 
 
 # ---------------------------------------------------------------------------
@@ -72,10 +336,16 @@ _NEURON_MLP_TP: GroupCoordinator | None = None
 # MLP DP group (cross-DP column for mlp_dp_size)
 _NEURON_MLP_DP: GroupCoordinator | None = None
 
-# Vision TP group (TP * vision_dp_size ranks, or same as global TP when vision_tp == text_tp)
-_NEURON_VISION_TP: GroupCoordinator | None = None
-# Vision DP group (column group across vision DP ranks at same TP position)
-_NEURON_VISION_DP: GroupCoordinator | None = None
+# Draft MLP TP group (TP * draft_mlp_dp_size ranks, passed as tp_group to the
+# Eagle3 draft MLP)
+_NEURON_DRAFT_MLP_TP: GroupCoordinator | None = None
+# Draft MLP DP group (cross-DP column for draft_mlp_dp_size)
+_NEURON_DRAFT_MLP_DP: GroupCoordinator | None = None
+
+# Encoder TP group (TP * encoder_dp_size ranks, or same as global TP when encoder_tp == text_tp)
+_NEURON_ENCODER_TP: GroupCoordinator | None = None
+# Encoder DP group (column group across encoder DP ranks at same TP position)
+_NEURON_ENCODER_DP: GroupCoordinator | None = None
 # DCP KV group (same heads, different tokens — AllGather Q + LSE correction here)
 _NEURON_DCP_KV_GROUP: GroupCoordinator | None = None
 # DCP TP group (different heads, same tokens — SP and weight sharding here)
@@ -114,74 +384,6 @@ _ORIGINAL_DESTROY_MODEL_PARALLEL = None
 # ---------------------------------------------------------------------------
 
 
-def uses_noncontiguous_mesh(world_size: int, row_size: int) -> bool:
-    """Return True when the TRN2 non-contiguous 2D mesh is active."""
-    from vllm_neuron import envs
-
-    return not envs.VLLM_NEURON_SWITCH_CC and world_size == 64 and row_size == 8
-
-
-_TRN2_MESH = [
-    [0, 1, 2, 3, 12, 13, 14, 15],
-    [4, 5, 6, 7, 8, 9, 10, 11],
-    [16, 17, 18, 19, 28, 29, 30, 31],
-    [20, 21, 22, 23, 24, 25, 26, 27],
-    [32, 33, 34, 35, 44, 45, 46, 47],
-    [36, 37, 38, 39, 40, 41, 42, 43],
-    [48, 49, 50, 51, 60, 61, 62, 63],
-    [52, 53, 54, 55, 56, 57, 58, 59],
-]
-
-_TRN2_RANK_TO_COL = [0] * 64
-_TRN2_RANK_TO_ROW = [0] * 64
-for _row_idx, _row in enumerate(_TRN2_MESH):
-    for _col, _rank in enumerate(_row):
-        _TRN2_RANK_TO_COL[_rank] = _col
-        _TRN2_RANK_TO_ROW[_rank] = _row_idx
-
-
-def rank_to_col(rank, row_size: int, world_size: int):
-    """Map a global rank to its column position (EP-TP local rank) in the 2D mesh.
-
-    On TRN2's non-contiguous 8x8 mesh the column position cannot be derived
-    by simple ``rank % row_size``. This helper uses a lookup table derived
-    from the mesh so it's obviously correct.
-
-    Works with both Python ints and torch Tensors (for FX-traceable paths).
-    """
-    if uses_noncontiguous_mesh(world_size, row_size):
-        import torch
-
-        if isinstance(rank, torch.Tensor):
-            col_map = torch.tensor(
-                _TRN2_RANK_TO_COL, dtype=torch.int32, device=rank.device
-            )
-            return col_map[rank.long()]
-        return _TRN2_RANK_TO_COL[rank]
-    return rank % row_size
-
-
-def rank_to_row(rank, row_size: int, world_size: int):
-    """Map a global rank to its row position (EP rank) in the 2D mesh.
-
-    On TRN2's non-contiguous 8x8 mesh the row position cannot be derived
-    by simple ``rank // row_size``. This helper uses a lookup table derived
-    from the mesh so it's obviously correct.
-
-    Works with both Python ints and torch Tensors (for FX-traceable paths).
-    """
-    if uses_noncontiguous_mesh(world_size, row_size):
-        import torch
-
-        if isinstance(rank, torch.Tensor):
-            row_map = torch.tensor(
-                _TRN2_RANK_TO_ROW, dtype=torch.int32, device=rank.device
-            )
-            return row_map[rank.long()]
-        return _TRN2_RANK_TO_ROW[rank]
-    return rank // row_size
-
-
 def _build_2d_mesh(
     ranks: list[int],
     row_size: int,
@@ -208,10 +410,22 @@ def _build_2d_mesh(
       row_groups: [[0,1,2,3], [4,5,6,7]]
       col_groups: [[0,4], [1,5], [2,6], [3,7]]
     """
+    from vllm_neuron import envs
+
     total = row_size * num_rows
 
-    if uses_noncontiguous_mesh(total, row_size):
-        mesh = _TRN2_MESH
+    # Special case: 8x8 topology for TRN2
+    if not envs.VLLM_NEURON_SWITCH_CC and total == 64 and row_size == 8:
+        mesh = [
+            [0, 1, 2, 3, 12, 13, 14, 15],
+            [4, 5, 6, 7, 8, 9, 10, 11],
+            [16, 17, 18, 19, 28, 29, 30, 31],
+            [20, 21, 22, 23, 24, 25, 26, 27],
+            [32, 33, 34, 35, 44, 45, 46, 47],
+            [36, 37, 38, 39, 40, 41, 42, 43],
+            [48, 49, 50, 51, 60, 61, 62, 63],
+            [52, 53, 54, 55, 56, 57, 58, 59],
+        ]
     else:
         mesh = [ranks[i * row_size : (i + 1) * row_size] for i in range(num_rows)]
 
@@ -486,8 +700,9 @@ def _create_neuron_groups(
     embedding_dp_size: int = 1,
     lm_head_dp_size: int = 1,
     mlp_dp_size: int = 1,
-    vision_tp_size: int = 1,
-    vision_dp_size: int = 1,
+    draft_mlp_dp_size: int | None = None,
+    encoder_tp_size: int = 1,
+    encoder_dp_size: int = 1,
     nnodes: int = 1,
 ) -> None:
     """
@@ -501,7 +716,8 @@ def _create_neuron_groups(
     global _NEURON_EMBEDDING_TP, _NEURON_EMBEDDING_DP
     global _NEURON_LM_HEAD_TP, _NEURON_LM_HEAD_DP
     global _NEURON_MLP_TP, _NEURON_MLP_DP
-    global _NEURON_VISION_TP, _NEURON_VISION_DP
+    global _NEURON_DRAFT_MLP_TP, _NEURON_DRAFT_MLP_DP
+    global _NEURON_ENCODER_TP, _NEURON_ENCODER_DP
     global _WIDE_EP
     global _NEURON_DCP_KV_GROUP
     global _NEURON_INTER_NODE_POSITIONAL_PEER
@@ -764,6 +980,13 @@ def _create_neuron_groups(
     )
     _NEURON_LM_HEAD_TP = _get_component_tp_group(lm_head_dp_size, "neuron_lm_head_tp")
     _NEURON_MLP_TP = _get_component_tp_group(mlp_dp_size, "neuron_mlp_tp")
+    # The caches above return the target group when the degrees match, so equal
+    # degrees create nothing new.
+    if draft_mlp_dp_size is None:
+        draft_mlp_dp_size = mlp_dp_size
+    _NEURON_DRAFT_MLP_TP = _get_component_tp_group(
+        draft_mlp_dp_size, "neuron_draft_mlp_tp"
+    )
 
     # Build DP column groups, reusing when sizes match
     _dp_col_cache: dict[int, GroupCoordinator] = {}
@@ -788,42 +1011,43 @@ def _create_neuron_groups(
     _NEURON_EMBEDDING_DP = _get_dp_col_group(embedding_dp_size, "neuron_embedding_dp")
     _NEURON_LM_HEAD_DP = _get_dp_col_group(lm_head_dp_size, "neuron_lm_head_dp")
     _NEURON_MLP_DP = _get_dp_col_group(mlp_dp_size, "neuron_mlp_dp")
+    _NEURON_DRAFT_MLP_DP = _get_dp_col_group(draft_mlp_dp_size, "neuron_draft_mlp_dp")
 
-    # --- Vision TP group ---
-    # When vision_tp_size equals tp_size, reuse the global TP group (no new group needed).
-    # When vision_tp_size differs, create a separate group.
-    if vision_tp_size > 0 and vision_tp_size != tp_size:
-        # Vision uses a different TP degree — create its own group
-        # Each vision TP group has vision_tp_size ranks
+    # --- Encoder TP group ---
+    # When encoder_tp_size equals tp_size, reuse the global TP group (no new group needed).
+    # When encoder_tp_size differs, create a separate group.
+    if encoder_tp_size > 0 and encoder_tp_size != tp_size:
+        # Encoder uses a different TP degree — create its own group
+        # Each encoder TP group has encoder_tp_size ranks
         # TODO: This assumes contiguous rank layout (valid for single-node
-        # trn2.48xlarge). For multi-node, derive vision TP groups from the
+        # trn2.48xlarge). For multi-node, derive encoder TP groups from the
         # actual TP group topology instead of hardcoded contiguous ranges.
-        num_vision_tp_groups = world_size // vision_tp_size
-        vision_tp_groups = [
-            list(range(i * vision_tp_size, (i + 1) * vision_tp_size))
-            for i in range(num_vision_tp_groups)
+        num_encoder_tp_groups = world_size // encoder_tp_size
+        encoder_tp_groups = [
+            list(range(i * encoder_tp_size, (i + 1) * encoder_tp_size))
+            for i in range(num_encoder_tp_groups)
         ]
-        _NEURON_VISION_TP = init_model_parallel_group(
-            vision_tp_groups, local_rank, backend, group_name="neuron_vision_tp"
+        _NEURON_ENCODER_TP = init_model_parallel_group(
+            encoder_tp_groups, local_rank, backend, group_name="neuron_encoder_tp"
         )
     else:
-        _NEURON_VISION_TP = None  # will fall back to get_tp_group()
+        _NEURON_ENCODER_TP = None  # will fall back to get_tp_group()
 
-    # --- Vision DP group ---
-    # When vision_dp_size > 1, create a column group of ranks at the same TP
-    # position across vision DP groups. Used for scatter/gather of vision blocks.
-    # E.g., world_size=16, vision_tp=4, vision_dp=4:
+    # --- Encoder DP group ---
+    # When encoder_dp_size > 1, create a column group of ranks at the same TP
+    # position across encoder DP groups. Used for scatter/gather of encoder blocks.
+    # E.g., world_size=16, encoder_tp=4, encoder_dp=4:
     #   TP groups: [0,1,2,3], [4,5,6,7], [8,9,10,11], [12,13,14,15]
     #   DP columns: [0,4,8,12], [1,5,9,13], [2,6,10,14], [3,7,11,15]
-    if vision_dp_size > 1:
-        vision_dp_col_groups = _build_dp_column_group_ranks(
-            world_size, vision_tp_size, vision_dp_size
+    if encoder_dp_size > 1:
+        encoder_dp_col_groups = _build_dp_column_group_ranks(
+            world_size, encoder_tp_size, encoder_dp_size
         )
-        _NEURON_VISION_DP = init_model_parallel_group(
-            vision_dp_col_groups, local_rank, backend, group_name="neuron_vision_dp"
+        _NEURON_ENCODER_DP = init_model_parallel_group(
+            encoder_dp_col_groups, local_rank, backend, group_name="neuron_encoder_dp"
         )
     else:
-        _NEURON_VISION_DP = None
+        _NEURON_ENCODER_DP = None
 
 
 def _cpu_only_backend(backend: str) -> str:
@@ -1038,7 +1262,10 @@ def _patch_getters() -> None:
     vllm_parallel_state.get_neuron_mlp_dp_group = get_neuron_mlp_dp_group
     vllm_parallel_state.get_neuron_mlp_dp_size = get_neuron_mlp_dp_size
     vllm_parallel_state.get_neuron_mlp_dp_rank = get_neuron_mlp_dp_rank
-    vllm_parallel_state.get_neuron_vision_tp_group = get_neuron_vision_tp_group
+    vllm_parallel_state.get_neuron_draft_mlp_tp_group = get_neuron_draft_mlp_tp_group
+    vllm_parallel_state.get_neuron_draft_mlp_dp_group = get_neuron_draft_mlp_dp_group
+    vllm_parallel_state.get_neuron_draft_mlp_dp_size = get_neuron_draft_mlp_dp_size
+    vllm_parallel_state.get_neuron_encoder_tp_group = get_neuron_encoder_tp_group
     vllm_parallel_state.get_wide_ep_group = get_wide_ep_group
     vllm_parallel_state.get_neuron_dcp_kv_group = get_neuron_dcp_kv_group
     vllm_parallel_state.get_neuron_dcp_tp_group = get_neuron_dcp_tp_group
@@ -1080,8 +1307,9 @@ def init_neuron_distributed_environment(
     embedding_dp_size: int = 1,
     lm_head_dp_size: int = 1,
     mlp_dp_size: int = 1,
-    vision_tp_size: int = 1,
-    vision_dp_size: int = 1,
+    draft_mlp_dp_size: int | None = None,
+    encoder_tp_size: int = 1,
+    encoder_dp_size: int = 1,
     nnodes: int = 1,
     timeout: timedelta | None = None,
     num_hidden_layers: int | None = None,
@@ -1109,8 +1337,10 @@ def init_neuron_distributed_environment(
         embedding_dp_size: Embedding data-parallelism degree.
         lm_head_dp_size: LM head data-parallelism degree.
         mlp_dp_size: MLP data-parallelism degree.
-        vision_tp_size: Vision TP degree (default 1 means no vision TP).
-        vision_dp_size: Vision DP degree (default 1 means no vision DP).
+        draft_mlp_dp_size: Eagle3 draft MLP data-parallelism degree. None
+            inherits mlp_dp_size.
+        encoder_tp_size: Encoder TP degree (default 1 means no encoder TP).
+        encoder_dp_size: Encoder DP degree (default 1 means no encoder DP).
         nnodes: Number of nodes in the deployment.
         num_hidden_layers: Decoder-layer count of the model being served.
             Required when ``pipeline_parallel_size > 1`` so the layers can be
@@ -1118,6 +1348,10 @@ def init_neuron_distributed_environment(
         pipeline_layer_counts: Optional explicit per-stage layer counts. See
             ``vllm_neuron.parallel.pipeline.partition_layers``.
     """
+    # 0. Install the SPMD mesh patches before any process group is created, so
+    # every group (Neuron + vLLM-internal) declares its full replica mesh.
+    _install_mesh_patches()
+
     # 1. vLLM distributed init (dist.init_process_group + _WORLD)
     # The world group spans every stage, so under pipeline parallelism it must
     # not name the Neuron backend: that would run a device barrier across hosts
@@ -1174,8 +1408,9 @@ def init_neuron_distributed_environment(
         embedding_dp_size,
         lm_head_dp_size,
         mlp_dp_size,
-        vision_tp_size,
-        vision_dp_size,
+        draft_mlp_dp_size,
+        encoder_tp_size,
+        encoder_dp_size,
         nnodes,
     )
 
@@ -1274,6 +1509,10 @@ def _reinit_vllm_model_parallel(
         decode_context_parallel_size=dcp_size,
     )
     vllm_config = VllmConfig(parallel_config=parallel_config)
+    # Ensure vLLM's internal groups (_TP, _DP, _EP, _DCP, ...) also declare their
+    # full replica mesh — some (e.g. cross-DP _DP) are non-world-spanning and are
+    # resolved by mesh-needing XLA collectives.
+    _install_mesh_patches()
     with set_current_vllm_config(vllm_config):
         vllm_parallel_state.initialize_model_parallel(
             tensor_model_parallel_size=tp_size,
@@ -1290,8 +1529,9 @@ def initialize_neuron_parallel_state(
     embedding_dp_size: int = 1,
     lm_head_dp_size: int = 1,
     mlp_dp_size: int = 1,
-    vision_tp_size: int = 1,
-    vision_dp_size: int = 1,
+    draft_mlp_dp_size: int | None = None,
+    encoder_tp_size: int = 1,
+    encoder_dp_size: int = 1,
     dcp_size: int = 1,
     nnodes: int = 1,
     pipeline_parallel_size: int = 1,
@@ -1321,8 +1561,10 @@ def initialize_neuron_parallel_state(
         embedding_dp_size: Embedding data-parallelism degree.
         lm_head_dp_size: LM head data-parallelism degree.
         mlp_dp_size: MLP data-parallelism degree.
-        vision_tp_size: Vision TP degree (default 1, full DP).
-        vision_dp_size: Vision DP degree (1 means no vision DP).
+        draft_mlp_dp_size: Eagle3 draft MLP data-parallelism degree. None
+            inherits mlp_dp_size.
+        encoder_tp_size: Encoder TP degree (default 1, full DP).
+        encoder_dp_size: Encoder DP degree (1 means no encoder DP).
         nnodes: Number of nodes in the deployment.
         pipeline_parallel_size: Pipeline parallelism degree.
         num_hidden_layers: Decoder-layer count, required when
@@ -1336,6 +1578,9 @@ def initialize_neuron_parallel_state(
     if is_initialized():
         logger.warning("Neuron parallel state already initialized, skipping.")
         return
+
+    # Install the SPMD mesh patches before any process group is created.
+    _install_mesh_patches()
 
     # Bootstrap vLLM's parallel state if needed (test path)
     if tp_global_ranks is not None:
@@ -1373,12 +1618,202 @@ def initialize_neuron_parallel_state(
         embedding_dp_size,
         lm_head_dp_size,
         mlp_dp_size,
-        vision_tp_size,
-        vision_dp_size,
+        draft_mlp_dp_size,
+        encoder_tp_size,
+        encoder_dp_size,
         nnodes,
     )
     _patch_getters()
     _patch_destroy()
+
+
+def shard_select(
+    x: "torch.Tensor",
+    dim: int,
+    group: GroupCoordinator,
+    n_shards: int | None = None,
+    rank: "torch.Tensor | None" = None,
+) -> "torch.Tensor":
+    """SPMD-safe equivalent of ``x[rank * chunk : (rank + 1) * chunk]`` on ``dim``.
+
+    Slice/narrow bounds must be trace-time ints, so a Python-int rank bakes a
+    per-rank constant into the graph and splinters the compile cache into one
+    NEFF per rank. Deriving the offset from the group's stamped rank tensor keeps
+    it a runtime graph input, so every rank traces an identical graph.
+
+    Owns the dtype/shape handling (the stamp is ``int32[1]`` because NKI rejects
+    0-D shapes) so call sites don't repeat ``.to(torch.int64).reshape(())``.
+
+    Args:
+        x: Tensor to shard.
+        dim: Dimension to shard along.
+        group: Process group whose ``rank_in_group`` selects the shard.
+        n_shards: Number of shards. Defaults to ``group.world_size``; pass
+            explicitly when the shard count differs from the group size.
+        rank: Optional rank tensor within ``group``. The function uses
+            ``group.rank_in_group_tensor`` when this value is ``None``.
+            Pass this value to derive all group ranks from one graph input.
+
+    Returns:
+        ``x``'s shard for this rank, of length ``x.shape[dim] // n_shards``.
+
+    Example:
+        >>> local = shard_select(hidden_states, 0, get_neuron_mlp_dp_group())
+    """
+    import torch
+
+    n = n_shards if n_shards is not None else group.world_size
+    total = x.shape[dim]
+    if total % n != 0:
+        raise ValueError(
+            f"shard_select: dim {dim} has size {total}, not divisible by "
+            f"{n} shards (group={getattr(group, 'unique_name', group)})."
+        )
+    chunk = total // n
+    # Keep the rank tensor 1-D (shape (1,)) — do NOT ``.reshape(())`` to a 0-D
+    # scalar. Under chunked prefill (max_num_batched_tokens < max_model_len)
+    # torch.compile constant-folds a 0-D reshape into a Python scalar and bakes
+    # ``slice(rank*chunk, (rank+1)*chunk)`` into the FX graph per rank,
+    # splintering the compile cache. The 1-D form broadcasts through arange +
+    # add without collapsing, so every rank traces one identical graph.
+    rank_tensor = group.rank_in_group_tensor if rank is None else rank
+    offset = rank_tensor.to(torch.int64) * chunk
+    idx = torch.arange(chunk, device=x.device, dtype=torch.int64) + offset
+    return x.index_select(dim, idx)
+
+
+def stamp_spmd_rank_tensors(device) -> list:
+    """Stamp every process group's rank_in_group as an on-device int32 tensor.
+
+    Enables SPMD compatibility: torch.compile treats rank_in_group_tensor as a
+    graph input, so all ranks share one graph. An int ``rank_in_group`` would bake
+    in a per-rank constant instead. Models read it via
+    ``group.rank_in_group_tensor`` (or ``shard_select``, which owns the dtype
+    and shape handling).
+
+    Returns the stamped tensors so the caller can keep them alive.
+
+    Args:
+        device: Target device for the stamped tensors (e.g. ``"neuron:0"``).
+
+    Returns:
+        The list of stamped ``rank_in_group_tensor`` tensors (one per group).
+
+    Example:
+        >>> ranks = stamp_spmd_rank_tensors("neuron:0")
+    """
+    import torch
+    from vllm.distributed import parallel_state as ps
+
+    # ps._groups is a vLLM-internal dict (name -> weakref[GroupCoordinator]),
+    # confirmed present with this shape in the pinned vLLM 0.24.0. It is not
+    # public API: if a future vLLM pin renames or restructures it, this loop
+    # raises AttributeError at call time (fail-loud), which surfaces at
+    # distributed-init rather than as a later confusing meta/device rank-tensor
+    # collision. Re-verify on every vLLM version bump.
+    stamped: list[torch.Tensor] = []
+    names: list[str] = []
+    for name, group_ref in list(ps._groups.items()):
+        group = group_ref()
+        if group is None:
+            continue
+        if getattr(group, "rank_in_group_tensor", None) is None:
+            # Stamp as a 1-D tensor of shape (1,); this is more friendly for NKI, which rejects 0-D shape ()
+            group.rank_in_group_tensor = torch.tensor(
+                [group.rank_in_group], dtype=torch.int32, device=device
+            )
+        stamped.append(group.rank_in_group_tensor)
+        names.append(f"{name}(r={group.rank_in_group},ws={group.world_size})")
+    logger.info("SPMD rank tensors stamped on %d groups: %s", len(names), names)
+    return stamped
+
+
+def try_get_rank_in_group_tensor(group: GroupCoordinator):
+    """Return ``group``'s stamped rank tensor, or ``None`` if it has none.
+
+    Named accessor for the "stamped-or-None" contract, so callers that must
+    tolerate an unstamped group (direct non-SPMD entry points that skip
+    ``stamp_spmd_rank_tensors``) don't reach into the attribute with a bare
+    ``getattr(group, "rank_in_group_tensor", None)`` and silently swallow the
+    property's deliberate ``AttributeError``.
+
+    Unlike reading ``group.rank_in_group_tensor`` directly -- which raises
+    ``AttributeError`` on an unstamped :class:`NeuronGroupCoordinator` to stop a
+    per-rank CPU tensor leaking into a traced graph -- this returns ``None`` so
+    the caller can pick a trace-safe fallback (e.g. a tensor built from the
+    eager ``rank_in_group`` int). Prefer reading the property directly on the
+    SPMD path where a missing stamp is a bug worth failing on.
+
+    Args:
+        group: Process group to read the stamped rank tensor from.
+
+    Returns:
+        The 1-D int32 ``rank_in_group_tensor`` if stamped, else ``None``.
+
+    Example:
+        >>> t = try_get_rank_in_group_tensor(get_world_group())
+        >>> rank_id = t % stride if t is not None else _eager_fallback()
+    """
+    try:
+        return group.rank_in_group_tensor
+    except AttributeError:
+        # NeuronGroupCoordinator raises when unstamped; a base vLLM
+        # GroupCoordinator has no such attribute at all. Both mean "no stamp".
+        return None
+
+
+@contextlib.contextmanager
+def spmd_rank_tensors_on_meta():
+    """Temporarily swap every group's ``rank_in_group_tensor`` to the meta device.
+
+    Wrap a meta-device compile/trace with this so the stamped SPMD rank tensors
+    flow into the graph as *meta* graph inputs (matching the meta-swapped model
+    params) instead of the real-device buffers ``stamp_spmd_rank_tensors``
+    installs for runtime. On exit the originals are restored, so the real
+    per-rank value is bound at execution time.
+
+    Why this is needed: ``stamp_spmd_rank_tensors(device)`` stamps each process
+    group's rank tensor on the *real* device (e.g. ``neuron:6``) so it becomes a
+    runtime graph input. But that tensor lives on the vLLM group object, not on
+    the model's params/buffers, so it is NOT touched when the parallel-trace
+    fork-child meta-swaps the model (``_swap_to_meta_no_free`` only walks
+    ``nn.Module`` params/buffers/attrs). During a meta trace the model +
+    synthetic inputs are on meta while the rank tensor stays on neuron, so any
+    ``arange(..., device=meta) + rank_tensor`` (SP token_base_index, EP
+    ``_ep_rank_id``, ``local_expert_indices``, moe_blockwise ``col_start_id``,
+    hierarchical ``current_node`` …) raises "two different devices meta, neuron"
+    (FakeTensor propagation), and even a read-site ``.to(meta)`` fails because
+    the rank tensor is *lifted* as a real-device graph input that the CPU-compile
+    input validator (all inputs must be meta) then rejects.
+
+    Only groups currently on a non-meta device are swapped and restored; groups
+    already on meta (e.g. nested calls, CPU-compile where the stamp device was
+    already meta) are left untouched.
+
+    Example:
+        >>> with spmd_rank_tensors_on_meta():
+        ...     capture_backend_model(**meta_kwargs)  # traces on meta
+    """
+    import torch
+    from vllm.distributed import parallel_state as ps
+
+    saved: list = []
+    for _name, group_ref in list(ps._groups.items()):
+        group = group_ref()
+        if group is None:
+            continue
+        tensor = getattr(group, "rank_in_group_tensor", None)
+        if tensor is None or tensor.device.type == "meta":
+            continue
+        saved.append((group, tensor))
+        group.rank_in_group_tensor = torch.empty(
+            tensor.shape, dtype=tensor.dtype, device="meta"
+        )
+    try:
+        yield
+    finally:
+        for group, tensor in saved:
+            group.rank_in_group_tensor = tensor
 
 
 # ---------------------------------------------------------------------------
@@ -1403,7 +1838,9 @@ def is_initialized() -> bool:
             _NEURON_LM_HEAD_DP,
             _NEURON_MLP_TP,
             _NEURON_MLP_DP,
-            _NEURON_VISION_TP,
+            _NEURON_DRAFT_MLP_TP,
+            _NEURON_DRAFT_MLP_DP,
+            _NEURON_ENCODER_TP,
             _WIDE_EP,
             _NEURON_DCP_KV_GROUP,
             _NEURON_DCP_TP_GROUP,
@@ -1590,25 +2027,52 @@ def get_neuron_mlp_dp_rank() -> int:
     return _NEURON_MLP_DP.rank_in_group
 
 
-def get_neuron_vision_tp_group() -> GroupCoordinator:
-    """Return the Vision TP GroupCoordinator.
+def get_neuron_draft_mlp_tp_group() -> GroupCoordinator:
+    """Return the draft MLP TP GroupCoordinator (TP * draft_mlp_dp_size ranks)."""
+    assert _NEURON_DRAFT_MLP_TP is not None, (
+        "Neuron draft MLP TP group is not initialized. "
+        "Call initialize_neuron_parallel_state() first. The group exists at "
+        "every draft_mlp_dp_size, including 1."
+    )
+    return _NEURON_DRAFT_MLP_TP
 
-    Falls back to the global TP group when no separate vision TP group
-    was created (i.e., vision uses the same TP as text).
+
+def get_neuron_draft_mlp_dp_group() -> GroupCoordinator:
+    """Return the draft MLP DP column GroupCoordinator for this rank."""
+    assert _NEURON_DRAFT_MLP_DP is not None, (
+        "Neuron draft MLP DP group is not initialized. "
+        "Call initialize_neuron_parallel_state() first. The group exists at "
+        "every draft_mlp_dp_size, including 1."
+    )
+    return _NEURON_DRAFT_MLP_DP
+
+
+def get_neuron_draft_mlp_dp_size() -> int:
+    """Return the draft MLP DP degree (1 if not initialized)."""
+    if _NEURON_DRAFT_MLP_DP is None:
+        return 1
+    return _NEURON_DRAFT_MLP_DP.world_size
+
+
+def get_neuron_encoder_tp_group() -> GroupCoordinator:
+    """Return the Encoder TP GroupCoordinator.
+
+    Falls back to the global TP group when no separate encoder TP group
+    was created (i.e., encoder uses the same TP as text).
     """
-    if _NEURON_VISION_TP is None:
+    if _NEURON_ENCODER_TP is None:
         return vllm_parallel_state.get_tp_group()
-    return _NEURON_VISION_TP
+    return _NEURON_ENCODER_TP
 
 
-def get_neuron_vision_dp_group() -> GroupCoordinator | None:
-    """Return the Vision DP GroupCoordinator, or None if vision DP is disabled.
+def get_neuron_encoder_dp_group() -> GroupCoordinator | None:
+    """Return the Encoder DP GroupCoordinator, or None if encoder DP is disabled.
 
-    When vision dp_size > 1, this group contains ranks at the same TP position
-    across vision DP groups. Used for scatter/gather of vision blocks.
-    Returns None when dp_size == 1 (no vision DP).
+    When encoder dp_size > 1, this group contains ranks at the same TP position
+    across encoder DP groups. Used for scatter/gather of encoder blocks.
+    Returns None when dp_size == 1 (no encoder DP).
     """
-    return _NEURON_VISION_DP
+    return _NEURON_ENCODER_DP
 
 
 def get_wide_ep_group() -> GroupCoordinator:
@@ -1707,7 +2171,8 @@ def destroy_neuron_parallel_state() -> None:
     global _NEURON_EMBEDDING_TP, _NEURON_EMBEDDING_DP
     global _NEURON_LM_HEAD_TP, _NEURON_LM_HEAD_DP
     global _NEURON_MLP_TP, _NEURON_MLP_DP
-    global _NEURON_VISION_TP, _NEURON_VISION_DP
+    global _NEURON_DRAFT_MLP_TP, _NEURON_DRAFT_MLP_DP
+    global _NEURON_ENCODER_TP, _NEURON_ENCODER_DP
     global _WIDE_EP
     global _NEURON_DCP_KV_GROUP, _NEURON_DCP_TP_GROUP
     global _NEURON_INTER_NODE_POSITIONAL_PEER
@@ -1740,8 +2205,10 @@ def destroy_neuron_parallel_state() -> None:
         _NEURON_LM_HEAD_DP,
         _NEURON_MLP_TP,
         _NEURON_MLP_DP,
-        _NEURON_VISION_TP,
-        _NEURON_VISION_DP,
+        _NEURON_DRAFT_MLP_TP,
+        _NEURON_DRAFT_MLP_DP,
+        _NEURON_ENCODER_TP,
+        _NEURON_ENCODER_DP,
         _WIDE_EP,
         _NEURON_DCP_KV_GROUP,
         _NEURON_DCP_TP_GROUP,
@@ -1766,7 +2233,9 @@ def destroy_neuron_parallel_state() -> None:
     _NEURON_LM_HEAD_DP = None
     _NEURON_MLP_TP = None
     _NEURON_MLP_DP = None
-    _NEURON_VISION_TP = None
+    _NEURON_DRAFT_MLP_TP = None
+    _NEURON_DRAFT_MLP_DP = None
+    _NEURON_ENCODER_TP = None
     _WIDE_EP = None
     _NEURON_DCP_KV_GROUP = None
     _NEURON_DCP_TP_GROUP = None
@@ -1800,7 +2269,10 @@ def destroy_neuron_parallel_state() -> None:
         "get_neuron_mlp_dp_group",
         "get_neuron_mlp_dp_size",
         "get_neuron_mlp_dp_rank",
-        "get_neuron_vision_tp_group",
+        "get_neuron_draft_mlp_tp_group",
+        "get_neuron_draft_mlp_dp_group",
+        "get_neuron_draft_mlp_dp_size",
+        "get_neuron_encoder_tp_group",
         "get_wide_ep_group",
         "get_neuron_dcp_kv_group",
         "get_neuron_dcp_tp_group",

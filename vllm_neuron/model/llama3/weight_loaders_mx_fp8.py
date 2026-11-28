@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """STATIC_MX Weight Loaders for Llama3.
 
-Clean named-function API for building STATIC_MX weight loaders.
+Clean named-function API for the Llama3 STATIC_MX weight loaders.
 
 Each public function returns a :class:`SafetensorsWeightLoader` that
 internally uses the canonical ``fused_qkv_weight_loader`` or

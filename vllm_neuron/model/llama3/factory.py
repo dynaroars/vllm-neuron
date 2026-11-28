@@ -138,3 +138,54 @@ class Eagle3LlamaForCausalLM(nn.Module):
         """Validate that the configuration is supported. Add rules as needed."""
         # TODO: Add validation rules
         pass
+
+
+class PEagleLlamaForCausalLM(nn.Module):
+    """Factory for P-EAGLE (Parallel-Drafting EAGLE) Llama implementation.
+
+    Routes to PEagleLlamaForCausalLM from peagle_model.py.
+    """
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        start_layer_idx: int,
+        neuron_config: NeuronConfig | None = None,
+    ) -> None:
+        super().__init__()
+        self._model = self._select_implementation(
+            config=config,
+            start_layer_idx=start_layer_idx,
+            neuron_config=neuron_config,
+        )
+
+    def forward(self, *args, **kwargs):
+        return self._model(*args, **kwargs)
+
+    @classmethod
+    def from_configs(
+        cls,
+        config: PretrainedConfig,
+        start_layer_idx: int,
+        neuron_config: NeuronConfig | None = None,
+    ) -> nn.Module:
+        return cls._select_implementation(
+            config=config,
+            start_layer_idx=start_layer_idx,
+            neuron_config=neuron_config,
+        )
+
+    @classmethod
+    def _select_implementation(
+        cls,
+        config: PretrainedConfig,
+        start_layer_idx: int,
+        neuron_config: NeuronConfig | None = None,
+    ) -> nn.Module:
+        from .peagle_model import PEagleLlamaForCausalLM as Model
+
+        return Model.from_configs(
+            config=config,
+            start_layer_idx=start_layer_idx,
+            neuron_config=neuron_config,
+        )

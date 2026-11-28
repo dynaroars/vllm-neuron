@@ -15,6 +15,20 @@ logger = logging.getLogger(__name__)
 
 
 # =============================================================================
+# Supported bucket sizes
+# =============================================================================
+
+# KV segment sizes supported by the segmented attention NKI kernel. Capped at
+# 8192 by kernel SBUF capacity: a segment's KV tile has to be resident, so the
+# ceiling is a hardware limit, not a tuning choice.
+SUPPORTED_KV_SEGMENT_SIZES = {512, 1024, 2048, 4096, 8192}
+# Note: max_num_batched_tokens (the chunked-prefill Q chunk size) is a
+# *separate* axis with no equivalent ceiling. The segment size bounds the KV
+# tile the kernel iterates over; max_num_batched_tokens bounds how many query
+# tokens one scheduler step submits, and is not SBUF-limited.
+
+
+# =============================================================================
 # Default Bucket Generation
 # =============================================================================
 
@@ -38,6 +52,57 @@ def get_default_num_batched_tokens_buckets(max_num_batched_tokens: int) -> list[
     # Always add max_num_batched_tokens as the last bucket
     buckets.append(max_num_batched_tokens)
     return buckets
+
+
+def get_default_kv_segment_size_buckets(
+    max_num_batched_tokens: int,
+    max_model_len: int,
+) -> list[int] | None:
+    """Pick the default kv_segment_size_buckets when the user didn't set them.
+
+    The default mirrors the Q axis: one segment size equal to
+    ``max_num_batched_tokens``, intersected with
+    ``SUPPORTED_KV_SEGMENT_SIZES``. ``max_num_batched_tokens`` is always the
+    largest ``num_batched_tokens`` bucket, and the caller collapses the Q
+    buckets onto this same value when it too is defaulted, so every defaulted
+    compile target lands on the diagonal ``q_active == kv_segment_size``.
+
+    Decoupling the two axes is deliberately opt-in: set
+    ``kv_segment_size_buckets`` explicitly to compile off-diagonal pairs.
+    Defaulting to the whole supported set instead multiplies the prefill
+    compile matrix by ``len(SUPPORTED_KV_SEGMENT_SIZES)`` for every existing
+    caller, because ``_prefill_compile_targets`` takes the cartesian product of
+    the two lists. Warmup then traces all of those graphs in one parallel pass
+    and dies on the shared-compile lock ("Shared compilation timeout after
+    600s") before a single request is served.
+
+    Args:
+        max_num_batched_tokens: Q chunk size, i.e. the largest prefill bucket.
+        max_model_len: Maximum sequence length the model accepts.
+
+    Returns:
+        ``[max_num_batched_tokens]``, or None to leave segmented prefill off
+        when there is no diagonal target to compile:
+
+        - ``max_num_batched_tokens >= max_model_len``: prefill is single-shot,
+          so there is never prior KV to segment over.
+        - ``max_num_batched_tokens`` is not a supported segment size: the only
+          available segment sizes would all be off-diagonal, and that is the
+          caller's choice to make explicitly rather than ours to infer.
+
+    Example:
+        >>> get_default_kv_segment_size_buckets(1024, 16384)
+        [1024]
+        >>> get_default_kv_segment_size_buckets(10240, 10240) is None
+        True
+        >>> get_default_kv_segment_size_buckets(3000, 16384) is None
+        True
+    """
+    if max_num_batched_tokens >= max_model_len:
+        return None
+    if max_num_batched_tokens not in SUPPORTED_KV_SEGMENT_SIZES:
+        return None
+    return [max_num_batched_tokens]
 
 
 def get_default_num_seqs_buckets(max_num_seqs: int) -> list[int]:
@@ -76,21 +141,21 @@ def next_power_of_2(n: int) -> int:
     return 1 << (n - 1).bit_length()
 
 
-def get_default_num_vision_tokens_buckets(
-    max_bucket: int, vision_attention_block_size: int
+def get_default_num_encoder_input_buckets(
+    max_bucket: int, encoder_attention_block_size: int
 ) -> list[int]:
-    """Generate default vision token buckets (power-of-2 from block_size up to max_bucket).
+    """Generate default encoder token buckets (power-of-2 from block_size up to max_bucket).
 
     Args:
         max_bucket: Maximum bucket size (largest bucket).
-        vision_attention_block_size: Starting bucket size.
+        encoder_attention_block_size: Starting bucket size.
 
     Returns:
         List of power-of-2 bucket sizes ending with max_bucket.
         e.g., [2048, 4096, 8192, 16384, 32768, 65536] for max_bucket=65536
     """
     buckets = []
-    bucket = vision_attention_block_size
+    bucket = encoder_attention_block_size
     while bucket < max_bucket:
         buckets.append(bucket)
         bucket *= 2
@@ -320,95 +385,17 @@ def validate_num_seqs_buckets(
     return buckets
 
 
-# Segment sizes currently supported by the segmented attention NKI kernel.
-SUPPORTED_KV_SEGMENT_SIZES = {512, 1024, 2048, 4096, 8192}
-
-# Upper bound on max_model_len for which single-shot prefill
-# (max_num_batched_tokens == max_model_len) is permitted. Above this,
-# chunked / segmented prefill is required.
-MAX_MODEL_LEN_SINGLE_SHOT = 16 * 1024
-
-
-def resolve_segmented_prefill_config(
-    max_num_batched_tokens: int,
-    max_model_len: int,
-) -> tuple[list[int] | None, list[int] | None]:
-    """Decide whether to enable segmented prefill by default.
-
-    Only called when the user did not explicitly set
-    ``kv_segment_size_buckets``.
-
-    Two outcomes:
-
-    - Chunked prefill (``max_num_batched_tokens < max_model_len``):
-      ``max_num_batched_tokens`` must be one of
-      ``SUPPORTED_KV_SEGMENT_SIZES``. Returns
-      ``([max_num_batched_tokens], [max_num_batched_tokens])`` — the
-      caller should auto-enable segmented prefill with these buckets.
-    - Single-shot prefill (``max_num_batched_tokens >= max_model_len``):
-      allowed only when ``max_model_len <= MAX_MODEL_LEN_SINGLE_SHOT``.
-      Returns ``(None, None)`` — the caller should not configure
-      segmented prefill and should fall back to its own defaults for
-      ``num_batched_tokens_buckets`` (e.g. power-of-2 buckets).
-
-    Raises:
-        ValueError: On unsupported combinations of ``max_model_len`` and
-            ``max_num_batched_tokens``.
-    """
-    if max_num_batched_tokens >= max_model_len:
-        if max_model_len > MAX_MODEL_LEN_SINGLE_SHOT:
-            raise ValueError(
-                f"Single-shot prefill (max_num_batched_tokens="
-                f"{max_num_batched_tokens} >= max_model_len="
-                f"{max_model_len}) is only supported when max_model_len "
-                f"<= {MAX_MODEL_LEN_SINGLE_SHOT}. Set "
-                f"max_num_batched_tokens to one of "
-                f"{sorted(SUPPORTED_KV_SEGMENT_SIZES)} to enable "
-                f"chunked prefill."
-            )
-        return (None, None)
-
-    if max_num_batched_tokens not in SUPPORTED_KV_SEGMENT_SIZES:
-        supported_sorted = sorted(SUPPORTED_KV_SEGMENT_SIZES)
-        msg = (
-            f"max_num_batched_tokens={max_num_batched_tokens} is not a "
-            f"supported chunked prefill size on Neuron. Supported values: "
-            f"{supported_sorted}."
-        )
-        if max_model_len <= MAX_MODEL_LEN_SINGLE_SHOT:
-            msg += (
-                f" Alternatively, set max_num_batched_tokens="
-                f"{max_model_len} (equal to max_model_len) to disable "
-                f"chunked prefill."
-            )
-        raise ValueError(msg)
-
-    return ([max_num_batched_tokens], [max_num_batched_tokens])
-
-
-def validate_kv_segment_size_buckets(
-    buckets: Any,
-    num_batched_tokens_buckets: list[int] | None,
-) -> list[int]:
+def validate_kv_segment_size_buckets(buckets: Any) -> list[int]:
     """Validate kv_segment_size_buckets configuration for segmented prefill.
 
-    Validates the following interface constraints (always enforced):
+    Validates:
         1. Bucket list is a non-empty list of integers.
-        2. Buckets must be in strictly ascending order.
-        3. Each value must be one of the sizes supported by the segmented
-           attention NKI kernel (see ``SUPPORTED_KV_SEGMENT_SIZES``).
-
-    Current kernel limitations (will be relaxed in the future):
-        4. Only one segment size is supported (len == 1).
-        5. When num_batched_tokens_buckets is explicitly set by the user, it
-           must equal kv_segment_size_buckets because the segmented kernel
-           currently requires the prefill bucket length to be exactly the
-           segment size.
+        2. Buckets are in strictly ascending order.
+        3. Each value is one of the sizes supported by the segmented attention
+           NKI kernel. Currently supported: 512, 1024, 2048, 4096, 8192.
 
     Args:
         buckets: List of segment size buckets to validate.
-        num_batched_tokens_buckets: Explicitly configured batched tokens buckets,
-            or None if not set by user.
 
     Returns:
         The validated bucket list.
@@ -417,14 +404,13 @@ def validate_kv_segment_size_buckets(
         ValueError: If validation fails.
 
     Example:
-        >>> validate_kv_segment_size_buckets([2048], None)
+        >>> validate_kv_segment_size_buckets([2048])
         [2048]
-        >>> validate_kv_segment_size_buckets([2048], [2048])
-        [2048]
+        >>> validate_kv_segment_size_buckets([1024, 2048, 4096])
+        [1024, 2048, 4096]
     """
     param_name = "kv_segment_size_buckets"
 
-    # 1. Must be a non-empty list of integers
     if not isinstance(buckets, list) or len(buckets) == 0:
         raise ValueError(f"{param_name} must be a non-empty list")
 
@@ -432,16 +418,12 @@ def validate_kv_segment_size_buckets(
         if not isinstance(s, int):
             raise ValueError(f"{param_name}[{i}] must be an integer, got {s}")
 
-    # 2. Strictly ascending order
-    # TODO: Ordering matters once multiple segment sizes are supported,
-    # so that bucket selection can pick the smallest fitting segment.
     for i in range(1, len(buckets)):
         if buckets[i] <= buckets[i - 1]:
             raise ValueError(
                 f"{param_name} must be in strictly ascending order, got {buckets}"
             )
 
-    # 3. Each value must be a kernel-supported segment size
     for i, s in enumerate(buckets):
         if s not in SUPPORTED_KV_SEGMENT_SIZES:
             raise ValueError(
@@ -451,37 +433,52 @@ def validate_kv_segment_size_buckets(
                 f"Please use one of these values."
             )
 
-    # --- Current kernel limitations ---
-
-    # 4. Only one segment size for now
-    if len(buckets) != 1:
-        # TODO: Add support for multiple segment sizes and implement
-        # bucket selection logic.
-        raise ValueError(
-            f"Only one segment size is currently supported, got "
-            f"{len(buckets)}: {buckets}."
-        )
-
-    # 5. If user explicitly set num_batched_tokens_buckets, it must match
-    if num_batched_tokens_buckets is not None:
-        # TODO: Remove this constraint once prefill bucket length is
-        # decoupled from prior segment size in the segmented kernel.
-        if num_batched_tokens_buckets != buckets:
-            raise ValueError(
-                f"When {param_name} is set, num_batched_tokens_buckets must "
-                f"match because the segmented kernel currently requires the "
-                f"prefill bucket length to equal the segment size. "
-                f"Got num_batched_tokens_buckets={num_batched_tokens_buckets}, "
-                f"{param_name}={buckets}"
-            )
-
     return buckets
 
 
-# NKI attention kernel tile constraint. Same constant as
-# `_compute_swa_num_blocks` rounds to. The block-table seq dim must be a
-# multiple of P_MAX // block_size.
-_DECODE_CONTEXT_LENGTH_PMAX = 128
+# NKI attention kernel tile constraint: SBUF partition count. The decode
+# block-table seq dim must be a multiple of P_MAX // block_size (same constant
+# `_compute_swa_num_blocks` rounds to), and the segmented prefill kernel tiles
+# Q over the same partition axis, so a Q chunk must be a multiple of it too.
+_ATTENTION_KERNEL_PMAX = 128
+
+# Backwards-compatible alias. Kept because the decode-side call sites read as
+# "decode context length" and renaming them is churn unrelated to this change.
+_DECODE_CONTEXT_LENGTH_PMAX = _ATTENTION_KERNEL_PMAX
+
+
+def segmented_prefill_supports_q_len(q_len: int) -> bool:
+    """Whether a Q chunk of ``q_len`` tokens can use the segmented kernel.
+
+    The segmented attention kernel tiles Q over SBUF partitions, so the query
+    sequence length must be a multiple of ``P_MAX = 128``; a shorter chunk
+    fails kernel validation with ``[NCC_INKI016] Query seqlen N must be a
+    multiple of 128``.
+
+    This only became reachable once the Q axis
+    (``num_batched_tokens_buckets``) was decoupled from the KV segment axis
+    (``kv_segment_size_buckets``). While the two were one axis, ``q_active``
+    *was* ``kv_segment_size``, whose smallest supported value is 512 — so Q
+    was a multiple of 128 by construction and the constraint could not be
+    violated. Decoupling lets a small explicit Q bucket (e.g. 16) pair with a
+    512 segment, which the kernel rejects.
+
+    Default Q buckets start at 128 (``get_default_num_batched_tokens_buckets``)
+    and double, so only an explicitly configured sub-128 bucket can fail this.
+
+    Args:
+        q_len: Padded number of active query tokens in the step.
+
+    Returns:
+        ``True`` if the segmented kernel accepts this Q length.
+
+    Example:
+        >>> segmented_prefill_supports_q_len(512)
+        True
+        >>> segmented_prefill_supports_q_len(16)
+        False
+    """
+    return q_len % _ATTENTION_KERNEL_PMAX == 0
 
 
 def validate_decode_context_length_buckets(
@@ -594,6 +591,59 @@ def get_bucket_for_count(count: int, buckets: list[int]) -> int:
         buckets[-1],
     )
     return buckets[-1]
+
+
+def pick_kv_segment_size(
+    cached_seq_len: int,
+    kv_segment_size_buckets: list[int],
+) -> int:
+    """Pick kv_segment_size for a prefill step.
+
+    Picks the segment size that minimizes kernel launches over the prior
+    cache, preferring alignment and fewer kernel iterations.
+
+        - If cached_seq_len == 0, return kv_segment_size_buckets[0]
+          (no prior to iterate over, launch overhead dominates).
+        - Otherwise, score each candidate by
+          (num_segments, tail_waste, -kv_segment_size) and pick the
+          lexicographically smallest:
+            num_segments = ceil(cached_seq_len / kv_segment_size)
+            tail_waste = num_segments * kv_segment_size - cached_seq_len
+          This yields fewer launches first, then less wasted-tail FLOPs, then
+          larger segment sizes as a final tie-break.
+
+    num_batched_tokens is chosen independently by the scheduler's Q padding
+    (get_bucket_for_count on num_batched_tokens_buckets). The two dimensions
+    are orthogonal: num_segments, tail_waste, and launch overhead all depend
+    only on cached_seq_len and kv_segment_size, not on the active Q size.
+
+    Args:
+        cached_seq_len: Number of prior (already-cached) KV tokens.
+        kv_segment_size_buckets: Compiled KV segment sizes (ascending).
+
+    Returns:
+        The selected kv_segment_size.
+
+    Example:
+        >>> pick_kv_segment_size(0, [1024, 2048])
+        1024
+        >>> pick_kv_segment_size(4096, [1024, 2048])
+        2048
+        >>> pick_kv_segment_size(1500, [1024, 2048, 4096])
+        2048
+    """
+    if not kv_segment_size_buckets:
+        raise ValueError("kv_segment_size_buckets cannot be empty")
+
+    if cached_seq_len <= 0:
+        return kv_segment_size_buckets[0]
+
+    def _score(kv_segment_size: int) -> tuple[int, int, int]:
+        num_segments = (cached_seq_len + kv_segment_size - 1) // kv_segment_size
+        tail_waste = num_segments * kv_segment_size - cached_seq_len
+        return num_segments, tail_waste, -kv_segment_size
+
+    return min(kv_segment_size_buckets, key=_score)
 
 
 def get_decode_padded_batch_size(

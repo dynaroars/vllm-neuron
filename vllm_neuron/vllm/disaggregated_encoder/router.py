@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+
 """EPD Router orchestration: preprocess once → HRW-route each item → dispatch to VE → drive PD."""
 
 from __future__ import annotations
@@ -21,12 +22,13 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     DeltaMessage,
     UsageInfo,
 )
-from vllm.entrypoints.openai.engine.protocol import ErrorInfo, ErrorResponse
-from vllm.entrypoints.serve.disagg import mm_serde
+from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse
+from vllm_neuron.vllm.disaggregated_encoder.mm_serde_compat import (
+    import_mm_serde,
+)
 from vllm_neuron.vllm.disaggregated_encoder.codec import (
     Detokenizer,
     align_placeholders_to_tokens,
-    render_request,
 )
 from vllm_neuron.vllm.disaggregated_encoder.protocol import (
     EncodeResult,
@@ -34,8 +36,15 @@ from vllm_neuron.vllm.disaggregated_encoder.protocol import (
     PreprocessedRequest,
     VeReady,
 )
+from vllm_neuron.vllm.disaggregated_encoder.router_metrics import (
+    TOTAL_KEY,
+    RecordWriter,
+    RouterPhaseRecorder,
+)
 from vllm_neuron.vllm.disaggregated_encoder.routing import hrw_pick
-from vllm_neuron.utils.vision_utils import get_epd_kwargs
+from vllm_neuron.utils.mm_utils import get_epd_kwargs
+
+mm_serde = import_mm_serde()
 
 
 if TYPE_CHECKING:
@@ -108,28 +117,33 @@ def build_pd_request(
         features.kwargs_data ships only the LM-relevant mm kwargs; encoder-only
         tensors (e.g. pixel_values) are pulled over NIXL by PD.
     """
-    mm_hashes: list[str] = []
-    placeholders: list[dict[str, int]] = []
-    kwargs_encoded: list[str] = []
+    mm_hashes: dict[str, list[str]] = {}
+    placeholders: dict[str, list[dict[str, int]]] = {}
+    kwargs_encoded: dict[str, list[str]] = {}
+    all_hashes: list[str] = []
     for it in pre.items:
-        mm_hashes.append(it.mm_hash)
-        placeholders.append({"offset": it.offset, "length": it.length})
+        m = it.modality
+        mm_hashes.setdefault(m, []).append(it.mm_hash)
+        placeholders.setdefault(m, []).append(
+            {"offset": it.offset, "length": it.length}
+        )
         item = get_epd_kwargs(hf_config, it.mm_kwargs_item)
-        kwargs_encoded.append(mm_serde.encode_mm_kwargs_item(item))
+        kwargs_encoded.setdefault(m, []).append(mm_serde.encode_mm_kwargs_item(item))
+        all_hashes.append(it.mm_hash)
 
     body: dict[str, Any] = {
         "token_ids": list(pre.prompt_token_ids),
         "features": {
-            "mm_hashes": {"image": mm_hashes},
-            "mm_placeholders": {"image": placeholders},
-            "kwargs_data": {"image": kwargs_encoded},
+            "mm_hashes": mm_hashes,
+            "mm_placeholders": placeholders,
+            "kwargs_data": kwargs_encoded,
         },
         "sampling_params": {
             **sampling,
             "extra_args": {
                 **(sampling.get("extra_args") or {}),
                 "kv_transfer_params": {
-                    "ec_locator": {h: ready[h].locator for h in mm_hashes},
+                    "ec_locator": {h: ready[h].locator for h in all_hashes},
                 },
             },
         },
@@ -156,6 +170,10 @@ class Router:
             request body to a PD and returns the decoded GenerateResponse.
         post_generate_stream: Async-iterator callable (base_url, body) yielding raw
             SSE bytes from PD when body["stream"] is True.
+        preproc_pool: Separate-process preprocessing pool (worker count via
+            VLLM_NEURON_EPD_PREPROC_WORKERS).
+        record_writer: Optional RecordWriter for the per-request phase records.
+            None measures the phases and writes nothing.
     """
 
     def __init__(
@@ -166,6 +184,8 @@ class Router:
         post_encode: "Callable[[str, Sequence[PreprocessedItem], str], Awaitable[dict[str, Any]]]",
         post_generate: "Callable[[str, Mapping[str, Any]], Awaitable[dict[str, Any]]]",
         post_generate_stream: "Callable[[str, Mapping[str, Any]], AsyncIterator[bytes]]",
+        preproc_pool: Any,
+        record_writer: RecordWriter | None = None,
     ):
         self._renderer = renderer
         self._ve_registry = ve_registry
@@ -173,6 +193,16 @@ class Router:
         self._post_encode = post_encode
         self._post_generate = post_generate
         self._post_generate_stream = post_generate_stream
+        self._preproc_pool = preproc_pool
+        self._record_writer = record_writer
+
+    def _new_recorder(
+        self, *, stream: bool, request_id: str = ""
+    ) -> RouterPhaseRecorder:
+        """Build a phase recorder bound to this Router's record writer."""
+        return RouterPhaseRecorder(
+            request_id, stream=stream, writer=self._record_writer
+        )
 
     async def encode_request(
         self,
@@ -181,6 +211,7 @@ class Router:
         chat_template_kwargs: Mapping[str, Any] | None = None,
         request_id: str = "",
         debug_prompt_token_ids: "Sequence[int] | None" = None,
+        recorder: RouterPhaseRecorder | None = None,
     ) -> EncodeResult:
         """Preprocess a request, route each media item to a VE, and await ready acks.
 
@@ -190,6 +221,8 @@ class Router:
             request_id: Router-level request id. Propagated to each per-item VE
                 call as "{request_id}/enc/{index}" so VE-side logs correlate
                 back to the originating Router request.
+            recorder: Where to store the preprocess, route and VE terms. A
+                direct caller may omit it; the record is then not emitted.
             debug_prompt_token_ids: Validation-only override. When provided, the
                 media items (and their placeholders) are still extracted from
                 messages via the renderer -- so encode fires exactly as in
@@ -206,8 +239,24 @@ class Router:
         sent in ONE /encode POST. The VE returns one EC locator per mm_hash in the
         batch, so a batched response carries them all.
         """
-        pre = await render_request(
-            self._renderer, messages, chat_template_kwargs=chat_template_kwargs
+        recorder = recorder or self._new_recorder(stream=False)
+        t_preproc = time.perf_counter()
+        pre = await self._preproc_pool.render(
+            messages, chat_template_kwargs=chat_template_kwargs
+        )
+        await_ms = (time.perf_counter() - t_preproc) * 1000.0
+        # The caller cannot see when a worker starts, so the worker reports its
+        # own work; the remainder of the observed span is the wait plus IPC.
+        timing = pre.preproc_timing or {}
+        render_ms = timing.get("render_ms")
+        stage_ms = timing.get("stage_ms")
+        recorder.set("preproc_render_ms", render_ms)
+        recorder.set("preproc_stage_ms", stage_ms)
+        recorder.set(
+            "preproc_wait_ms",
+            None
+            if render_ms is None or stage_ms is None
+            else await_ms - render_ms - stage_ms,
         )
         if debug_prompt_token_ids is not None:
             # Validation-only teacher-forcing override. Swap the prompt tokens
@@ -216,20 +265,33 @@ class Router:
             # can differ -- see align_placeholders_to_tokens).
             pre = align_placeholders_to_tokens(pre, debug_prompt_token_ids)
         if not pre.items:
+            # Text-only: no route or VE work. A measured zero, so the terms sum.
+            recorder.set("route_ms", 0.0)
+            recorder.set("ve_gather_ms", 0.0)
             return EncodeResult(pre=pre, ready={})
 
+        t_route = time.perf_counter()
         candidates = self._ve_registry.ids()
 
         # Dispatch once per distinct mm_hash: duplicate media in one request shares a
-        # cache entry, so re-encoding it is wasted work. Group the unique items by
-        # their HRW-chosen VE so each VE gets one batched /encode POST.
+        # cache entry, so re-encoding it is wasted work.
         unique: dict[str, PreprocessedItem] = {}
         for item in pre.items:
             unique.setdefault(item.mm_hash, item)
+        # Per-item HRW: each distinct mm_hash routes to its own HRW-chosen VE, so a
+        # request's media spreads across the VE pool and duplicate media (same
+        # mm_hash) lands on the same VE for cache reuse. Items landing on the same
+        # VE are sent in one /encode POST.
         by_ve: dict[str, list[PreprocessedItem]] = {}
+        # Time the picks only, so hrw_pick_ms names the hash and not the loop.
+        hrw_ms = 0.0
         for item in unique.values():
+            t_hrw = time.perf_counter()
             ve_id = hrw_pick(item.mm_hash, candidates)
+            hrw_ms += (time.perf_counter() - t_hrw) * 1000.0
             by_ve.setdefault(ve_id, []).append(item)
+        recorder.set("route_ms", (time.perf_counter() - t_route) * 1000.0)
+        recorder.set("hrw_pick_ms", hrw_ms)
 
         async def _encode_batch(
             ve_id: str, items: list[PreprocessedItem]
@@ -249,9 +311,12 @@ class Router:
                 readies.append(VeReady(mm_hash=it.mm_hash, locator=dict(locator)))
             return readies
 
-        batches = await asyncio.gather(
-            *(_encode_batch(ve_id, items) for ve_id, items in by_ve.items())
-        )
+        # The POSTs run in parallel, so the serial term is the gather wall-clock:
+        # a max over the branches, never their sum.
+        with recorder.span("ve_gather_ms"):
+            batches = await asyncio.gather(
+                *(_encode_batch(ve_id, items) for ve_id, items in by_ve.items())
+            )
         acks = [ack for batch in batches for ack in batch]
         return EncodeResult(pre=pre, ready={ack.mm_hash: ack for ack in acks})
 
@@ -283,35 +348,44 @@ class Router:
             logprobs are passed through whenever PD returns them (i.e. the client
             requested them via sampling).
         """
-        encode = await self.encode_request(
-            messages,
-            chat_template_kwargs=chat_template_kwargs,
-            request_id=request_id,
-            debug_prompt_token_ids=debug_prompt_token_ids,
-        )
-        body = build_pd_request(
-            encode.pre,
-            encode.ready,
-            sampling,
-            request_id=request_id or None,
-            hf_config=self._renderer.model_config.hf_config,
-        )
-        pd_endpoint = self._pd_registry.next()
-        logger.debug(
-            "EPD Router → PD: request_id=%s pd=%s tokens=%d items=%d",
-            request_id or "<none>",
-            pd_endpoint.id,
-            len(encode.pre.prompt_token_ids),
-            len(encode.pre.items),
-        )
-        pd_response = await self._post_generate(pd_endpoint.base_url, body)
-        return self._detokenize_pd_response(
-            pd_response,
-            prompt_token_count=len(encode.pre.prompt_token_ids),
-            request_id=request_id,
-            model=model,
-            skip_special_tokens=sampling.get("skip_special_tokens", True),
-        )
+        recorder = self._new_recorder(stream=False, request_id=request_id)
+        try:
+            encode = await self.encode_request(
+                messages,
+                chat_template_kwargs=chat_template_kwargs,
+                request_id=request_id,
+                debug_prompt_token_ids=debug_prompt_token_ids,
+                recorder=recorder,
+            )
+            with recorder.span("build_pd_ms"):
+                body = build_pd_request(
+                    encode.pre,
+                    encode.ready,
+                    sampling,
+                    request_id=request_id or None,
+                    hf_config=self._renderer.model_config.hf_config,
+                )
+                pd_endpoint = self._pd_registry.next()
+            logger.debug(
+                "EPD Router → PD: request_id=%s pd=%s tokens=%d items=%d",
+                request_id or "<none>",
+                pd_endpoint.id,
+                len(encode.pre.prompt_token_ids),
+                len(encode.pre.items),
+            )
+            # One POST spans the generation, so pd_first_token_ms stays None.
+            pd_response = await self._post_generate(pd_endpoint.base_url, body)
+            recorder.stop(TOTAL_KEY)
+            return self._detokenize_pd_response(
+                pd_response,
+                prompt_token_count=len(encode.pre.prompt_token_ids),
+                request_id=request_id,
+                model=model,
+                skip_special_tokens=sampling.get("skip_special_tokens", True),
+            )
+        finally:
+            # Emit on failure too: that is when the split matters most.
+            recorder.emit()
 
     async def stream_generate_request(
         self,
@@ -325,6 +399,7 @@ class Router:
     ) -> AsyncIterator[bytes]:
         """Drive one request end-to-end and re-emit PD's tokens-only SSE as
         OpenAI chat.completion.chunk frames"""
+        recorder = self._new_recorder(stream=True, request_id=request_id)
         tokenizer = self._renderer.get_tokenizer()
         skip_special_tokens = sampling.get("skip_special_tokens", True)
         spaces_between_special_tokens = sampling.get(
@@ -362,17 +437,19 @@ class Router:
                 messages,
                 chat_template_kwargs=chat_template_kwargs,
                 request_id=request_id,
+                recorder=recorder,
             )
-            body = build_pd_request(
-                encode.pre,
-                encode.ready,
-                sampling,
-                request_id=request_id or None,
-                stream=True,
-                stream_options=stream_options,
-                hf_config=self._renderer.model_config.hf_config,
-            )
-            pd_endpoint = self._pd_registry.next()
+            with recorder.span("build_pd_ms"):
+                body = build_pd_request(
+                    encode.pre,
+                    encode.ready,
+                    sampling,
+                    request_id=request_id or None,
+                    stream=True,
+                    stream_options=stream_options,
+                    hf_config=self._renderer.model_config.hf_config,
+                )
+                pd_endpoint = self._pd_registry.next()
             logger.debug(
                 "EPD Router → PD (stream): request_id=%s pd=%s tokens=%d items=%d",
                 request_id or "<none>",
@@ -380,6 +457,8 @@ class Router:
                 len(encode.pre.prompt_token_ids),
                 len(encode.pre.items),
             )
+            recorder.start("pd_first_token_ms")
+            content_seen = False
             async for payload in _sse_data_frames(
                 self._post_generate_stream(pd_endpoint.base_url, body)
             ):
@@ -396,6 +475,7 @@ class Router:
                     continue
 
                 out_choices: list[ChatCompletionResponseStreamChoice] = []
+                frame_has_content = False
                 for c in data.get("choices") or []:
                     idx = c.get("index", 0)
                     delta_ids = list(c.get("token_ids") or [])
@@ -414,6 +494,7 @@ class Router:
                         first_role_sent.add(idx)
                     if delta_text:
                         delta_kwargs["content"] = delta_text
+                        frame_has_content = True
                     delta = DeltaMessage(**delta_kwargs)
                     out_choices.append(
                         ChatCompletionResponseStreamChoice(
@@ -422,6 +503,12 @@ class Router:
                     )
 
                 if out_choices:
+                    # The bench times TTFT at the first content, so a role-only
+                    # frame does not stop the clock. Only the first one does.
+                    if frame_has_content and not content_seen:
+                        content_seen = True
+                        recorder.stop("pd_first_token_ms")
+                        recorder.stop(TOTAL_KEY)
                     yield _frame(out_choices)
                 elif data.get("usage"):
                     yield _frame([], usage=UsageInfo(**data["usage"]))
@@ -430,6 +517,9 @@ class Router:
             code, err_type, message = classify_error(exc)
             payload = error_payload(message, err_type, request_id, code=code)
             yield f"data: {json.dumps(payload, separators=(',', ':'))}\n\n".encode()
+        finally:
+            # Emit on failure or client disconnect too.
+            recorder.emit()
 
         yield b"data: [DONE]\n\n"
 
@@ -508,22 +598,23 @@ async def post_encode(
         The decoded JSON GenerateResponse from the VE (its kv_transfer_params.
         ec_locator carries one locator per item mm_hash).
     """
-    mm_hashes: list[str] = []
-    placeholders: list[dict[str, int]] = []
-    kwargs_encoded: list[str] = []
+    mm_hashes: dict[str, list[str]] = {}
+    placeholders: dict[str, list[dict[str, int]]] = {}
+    kwargs_encoded: dict[str, list[str]] = {}
     offset = 0
     for it in items:
-        mm_hashes.append(it.mm_hash)
-        placeholders.append({"offset": offset, "length": it.length})
-        kwargs_encoded.append(mm_serde.encode_mm_kwargs_item(it.mm_kwargs_item))
+        m = it.modality
+        mm_hashes.setdefault(m, []).append(it.mm_hash)
+        placeholders.setdefault(m, []).append({"offset": offset, "length": it.length})
+        kwargs_encoded.setdefault(m, []).append(it.pixel_descriptor)
         offset += it.length
     body: dict[str, Any] = {
         "request_id": request_id,
         "token_ids": [0] * offset,
         "features": {
-            "mm_hashes": {"image": mm_hashes},
-            "mm_placeholders": {"image": placeholders},
-            "kwargs_data": {"image": kwargs_encoded},
+            "mm_hashes": mm_hashes,
+            "mm_placeholders": placeholders,
+            "kwargs_data": kwargs_encoded,
         },
         "sampling_params": {"max_tokens": 1},
     }

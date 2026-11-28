@@ -19,6 +19,7 @@ from base import ModelBuilder
 from registry import MODEL_REGISTRY, get_model_builder
 
 import vllm_neuron as vllm_neuron  # noqa: F401
+from vllm_neuron import envs
 
 # ============================================================================
 # Checkpoint and Input Management
@@ -117,7 +118,7 @@ def run_distributed(
         inputs = [builder.shard_input(x) for x in inputs]
 
     # Compile model (now sees correctly sharded inputs during tracing)
-    model = torch.compile(model, backend="neuron")
+    model = torch.compile(model, backend=envs.get_compile_backend_name())
 
     # Execute and collect outputs
     outputs = []

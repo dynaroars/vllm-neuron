@@ -55,6 +55,11 @@ def apply_patches() -> None:
 
     Retained as the name called from ``NeuronPlatform.check_and_update_config``.
     """
+    from vllm_neuron.vllm.patches.dp_load_balancer_patch import (
+        apply_dp_load_balancer_patch,
+    )
+
+    apply_dp_load_balancer_patch()
     apply_phase(Phase.PLATFORM_CONFIG)
 
 

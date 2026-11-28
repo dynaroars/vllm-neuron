@@ -30,6 +30,7 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 import vllm_neuron as vllm_neuron  # noqa: F401
+from vllm_neuron import envs
 from vllm_neuron.nn import ColumnParallelLinear as CPL
 from vllm_neuron.nn import RowParallelLinear as RPL
 
@@ -166,7 +167,7 @@ def worker_process(
 def model_load():
     model = Model()
     model = model.to("neuron:0")
-    model = torch.compile(model, backend="neuron")
+    model = torch.compile(model, backend=envs.get_compile_backend_name())
     return model
 
 

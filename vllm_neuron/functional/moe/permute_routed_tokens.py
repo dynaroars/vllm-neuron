@@ -15,9 +15,8 @@ from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
 from nkilib.core.utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 
 import torch
-import torch.distributed as dist
 
-from vllm.distributed.parallel_state import GroupCoordinator
+from vllm.distributed.parallel_state import GroupCoordinator, get_world_group
 from torch_neuronx.nki_hop import wrap_nki
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 from ..argsort_unstable import argsort_unstable, _argsort_unstable_nki
@@ -51,7 +50,10 @@ def permute_routed_tokens(
             ``E // group.world_size`` experts per dst.
         is_sequence_parallel (bool): If True, token indices are global. The rank offset
             (rank_id * T) is added to local token indices so that each rank's tokens have
-            globally unique IDs. Defaults to False.
+            globally unique IDs. In SP mode the per-rank offset is derived from the
+            on-device ``get_world_group().rank_in_group_tensor`` (stamped by
+            ``stamp_spmd_rank_tensors``) so the traced graph is identical across
+            ranks (SPMD). Defaults to False.
         pack_expert_index (bool): If True, append [T, K] expert_index (as int32 in 2*K
             hidden-dtype cols) to each row; used by hierarchical dispatch's inter-server stage.
         affinity_slice_size (int | None): Affinity columns per row. Defaults to
@@ -102,8 +104,21 @@ def permute_routed_tokens(
     )
 
     # 1-indexed token ids, offset per rank for sequence parallel.
+    # SPMD: in SP mode the per-rank base id (rank * T + 1) is a runtime tensor read
+    # from the stamped ``get_world_group().rank_in_group_tensor`` — not a baked
+    # ``dist.get_rank()`` constant — so every rank traces one identical graph. The
+    # one-token kernel and torch fallback consume this tensor directly; the a2av
+    # kernel consumes the equivalent per-rank ``rank_id`` tensor (rank * T added
+    # inside the kernel).
     T, _ = expert_index.shape
-    token_base_index = dist.get_rank() * T + 1 if is_sequence_parallel else 1
+    # Non-SP branch: rank-invariant constant 1. Use ones() rather than
+    # torch.tensor([1], ...) to sidestep RankConstantCheckPass's small-int
+    # singleton heuristic under SPMD strict.
+    token_base_index = (
+        get_world_group().rank_in_group_tensor * T + 1
+        if is_sequence_parallel
+        else torch.ones(1, dtype=torch.int32, device=hidden_input.device)
+    )
 
     # Single-token packed path (hierarchical inter-server stage) routes to the dedicated kernel.
     if _can_use_one_token_kernel(
@@ -129,10 +144,11 @@ def permute_routed_tokens(
         pack_expert_index,
         affinity_slice_size,
     ):
+        # The a2av kernel takes the per-rank offset as a [1, 1] ``rank_id`` tensor
+        # (it adds rank * T to rank-invariant iota ids inside the kernel). Source
+        # it from the stamped world-group rank tensor so the graph is SPMD.
         rank_id = (
-            torch.tensor(
-                [dist.get_rank()], dtype=torch.int32, device=hidden_input.device
-            ).reshape(1, 1)
+            get_world_group().rank_in_group_tensor.reshape(1, 1).to(torch.int32)
             if is_sequence_parallel
             else None
         )
@@ -274,11 +290,16 @@ def _torch_impl(
     expert_index: torch.Tensor,
     expert_affinities_masked: torch.Tensor,
     replica_group_size: int,
-    token_base_index: int = 1,
+    token_base_index: torch.Tensor = 1,
     pack_expert_index: bool = False,
     affinity_slice_size: int | None = None,
 ):
-    """Torch implementation of permute_routed_tokens."""
+    """Torch implementation of permute_routed_tokens.
+
+    ``token_base_index`` is a [1] int32 runtime tensor (or int 1) added to the
+    rank-invariant 0-based token indices, so the traced graph is identical across
+    ranks (SPMD).
+    """
 
     # Step 1: Extract constants
     T, K = expert_index.shape
@@ -349,12 +370,16 @@ def _torch_impl(
         )
 
     # Step 3.3: Build token indices [T*K, 1], starting from token_base_index.
+    # The 0-based arange is rank-invariant and ``token_base_index`` (a [1] int32
+    # runtime tensor in SP mode) is added as a tensor op, so the traced graph is
+    # identical across ranks (one shared NEFF). The stamped rank tensor is
+    # swapped to meta for the duration of the parallel-trace fork pool (see
+    # ``spmd_rank_tensors_on_meta``), so the add is device-consistent both under
+    # the meta trace and at real-device runtime.
     token_indices = (
-        torch.arange(
-            token_base_index,
-            T + token_base_index,
-            dtype=torch.int32,
-            device=expert_index.device,
+        (
+            torch.arange(T, dtype=torch.int32, device=expert_index.device)
+            + token_base_index
         )
         .repeat_interleave(K)
         .reshape(T * K, 1)
@@ -787,11 +812,19 @@ def _permute_routed_tokens_a2av_nki(
 
 @nki.jit
 def _permute_one_token_nki(
-    hidden_states, expert_affinities, expert_index, token_base_index=1
+    hidden_states: nl.NkiTensor,
+    expert_affinities: nl.NkiTensor,
+    expert_index: nl.NkiTensor,
+    token_base_index: nl.NkiTensor,
 ):
     """Optimized single-token kernel for token permute; skips sorting and simply broadcasts T->K.
 
     Sharding: H is sharded on LNC; affinities on PNC0; token/expert index on PNC1.
+
+    ``token_base_index`` is a [1] int32 runtime tensor = this rank's first token
+    id (rank * T + 1; T == 1 here). It is broadcast across the K output rows and
+    written directly, so the traced graph is identical across ranks (SPMD) — no
+    ``dist.get_rank()`` constant baked into the kernel.
     """
 
     # Validation, constants
@@ -853,10 +886,10 @@ def _permute_one_token_nki(
     else:
         # Pack token_base_index (2 bf16 cols) + expert_index (K*2 bf16 cols);
         # both tiny (T=1, K=4), broadcast across K rows from SBUF.
-        index = nl.ndarray((K, 1), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.memset(index, token_base_index)
         nisa.dma_copy(
-            src=index.view(hidden_states.dtype),
+            src=token_base_index.reshape((1, 1))
+            .view(hidden_states.dtype)
+            .broadcast(dim=0, size=K),
             dst=output_hbm[:, H + E : H + E + 2],
             dge_mode=dge_mode.none,
         )

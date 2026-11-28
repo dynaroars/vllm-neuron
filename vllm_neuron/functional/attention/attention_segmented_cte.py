@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
+import logging
+import math
 import nki
 import torch
 
 from typing import Optional
 from torch import Tensor
+from torch._subclasses.fake_tensor import FakeTensor
 
 from torch_neuronx.nki_hop import wrap_nki
 from vllm_neuron.utils.neuron_utils import can_run_kernel
-from vllm_neuron.utils.bucket_utils import SUPPORTED_KV_SEGMENT_SIZES
+from vllm_neuron.utils.bucket_utils import (
+    SUPPORTED_KV_SEGMENT_SIZES,
+    segmented_prefill_supports_q_len,
+)
 import inspect as _inspect
 
 import nki.language as nl
@@ -27,6 +33,16 @@ from nkilib.core.attention.attention_segmented_cte import (
 # once the consumed nkilib image ships the segmented-prefill fp8_packed path.
 _SEGMENTED_KERNEL_HAS_FP8_PACKED = (
     "fp8_packed" in _inspect.signature(attention_segmented_cte).parameters
+)
+# Same gate for the KV-parallel (DCP) kernel, which needs the dequantization
+# scales too. When absent, `_can_use_segmented_cp_kernel` routes packed FP8 to
+# the torch fallback.
+# TODO: remove this gate once the consumed nkilib image ships the KV-parallel
+# packed/scaled read path.
+_KVP_SEGMENTED_KERNEL_HAS_FP8_PACKED = all(
+    parameter
+    in _inspect.signature(_attention_kv_parallel_segmented_cte_impl).parameters
+    for parameter in ("fp8_packed", "k_scale", "v_scale")
 )
 _attention_segmented_cte_jit = nki.jit()(attention_segmented_cte)
 _wrapped_attention_segmented_cte = wrap_nki(_attention_segmented_cte_jit)
@@ -79,6 +95,79 @@ _wrapped_attention_kv_parallel_segmented_cte = wrap_nki(
     _attention_kv_parallel_segmented_cte_wrapper
 )
 
+# Segment sizes supported by the segmented attention NKI kernel are defined
+# once in bucket_utils as SUPPORTED_KV_SEGMENT_SIZES (imported above) — it is
+# the authoritative source, driving default generation, validation, and
+# pick_kv_segment_size. Each size must be divisible by block_size and within
+# the range the kernel has been validated for.
+
+if _KVP_SEGMENTED_KERNEL_HAS_FP8_PACKED:
+
+    @nki.jit
+    def _attention_kv_parallel_segmented_cte_fp8_wrapper(
+        q: nl.ndarray,
+        k_cache: nl.ndarray,
+        v_cache: nl.ndarray,
+        block_tables: nl.ndarray,
+        kvp_q_offset: nl.ndarray,
+        replica_groups: tuple,
+        group_size: int,
+        block_size: int,
+        seg_size: int,
+        scale: float = 1.0,
+        global_q_offset: int = 0,
+        tp_out: bool = False,
+        sliding_window: int = 0,
+        kvp_rank_id=None,
+        kvp_group_size: int = 0,
+        apc_mode: bool = False,
+        valid_num_prior_tokens=None,
+        fp8_packed: bool = False,
+        k_scale=None,
+        v_scale=None,
+    ) -> nl.ndarray:
+        """Packed-FP8 wrapper for KNKL versions that expose the extended API."""
+        rg = _ReplicaGroup([list(replica_groups)])
+        return _attention_kv_parallel_segmented_cte_impl(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=block_tables,
+            kvp_q_offset=kvp_q_offset,
+            replica_groups=rg,
+            group_size=group_size,
+            block_size=block_size,
+            seg_size=seg_size,
+            scale=scale,
+            global_q_offset=global_q_offset,
+            tp_out=tp_out,
+            sliding_window=sliding_window,
+            kvp_rank_id=kvp_rank_id,
+            kvp_group_size=kvp_group_size,
+            apc_mode=apc_mode,
+            valid_num_prior_tokens=valid_num_prior_tokens,
+            fp8_packed=fp8_packed,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
+
+    _wrapped_attention_kv_parallel_segmented_cte_fp8 = wrap_nki(
+        _attention_kv_parallel_segmented_cte_fp8_wrapper
+    )
+else:
+    _wrapped_attention_kv_parallel_segmented_cte_fp8 = None
+
+# Log the capability once, at import, so it is greppable which path a run took
+# without needing the kernel author present. Deliberately here and not at the
+# dispatch site: `_can_use_segmented_cp_kernel` is called under `fullgraph`
+# tracing, where a per-call log would risk a graph break.
+logging.getLogger(__name__).info(
+    "[segmented_cte] packed-FP8 KV-parallel kernel=%s (nkilib %s the "
+    "packed/scaled read path; when absent, packed FP8 uses the torch fallback)",
+    "nki" if _KVP_SEGMENTED_KERNEL_HAS_FP8_PACKED else "torch-fallback",
+    "ships" if _KVP_SEGMENTED_KERNEL_HAS_FP8_PACKED else "does not ship",
+)
+
 # Maximum head dimension supported by the NKI kernel (SBUF partition constraint).
 _MAX_HEAD_DIM = 128
 
@@ -105,17 +194,110 @@ def _decode_packed_to_unpacked(k_cache: Tensor) -> Tensor:
     )
 
 
-def _can_use_segmented_kernel(q: Tensor) -> bool:
+def _dequantize_cache_and_round_trip_local(
+    cached: Tensor,
+    local: Tensor,
+    dequant_scale: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Dequantize cached FP8 values and match cache noise for current values."""
+    from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+
+    flat = dequant_scale.reshape(-1)
+    # The kernel applies this tensor along the query partition, so every entry
+    # is one repeated scalar; take entry 0 and broadcast rather than aligning
+    # [128] against head_dim. Tensor-valued, so the check is eager-only.
+    if not torch.compiler.is_dynamo_compiling() and not isinstance(
+        dequant_scale, FakeTensor
+    ):
+        assert torch.all(flat == flat[0]), (
+            "segmented_attention_cp requires a uniform per-partition KV "
+            "dequantization scale; got a non-uniform tensor, which the kernel "
+            "would apply along the query partition instead of per head dim"
+        )
+    scale = flat[0].to(dtype=torch.float32, device=cached.device).view(1, 1, 1)
+    cache_dtype = cached.dtype
+    cached = cached.float() * scale
+    local = (local.float() / scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX).to(
+        cache_dtype
+    ).float() * scale
+    return cached, local
+
+
+def _dequantize_cache(cached: Tensor, dequant_scale: Tensor) -> Tensor:
+    """Dequantize cached FP8 values to fp32 (dequant-only, no round-trip).
+
+    The cache-only CP fallback reads current tokens from the cache (already
+    round-tripped through FP8 by the cache write), so only the dequant multiply
+    is needed here — unlike ``_dequantize_cache_and_round_trip_local`` which also
+    re-quantizes freshly projected ``local`` values.
+    """
+    flat = dequant_scale.reshape(-1)
+    if not torch.compiler.is_dynamo_compiling() and not isinstance(
+        dequant_scale, FakeTensor
+    ):
+        assert torch.all(flat == flat[0]), (
+            "segmented_attention_cp requires a uniform per-partition KV "
+            "dequantization scale; got a non-uniform tensor"
+        )
+    scale = flat[0].to(dtype=torch.float32, device=cached.device).view(1, 1, 1)
+    return cached.float() * scale
+
+
+def _can_use_segmented_kernel(
+    q: Tensor,
+    kv_segment_size: int,
+    block_size: int,
+    tp_q: bool = True,
+    sliding_window: Optional[int] = None,
+) -> bool:
     """
     Check if the segmented attention NKI kernel can be used.
 
-    Returns False if the kernel is unavailable or the device is CPU
-    without the NKI simulator enabled.
+    Returns False if the kernel is unavailable, the device is CPU without the
+    NKI simulator enabled, or an input violates a kernel constraint. Every
+    constraint below is a kernel-only restriction — the torch fallback gathers
+    the full padded prior KV and places no bound on head_dim, kv_segment_size,
+    sliding_window, or the Q seqlen — so these route to the fallback rather
+    than raising.
+
+    Constraint mismatches are deliberately not logged here: this predicate runs
+    under ``fullgraph`` tracing, where a per-call log risks a graph break (see
+    the import-time capability log above). The Q-seqlen invariant is enforced
+    upstream in untraced code by ``_build_attention_metadata`` and
+    ``_prefill_compile_targets``, which route a non-conforming Q chunk to full
+    prefill; this check only keeps a bypass from reaching the kernel.
     """
     if _wrapped_attention_segmented_cte is None:
         return False
     if not can_run_kernel(q):
         return False
+
+    # The constraints below mirror the kernel_assert checks in the NKI kernel.
+
+    # head_dim must fit in a single SBUF partition (128 elements).
+    d_head = q.shape[2] if tp_q else q.shape[1]
+    if d_head > _MAX_HEAD_DIM:
+        return False
+
+    # kv_segment_size must be a supported size and must tile the cache blocks.
+    if kv_segment_size not in SUPPORTED_KV_SEGMENT_SIZES:
+        return False
+    if kv_segment_size % block_size != 0:
+        return False
+
+    # sliding_window must tile the cache blocks when set.
+    if sliding_window is not None and sliding_window > 0:
+        if sliding_window % block_size != 0:
+            return False
+
+    # Q seqlen must tile over SBUF partitions. Reaching the kernel instead
+    # yields the far more opaque "[NCC_INKI016] Query seqlen N must be a
+    # multiple of 128" from the compiler, and only under the NKI simulator or
+    # on device.
+    seq_len_q = q.shape[1] if tp_q else q.shape[2]
+    if not segmented_prefill_supports_q_len(seq_len_q):
+        return False
+
     return True
 
 
@@ -248,8 +430,6 @@ def _torch_segmented_attention_impl(
 
 def _torch_segmented_attention_cp_impl(
     q: Tensor,
-    k_local: Tensor,
-    v_local: Tensor,
     k_cache: Tensor,
     v_cache: Tensor,
     block_tables: Tensor,
@@ -262,6 +442,9 @@ def _torch_segmented_attention_cp_impl(
     scale: float,
     tp_q: bool = True,
     tp_out: bool = False,
+    fp8_packed: bool = False,
+    k_scale: Optional[Tensor] = None,
+    v_scale: Optional[Tensor] = None,
 ) -> Tensor:
     """
     Pure PyTorch fallback for DCP segmented attention, mirroring decode
@@ -278,6 +461,19 @@ def _torch_segmented_attention_cp_impl(
       - Prior cache slot s → global pos: (s//I)*(W*I) + R*I + (s%I)
       - Current local token j → global pos: prior_global + (j//I)*(W*I) + R*I + (j%I)
       - Query token i → global pos: prior_global + i
+
+    Packed FP8 dequantizes KV loaded from cache so fallback numerics match the
+    cache-reading kernel.
+
+    Cache-only: the current tokens' K/V are already written to ``k_cache`` /
+    ``v_cache`` (by the model's KV-cache write — either an explicit scatter or
+    the in-kernel qkv_cte write) before this call, exactly as the NKI kernel
+    assumes. This fallback therefore reads BOTH prior and current tokens from the
+    cache. Current owned tokens occupy local cache slots
+    ``[prior_local, prior_local + S_local)``; DCP prefill guarantees
+    ``prior_local`` is a multiple of the interleave ``I`` (runner asserts
+    ``cached_seq_len % (W*I) == 0``), so a single interleaved global-position
+    formula covers prior and current slots uniformly.
     """
     if not tp_q:
         q = q.transpose(1, 2)  # [Nh_local, S, D]
@@ -288,8 +484,7 @@ def _torch_segmented_attention_cp_impl(
     q = cp_group.all_gather(q.contiguous(), dim=0)
 
     Nh_gathered, S_total, D = q.shape
-    num_kv_heads = k_local.shape[0]
-    S_local = k_local.shape[1]  # this rank's owned token count (S / cp_world_size)
+    num_kv_heads = k_cache.shape[1]
     max_blocks_per_seq = block_tables.shape[1]
     padded_kv_len = max_blocks_per_seq * block_size
 
@@ -303,67 +498,60 @@ def _torch_segmented_attention_cp_impl(
     I = cp_kv_cache_interleave_size
     W = cp_world_size
     # cp_rank arrives as a (1, 1) tensor; flatten to a scalar so R broadcasts
-    # cleanly into the 1-D position arithmetic below (R * I added to a 1-D
-    # arange). A (1, 1) R would add a spurious leading dim and break the
-    # torch.cat of prior/current global positions.
+    # cleanly into the 1-D position arithmetic below (R * I added to a 1-D arange).
     R = cp_rank.reshape(-1)[0]
+
+    # This rank's total filled local KV = prior + current owned tokens. S_total is
+    # the full (gathered) query length; each rank owns S_total // W of it.
+    S_local = S_total // W
+    filled_local_kv = prior_local_t + S_local
+
+    # ── Gather all local KV from cache (static padded shape) ──
+    if fp8_packed:
+        k_cache = _decode_packed_to_unpacked(k_cache)
+
+    bt = block_tables[0].clamp_min(0).to(torch.int64)
+    k_blocks = k_cache[bt]
+    v_blocks = v_cache[bt]
+    k_full_local = k_blocks.permute(1, 0, 2, 3).reshape(num_kv_heads, padded_kv_len, D)
+    v_full_local = v_blocks.permute(1, 0, 2, 3).reshape(num_kv_heads, padded_kv_len, D)
 
     # GQA expansion
     heads_per_kv = Nh_gathered // num_kv_heads
     if heads_per_kv > 1:
-        k_local_exp = k_local.repeat_interleave(heads_per_kv, dim=0)
-        v_local_exp = v_local.repeat_interleave(heads_per_kv, dim=0)
-    else:
-        k_local_exp = k_local
-        v_local_exp = v_local
+        k_full_local = k_full_local.repeat_interleave(heads_per_kv, dim=0)
+        v_full_local = v_full_local.repeat_interleave(heads_per_kv, dim=0)
 
-    # ── Gather prior KV from cache (static padded shape) ──
-    bt = block_tables[0].clamp_min(0).to(torch.int64)
-    k_blocks = k_cache[bt]
-    v_blocks = v_cache[bt]
-    k_prior = k_blocks.permute(1, 0, 2, 3).reshape(num_kv_heads, padded_kv_len, D)
-    v_prior = v_blocks.permute(1, 0, 2, 3).reshape(num_kv_heads, padded_kv_len, D)
+    # Dequantize FP8 cache reads to the compute dtype (round-trip already applied
+    # to the values by the cache write, so only dequant is needed here).
+    if k_scale is not None:
+        k_full_local = _dequantize_cache(k_full_local, k_scale)
+    if v_scale is not None:
+        v_full_local = _dequantize_cache(v_full_local, v_scale)
 
-    if heads_per_kv > 1:
-        k_prior = k_prior.repeat_interleave(heads_per_kv, dim=0)
-        v_prior = v_prior.repeat_interleave(heads_per_kv, dim=0)
-
-    # ── Concatenate local KV: [prior_padded, current_local] ──
-    k_full_local = torch.cat(
-        [k_prior, k_local_exp], dim=1
-    )  # [Nh_gathered, padded+S_local, D]
-    v_full_local = torch.cat([v_prior, v_local_exp], dim=1)
-    total_local_kv = padded_kv_len + S_local
+    total_local_kv = padded_kv_len
 
     # ── Build causal+validity mask [S_total, total_local_kv] ──
     # Q global positions: [prior_global, prior_global + S_total)
     q_global = prior_global_t + torch.arange(S_total, device=device, dtype=torch.int64)
 
-    # Prior KV global positions (interleaved): slot s → (s//I)*(W*I) + R*I + (s%I)
-    prior_slot = torch.arange(padded_kv_len, device=device, dtype=torch.int64)
-    prior_global_pos = (prior_slot // I) * (W * I) + R * I + (prior_slot % I)
+    # Local cache slot s → interleaved global pos: (s//I)*(W*I) + R*I + (s%I).
+    # This one formula covers both prior slots and current owned tokens (which sit
+    # at slots [prior_local, prior_local+S_local); prior_local is I-aligned).
+    slot = torch.arange(padded_kv_len, device=device, dtype=torch.int64)
+    slot_global_pos = (slot // I) * (W * I) + R * I + (slot % I)
 
-    # Current KV global positions: this rank owns interleaved positions
-    # Token j on rank R has global pos: prior_global + (j//I)*(W*I) + R*I + (j%I)
-    cur_j = torch.arange(S_local, device=device, dtype=torch.int64)
-    cur_global_pos = prior_global_t + (cur_j // I) * (W * I) + R * I + (cur_j % I)
-
-    # Fold validity into positions: invalid prior slots get a position larger than
-    # any Q position so the <= comparison naturally returns False.
+    # Fold validity into positions: unfilled slots (>= prior + current) get a
+    # position larger than any Q position so the <= comparison returns False.
     # This avoids a broadcast boolean AND which triggers a Neuron compiler bug
     # at certain tensor shapes (e.g. [4096, 5120] & [1, 5120]).
     # TODO: triage the bug(CHRS-985)
-    # INVALID_POS > q_global.max() = prior_global_t + S_total - 1
-    #            <= prior_local_t * W + S_total - 1 < padded_kv_len * W + S_total
     INVALID_POS = padded_kv_len * W + S_total + 1
-    prior_valid_mask = prior_slot < prior_local_t
-    prior_global_pos_masked = torch.where(
-        prior_valid_mask,
-        prior_global_pos,
-        torch.full_like(prior_global_pos, INVALID_POS),
-    )
-    kv_global_pos = torch.cat(
-        [prior_global_pos_masked, cur_global_pos]
+    valid_mask = slot < filled_local_kv
+    kv_global_pos = torch.where(
+        valid_mask,
+        slot_global_pos,
+        torch.full_like(slot_global_pos, INVALID_POS),
     )  # [total_local_kv]
 
     # Combined causal + validity mask in a single comparison
@@ -426,6 +614,15 @@ def _get_cp_seg_size(seq_len: int) -> int:
     return 0
 
 
+def _needs_packed_fp8_kvp_kernel(
+    fp8_packed: bool,
+    k_scale: Optional[Tensor],
+    v_scale: Optional[Tensor],
+) -> bool:
+    """Whether this request needs the extended packed/scaled KV-parallel API."""
+    return fp8_packed or k_scale is not None or v_scale is not None
+
+
 def _can_use_segmented_cp_kernel(
     q: Tensor,
     seq_len: int,
@@ -433,6 +630,9 @@ def _can_use_segmented_cp_kernel(
     cp_kv_cache_interleave_size: int,
     block_size: int,
     Nh_local: int,
+    fp8_packed: bool = False,
+    k_scale: Optional[Tensor] = None,
+    v_scale: Optional[Tensor] = None,
 ) -> bool:
     """Check if the segmented attention CP NKI kernel can be used."""
     if not can_run_kernel(q):
@@ -447,13 +647,16 @@ def _can_use_segmented_cp_kernel(
     total_heads = Nh_local * cp_world_size
     if total_heads % _LNC_SIZE != 0:
         return False
+    if (
+        _needs_packed_fp8_kvp_kernel(fp8_packed, k_scale, v_scale)
+        and not _KVP_SEGMENTED_KERNEL_HAS_FP8_PACKED
+    ):
+        return False
     return True
 
 
 def segmented_attention_cp(
     q: Tensor,
-    k_local: Tensor,
-    v_local: Tensor,
     k_cache: Tensor,
     v_cache: Tensor,
     block_tables: Tensor,
@@ -466,6 +669,9 @@ def segmented_attention_cp(
     scale: Optional[float] = None,
     tp_q: bool = True,
     tp_out: bool = False,
+    fp8_packed: bool = False,
+    k_scale: Optional[Tensor] = None,
+    v_scale: Optional[Tensor] = None,
 ) -> Tensor:
     """
     Segmented Attention API for DCP, mirroring decode (``attention_decode``).
@@ -473,21 +679,24 @@ def segmented_attention_cp(
     Each rank holds its full-TP Q head shard for the full query length and a KV
     shard for its interleaved token slice. Q is AllGathered across heads (so
     every rank holds all Q heads in the KV-replica/DCP group), each rank
-    attends gathered-Q × local_KV (prior cache + current local) producing a
-    partial output, then LSE correction across the DCP group + ReduceScatter
+    attends gathered-Q × local_KV (read entirely from the paged cache) producing
+    a partial output, then LSE correction across the DCP group + ReduceScatter
     along heads returns this rank's Q head shard.
 
     Each DCP rank caches only its owned tokens (S/DCP per chunk) at interleaved
-    positions. The local KV for attention is: prior from cache + current from
-    this rank's projection.
+    positions. The local KV for attention — both prior and current tokens — is
+    read from the paged cache: the current tokens' post-RoPE K/V must already be
+    written to ``k_cache`` / ``v_cache`` (via the in-kernel qkv_cte write or an
+    explicit scatter) before this call. Both the NKI kernel and the torch
+    fallback are cache-only; there is no separate local-KV input.
 
     Args:
         q: This rank's head-sharded query for the full length, NOT pre-gathered:
             [Nh_local, S, D] (tp_q=True) or [Nh_local, D, S] (tp_q=False).
             The head AllGather across cp_group happens inside.
-        k_local: This rank's current chunk keys [Nh_kv, S_local, D].
-        v_local: This rank's current chunk values [Nh_kv, S_local, D].
-        k_cache: Paged key cache [num_blocks, num_kv_heads, block_size, D].
+        k_cache: Paged key cache. Standard layout is
+            [num_blocks, num_kv_heads, block_size, D]. With fp8_packed it is
+            [num_blocks, num_kv_heads, block_size // 2, D, 2].
         v_cache: Paged value cache [num_blocks, num_kv_heads, block_size, D].
         block_tables: Block table [B_kv, max_blocks_per_seq].
         prior_tokens: Local cached token count [Nh_local, 1] (= global_prior / cp_world_size).
@@ -499,6 +708,11 @@ def segmented_attention_cp(
         scale: Scaling factor. Default: 1/sqrt(d_head).
         tp_q: Query transpose flag.
         tp_out: Output transpose flag.
+        fp8_packed: Whether K uses the packed FP8 layout.
+        k_scale: Optional K-cache dequantization scale [128, 1].
+        v_scale: Optional V-cache dequantization scale [128, 1]. All entries
+            must repeat one scalar; the NKI kernel applies this tensor along
+            the query partition, not as per-head-dimension values.
 
     Returns:
         This rank's head shard: [Nh_local, D, S] (tp_out=True) or [Nh_local, S, D].
@@ -523,6 +737,9 @@ def segmented_attention_cp(
         cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
         block_size=block_size,
         Nh_local=Nh_local,
+        fp8_packed=fp8_packed,
+        k_scale=k_scale,
+        v_scale=v_scale,
     ):
         return _nki_segmented_attention_cp_impl(
             q=q,
@@ -538,12 +755,13 @@ def segmented_attention_cp(
             scale=scale,
             tp_q=tp_q,
             tp_out=tp_out,
+            fp8_packed=fp8_packed,
+            k_scale=k_scale,
+            v_scale=v_scale,
         )
 
     return _torch_segmented_attention_cp_impl(
         q=q,
-        k_local=k_local,
-        v_local=v_local,
         k_cache=k_cache,
         v_cache=v_cache,
         block_tables=block_tables,
@@ -556,6 +774,9 @@ def segmented_attention_cp(
         scale=scale,
         tp_q=tp_q,
         tp_out=tp_out,
+        fp8_packed=fp8_packed,
+        k_scale=k_scale,
+        v_scale=v_scale,
     )
 
 
@@ -573,6 +794,9 @@ def _nki_segmented_attention_cp_impl(
     scale: float,
     tp_q: bool = True,
     tp_out: bool = False,
+    fp8_packed: bool = False,
+    k_scale: Optional[Tensor] = None,
+    v_scale: Optional[Tensor] = None,
 ) -> Tensor:
     """NKI kernel path for DCP segmented attention.
 
@@ -636,7 +860,29 @@ def _nki_segmented_attention_cp_impl(
     # Pass the full k/v cache. The kernel uses k_cache.shape[0] to compute
     # max_prior_tokens and iterates accordingly. The runtime kvp_q_offset
     # ensures correct causal masking regardless of actual prior count.
-    result = _wrapped_attention_kv_parallel_segmented_cte[lnc_degree](
+    wrapped_kernel = _wrapped_attention_kv_parallel_segmented_cte
+    extra_kwargs = {}
+    if _needs_packed_fp8_kvp_kernel(fp8_packed, k_scale, v_scale):
+        # _can_use_segmented_cp_kernel already routed this case to the torch
+        # fallback when the extended wrapper is absent, so this is unreachable.
+        # A raise rather than an assert: under `python -O` an assert is stripped,
+        # and the next statement would subscript None and surface a bare
+        # TypeError instead of naming the cause.
+        if _wrapped_attention_kv_parallel_segmented_cte_fp8 is None:
+            raise RuntimeError(
+                "packed-FP8 KV-parallel segmented CTE was selected, but the "
+                "consumed nkilib image does not ship the extended wrapper. "
+                "_can_use_segmented_cp_kernel should have routed this to the "
+                "torch fallback."
+            )
+        wrapped_kernel = _wrapped_attention_kv_parallel_segmented_cte_fp8
+        extra_kwargs = {
+            "fp8_packed": fp8_packed,
+            "k_scale": k_scale,
+            "v_scale": v_scale,
+        }
+
+    result = wrapped_kernel[lnc_degree](
         q=q_scaled,
         k_cache=k_cache,
         v_cache=v_cache,
@@ -654,6 +900,7 @@ def _nki_segmented_attention_cp_impl(
         kvp_group_size=cp_world_size,
         apc_mode=True,
         valid_num_prior_tokens=valid_num_prior_tokens,
+        **extra_kwargs,
     )
 
     return result
@@ -675,6 +922,7 @@ def segmented_attention(
     fp8_packed: bool = False,
     k_scale: Optional[Tensor] = None,
     v_scale: Optional[Tensor] = None,
+    allow_vector_exp: bool = True,
 ) -> Tensor:
     """
     Segmented Attention API using the attention_segmented_cte NKI kernel.
@@ -706,7 +954,6 @@ def segmented_attention(
         block_size: Size of each block in the KV cache
         kv_segment_size: Segment size for iterative prior KV processing
         scale: Scaling factor for attention scores. Default: 1/sqrt(d_head).
-               Must be 1.0 when using sliding_window, prefix caching, or context parallel.
         tp_q: Query transpose flag. True means Q is [Nh, S, D]. Default: True
         tp_out: Output transpose flag. True means output is [Nh, D, S]. Default: False
         sliding_window: Window size for local attention. None or 0 means full attention. Default: None
@@ -717,24 +964,28 @@ def segmented_attention(
             is never packed. Default: False
         k_scale: FP8 K dequant scale [PMAX, 1], applied in-kernel. Default: None
         v_scale: FP8 V dequant scale [PMAX, 1], applied in-kernel. Default: None
+        allow_vector_exp: Allow the Vector Engine exp on trn3. False uses the
+            Scalar Engine exp, which is more accurate. Default: True
 
     Returns:
         Output tensor with attention results.
 
     Raises:
-        ValueError: If any kernel constraint is violated:
-            - head_dim > 128
-            - kv_segment_size not in SUPPORTED_KV_SEGMENT_SIZES
-            - kv_segment_size not divisible by block_size
-            - sliding_window not divisible by block_size (when set)
-            - seqlen_q != kv_segment_size (temporary constraint)
-        RuntimeError: If the segmented attention NKI kernel is not available and
-            there is no torch fallback implementation.
+        RuntimeError: If a packed FP8 cache is passed but the installed nkilib
+            kernel has no fp8_packed parameter — an environment problem (bump
+            nkilib), not an input the fallback can absorb correctly.
 
     Note:
-        The segmented kernel does not yet support tp_q=False or tp_out=True natively.
-        When these flags are set, transposing is handled at the boundary before/after
-        the kernel call.
+        Inputs the NKI kernel cannot take — head_dim > 128, a kv_segment_size
+        outside SUPPORTED_KV_SEGMENT_SIZES or not divisible by block_size, a
+        sliding_window not divisible by block_size, or a Q seqlen that is not a
+        multiple of 128 — do not raise. They route to the torch fallback, which
+        gathers the full padded prior KV and has no such constraints. See
+        ``_can_use_segmented_kernel``.
+
+        The segmented kernel does not yet support tp_q=False natively; when that
+        flag is set, Q is transposed at the boundary. tp_out is passed through
+        directly to exercise the kernel's native [B, D, S_q] output path.
 
         fp8_packed: the caller passes the cache in the decode-packed 5D
         per-head layout ([num_blocks, kv_heads, block_size // 2, head_dim, 2])
@@ -752,7 +1003,13 @@ def segmented_attention(
     # nkilib expected the folded ``[nb, block_size//2, kv_heads*head_dim, 2]``
     # layout via ``_decode_packed_to_segmented_packed``; that is no longer the
     # kernel contract.)
-    if not _can_use_segmented_kernel(q):
+    if not _can_use_segmented_kernel(
+        q,
+        kv_segment_size=kv_segment_size,
+        block_size=block_size,
+        tp_q=tp_q,
+        sliding_window=sliding_window,
+    ):
         if scale is None:
             d_head = q.shape[2] if tp_q else q.shape[1]
             scale = 1.0 / (d_head**0.5)
@@ -778,63 +1035,24 @@ def segmented_attention(
             sink=sink,
         )
 
-    # --- Validate kernel constraints ---
-    # These mirror the kernel_assert checks in the NKI kernel
+    # Kernel constraints are checked in `_can_use_segmented_kernel` above, which
+    # routes a violating call to the torch fallback.
 
-    # Extract dimensions (layout depends on tp_q)
-    seqlen_q = q.shape[1] if tp_q else q.shape[2]
-    d_head = q.shape[2] if tp_q else q.shape[1]
-
-    # 1. head_dim must fit in a single SBUF partition (128 elements)
-    if d_head > _MAX_HEAD_DIM:
-        raise ValueError(
-            f"head_dim={d_head} exceeds maximum supported head dimension "
-            f"({_MAX_HEAD_DIM}). The segmented attention kernel requires "
-            f"head_dim <= {_MAX_HEAD_DIM}."
-        )
-
-    # 2. kv_segment_size must be a supported size
-    if kv_segment_size not in SUPPORTED_KV_SEGMENT_SIZES:
-        raise ValueError(
-            f"kv_segment_size={kv_segment_size} is not supported. "
-            f"Supported sizes: {sorted(SUPPORTED_KV_SEGMENT_SIZES)}."
-        )
-
-    # 3. kv_segment_size must be divisible by block_size
-    if kv_segment_size % block_size != 0:
-        raise ValueError(
-            f"kv_segment_size ({kv_segment_size}) must be divisible by "
-            f"block_size ({block_size})."
-        )
-
-    # 4. sliding_window must be divisible by block_size when set
-    if sliding_window is not None and sliding_window > 0:
-        if sliding_window % block_size != 0:
-            raise ValueError(
-                f"sliding_window ({sliding_window}) must be divisible by "
-                f"block_size ({block_size})."
-            )
-
-    # 5. Query sequence length must equal kv_segment_size.
-    #    TODO: This is a temporary constraint. The kernel can be extended to
-    #    support seqlen_q != prior_seg_size (e.g., smaller Q attending to a
-    #    larger KV segment) once the active-segment tiling logic is decoupled
-    #    from the query length.
-    if seqlen_q != kv_segment_size:
-        raise ValueError(
-            f"Query sequence length ({seqlen_q}) must equal "
-            f"kv_segment_size ({kv_segment_size}). The segmented kernel "
-            f"currently requires seqlen_q == kv_segment_size."
-        )
-
-    # Compute default scale if not provided
+    # Compute default scale if not provided (head_dim layout depends on tp_q)
     if scale is None:
+        d_head = q.shape[2] if tp_q else q.shape[1]
         scale = 1.0 / (d_head**0.5)
 
-    # Segmented kernel does not yet support tp_q=False or tp_out=True natively,
-    # so we transpose at the boundary.
+    # Segmented kernel does not yet support tp_q=False natively, so we
+    # transpose Q at the boundary.
     q_seg = q.transpose(1, 2) if not tp_q else q
-    q_seg = q_seg * scale
+    # Let the kernel apply the scale: it folds a power-of-two scale into the
+    # tensor_scalar already on the Q load, instead of a separate elementwise pass
+    # over [N, S, d]. A non-power-of-two scale also disables the kernel's
+    # static-causal range_select path, so pre-scale here in that case.
+    _scale_is_pow2 = scale > 0.0 and math.frexp(scale)[0] == 0.5
+    if not _scale_is_pow2:
+        q_seg = q_seg * scale
 
     # Only forward fp8_packed when the installed kernel supports it (the packed
     # read path may not be in the consumed nkilib version set yet). A packed
@@ -859,18 +1077,16 @@ def segmented_attention(
         prior_tokens=prior_tokens,
         block_size=block_size,
         prior_seg_size=kv_segment_size,
-        scale=1.0,
+        scale=1.0 if not _scale_is_pow2 else scale,
         tp_q=True,
-        tp_out=False,
+        tp_out=tp_out,
         sliding_window=sliding_window if sliding_window else None,
         sink=sink,
         num_q_heads=q_seg.shape[0],
         k_scale=k_scale,
         v_scale=v_scale,
+        allow_vector_exp=allow_vector_exp,
         **extra_kwargs,
     )
-
-    if tp_out:
-        result = result.transpose(1, 2)
 
     return result

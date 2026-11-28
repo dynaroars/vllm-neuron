@@ -9,11 +9,17 @@ build that table and scatter the kernel's 4D per-head new-K/V tokens back into t
 paged cache. They live here (a shared utils module, not either model file) so the
 bf16 (``model_bf16``) and native-MX (``model_mxfp8``) decode paths and the CPU
 three-way reference use one definition and cannot drift.
+
+TODO: move these helpers to a model-neutral shared location once the decode-time
+KV contract is generalized enough that dense Qwen3 and Qwen3-VL can depend on the
+same module without either model importing through the other's package tree.
 """
 
 from __future__ import annotations
 
 import torch
+
+from ...kv_cache import paged_slot_indices
 
 
 def build_per_head_block_table(
@@ -90,14 +96,16 @@ def scatter_new_kv(
         f"scatter_new_kv expects 4D per-head K_new/V_new from the GQA kernel; "
         f"got K_new.dim()={K_new.dim()}, V_new.dim()={V_new.dim()}"
     )
-    block_indices = slot_mapping // block_size
-    position_indices = slot_mapping % block_size
+    block_indices, position_indices = paged_slot_indices(
+        slot_mapping, block_size, k_cache.shape[0]
+    )
 
     # num_tokens = B*S from the kernel tensors (K_new: [d_head, B, kv, S]). The
-    # downstream index_put_ enumeration assumes one slot per (batch, token), so this
-    # path does NOT support a padded slot_mapping; the assert enforces that exact
-    # contract (slot_mapping is the unpadded B*S decode write set). If a padded
-    # decode batch is added later, the scatter (and this length check) must change.
+    # downstream index_put_ enumeration assumes one slot per (batch, token), so
+    # slot_mapping must be exactly the B*S decode write set; the assert enforces
+    # that LENGTH contract. Padded *values* inside that length are safe —
+    # paged_slot_indices redirects them to the null block — but a padded decode
+    # batch that changes the length would still need the scatter reworked.
     _, B, _, S = K_new.shape
     num_tokens = B * S
     assert slot_mapping.shape[0] == num_tokens, (

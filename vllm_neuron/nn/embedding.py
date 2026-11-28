@@ -7,9 +7,11 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed._functional_collectives import (
     all_gather_tensor,
+    all_reduce,
     reduce_scatter_tensor,
 )
 
+from vllm_neuron.envs import is_native_backend
 from vllm_neuron.functional.embedding import embedding
 from vllm_neuron.utils.weight_loader import (
     set_weight_loader,
@@ -91,6 +93,11 @@ class VocabDimShardedEmbedding(nn.Module):
 
         self.vocab_size = vocab_size
         self.embed_dim = embed_dim
+
+        # Read the backend at construction, not in the compiled forward.
+        # is_native_backend() can log a warning. Dynamo cannot trace the log
+        # and makes a graph break. The backend is set before construction.
+        self._native = is_native_backend()
 
         # Vocabulary sharding: each rank handles a portion of vocabulary
         self.vocab_size_per_rank = math.ceil(vocab_size / self.tp_size)
@@ -217,10 +224,13 @@ class VocabDimShardedEmbedding(nn.Module):
         # Create mask for tokens in this rank's vocabulary range
         input_mask = (input >= vocab_start_idx) & (input < vocab_end_idx)
 
-        # Adjust input IDs to local vocabulary indices
+        # Tokens on other ranks produce negative or too-large local indices.
         local_input = input - vocab_start_idx
+        # A collapsed SPMD graph can issue the embedding load before the
+        # runtime mask resolves. Bound the index before the load.
+        local_input = local_input.clamp(min=0, max=self.vocab_size_per_rank - 1)
 
-        # Set out-of-range tokens to 0 (will get zero embeddings)
+        # Set tokens from other ranks to zero.
         local_input = torch.where(input_mask, local_input, 0)
 
         # Use functional embedding API
@@ -242,7 +252,14 @@ class VocabDimShardedEmbedding(nn.Module):
                 local_output, "sum", scatter_dim=0, group=self.tp_group
             )
         else:
-            # Tensor parallelism: sum partial embeddings across ranks
+            # Tensor parallelism: sum partial embeddings across ranks.
+            if self._native:
+                # Use the string reduceOp. Dynamo cannot pickle a ReduceOp
+                # object into a precompile package. A guard on it breaks the
+                # warm start.
+                return all_reduce(local_output, reduceOp="sum", group=self.tp_group)
+            # XLA route: nothing pickles the ReduceOp. Keep the in-place op that
+            # the XLA graph already lowers.
             torch.distributed.all_reduce(
                 local_output, op=dist.ReduceOp.SUM, group=self.tp_group
             )

@@ -9,9 +9,7 @@ import torch.nn.functional as F
 from torch.distributed._functional_collectives import all_reduce
 from torch.nn import init
 
-from vllm_neuron.envs import is_native_backend as _is_native_backend
-
-_NATIVE = _is_native_backend()
+from vllm_neuron.envs import is_native_backend
 
 from vllm_neuron.utils.weight_loader import (
     set_weight_loader,
@@ -36,6 +34,9 @@ class RowParallelLinear(nn.Module):
         tp_group=None,
     ):
         super().__init__()
+
+        # Read the backend at construction. See VocabDimShardedEmbedding.
+        self._native = is_native_backend()
 
         # Use TP group if provided, otherwise fall back to world
         if dist.is_initialized():
@@ -143,9 +144,13 @@ class RowParallelLinear(nn.Module):
             x = input_list[self.tp_rank]
 
         local_output = F.linear(x, self.weight, None)
-        if _NATIVE:
+        if self._native:
+            # Use the string reduceOp. Dynamo cannot pickle a ReduceOp object
+            # into a precompile package. A guard on it breaks the warm start.
             local_output = all_reduce(local_output, reduceOp="sum", group=self.tp_group)
         else:
+            # XLA route: nothing pickles the ReduceOp. Keep the in-place op that
+            # the XLA graph already lowers.
             dist.all_reduce(local_output, op=dist.ReduceOp.SUM, group=self.tp_group)
 
         if self.bias is not None:

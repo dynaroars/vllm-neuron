@@ -129,6 +129,64 @@ def shuffling_weight_loader(
     return SafetensorsWeightLoader(transform=transform)
 
 
+def _swizzle_h_index(H: int) -> torch.Tensor:
+    """Swizzle slot -> natural H index: h512*512 + 4*p + q (the rmsnorm_mx_prefill order).
+
+    Mirrors nkilib's swizzle_h_index. The fused rmsnorm_mx_prefill kernel matmuls the
+    router weight against swizzle-transposed activations, so row h of the natural weight
+    must be placed at swizzle slot h_swz, i.e. W_swz[s] = W_natural[swizzle[s]].
+    """
+    assert H % 512 == 0, f"H must be a multiple of 512 for swizzle, got {H}"
+    num_h512 = H // 512
+    h512 = torch.arange(num_h512).reshape(num_h512, 1, 1)
+    q = torch.arange(Q_WIDTH).reshape(1, Q_WIDTH, 1)
+    p = torch.arange(PMAX).reshape(1, 1, PMAX)
+    return (h512 * 512 + Q_WIDTH * p + q).reshape(-1)
+
+
+def swizzle_router_weight_loader(
+    expected_shard_shape: tuple[int, ...],
+) -> SafetensorsWeightLoader:
+    """Load the gpt-oss router weight in the rmsnorm_mx_prefill kernel's swizzle-H order.
+
+    For the FUSED prefill path. The checkpoint router weight is [E, H] in natural H order;
+    this pads H then permutes the H axis by _swizzle_h_index so that ``.T`` yields the
+    [H, E] swizzle-H weight the kernel expects. Replaces the standard
+    ``shuffling_weight_loader(shuffle_dim=1)`` (model 4-way interleave) used by the
+    torch-router path — the two H orders differ for H > 512.
+    """
+
+    def transform(slices: list, rank: int):
+        assert len(slices) == 1, "Expected a single router-weight slice"
+        tensor = slices[0][:]  # [E, H], no shard (router is replicated)
+        tensor = pad_to_shape(tensor, expected_shard_shape)
+        H = tensor.shape[1]
+        perm = _swizzle_h_index(H).to(tensor.device)
+        return tensor.index_select(1, perm).contiguous()
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
+def natural_hidden_weight_loader(
+    expected_shard_shape: tuple[int, ...],
+) -> SafetensorsWeightLoader:
+    """Load a per-hidden weight (e.g. layernorm gamma) in NATURAL H order (no shuffle).
+
+    For the FUSED prefill path, where the kernel consumes gamma in natural H order
+    (it indexes hidden directly). Pads to shape but skips ``_shuffle_hidden_dim`` so the
+    weight stays in checkpoint H order. (The standard loader applies the model 4-way
+    interleave, which the fused kernel does NOT want.) There is deliberately no
+    ``shuffle_dim`` parameter — this loader never shuffles.
+    """
+
+    def transform(slices: list, rank: int):
+        assert len(slices) == 1, "Expected a single weight slice"
+        tensor = slices[0][:]
+        return pad_to_shape(tensor, expected_shard_shape)
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
 def fused_qkv_shuffling_weight_loader(
     q_shard_size: int,
     kv_shard_size: int,
@@ -527,6 +585,18 @@ def mxfp4_down_bias_loader(
 # =============================================================================
 # Helper Functions
 # =============================================================================
+
+
+def unshuffle_hidden_dim_last(tensor: torch.Tensor) -> torch.Tensor:
+    """Inverse of the model 4-way hidden shuffle on the LAST dim: [H] -> [4, H/4] -> [H/4, 4] -> [H].
+
+    Recovers natural H order from the model's interleaved layout (the inverse of
+    ``_shuffle_hidden_dim``). Used at the MoE entry on activations for the fused
+    rmsnorm_mx_prefill path, which expects plain natural-H hidden states.
+    """
+    *pre, H = tensor.shape
+    assert H % 4 == 0, f"H must be divisible by 4 to unshuffle, got H={H}"
+    return tensor.reshape(*pre, 4, H // 4).transpose(-2, -1).reshape(*pre, H)
 
 
 def _shuffle_hidden_dim(tensor: torch.Tensor, dim: int) -> torch.Tensor:

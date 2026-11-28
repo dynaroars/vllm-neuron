@@ -83,7 +83,16 @@ def all_gather_v(
         >>> # output[0:4] = rank 0's data, output[4:8] = rank 1's data, ...
     """
 
-    # Convert from GroupCoordinator -> tuple[int]
+    # Resolve the FULL replica-group mesh EAGERLY (outside NKI/compile scope) as a
+    # plain 2D int list — the SPMD-consistent partition the collective's
+    # ReplicaGroup needs. ``group.ranks`` alone is only this rank's cell, which
+    # would yield a per-rank single-cell ReplicaGroup (NOT SPMD).
+    from libtorch_neuronx_lite.parallel.replica_mesh import resolve_full_mesh
+
+    mesh = resolve_full_mesh(group)
+
+    # Convert from GroupCoordinator -> tuple[int] (this rank's cell). Drives the
+    # metadata-width / group-size validation; the ReplicaGroup uses ``mesh`` above.
     group = tuple(group.ranks)
 
     _validate_all_gather_v(group, metadata, has_rdispls)
@@ -94,6 +103,7 @@ def all_gather_v(
         input=input,
         output=output,
         group=group,
+        mesh=tuple(tuple(cell) for cell in mesh),
         metadata=metadata,
         recv_counts_known=recv_counts_known,
         has_rdispls=has_rdispls,
@@ -146,6 +156,7 @@ def _all_gather_v_nki(
     input: nl.NkiTensor,
     output: nl.NkiTensor,
     group: Tuple[int],
+    mesh: Tuple[Tuple[int]],
     metadata: nl.NkiTensor,
     recv_counts_known: bool = False,
     has_rdispls: bool = False,
@@ -158,8 +169,13 @@ def _all_gather_v_nki(
     if metadata.dtype != nl.uint32:
         metadata = metadata.view(nl.uint32)
 
-    # Convert from tuple[int] to list[list[int]]
-    replica_group = ncc.ReplicaGroup([list(group)])
+    # Build the ReplicaGroup from the FULL mesh (all cells) so the emitted replica
+    # group is identical across ranks (SPMD consistent). Use an explicit loop —
+    # NKI's tracer rejects list comprehensions ("unsupported expression").
+    cells = []
+    for cell in mesh:
+        cells.append(list(cell))
+    replica_group = ncc.ReplicaGroup(cells)
 
     # Legalize 1D input tensors to 2D
     original_input_shape = input.shape

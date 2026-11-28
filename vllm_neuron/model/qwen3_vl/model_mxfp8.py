@@ -7,24 +7,32 @@ The LLM-Compressor MXFP8 checkpoint stores the seven text-decoder Linears
 whether it is CPU-dequanted to BF16 or kept as native on-device MX weights:
 
   - ``["self_attn", "mlp"]``: every projection is CPU-dequanted F8_E4M3 -> BF16 on
-    the loader thread; the device sees only BF16 and the forward graph is inherited
-    from ``model_bf16`` unchanged. Dequant is exact (the scale is a power of two),
-    so logits match the BF16/HF reference within tolerance.
-  - ``["mlp"]``: attention runs the native on-device MX path (``Qwen3VLTextAttentionMX``
-    wired in via the ``_build_decoder_layer`` seam); the MLP stays bf16 CPU-dequant.
+    the loader thread; the decoder layer builds ``Qwen3VLTextAttentionBF16`` +
+    ``Qwen3VLTextMLPBF16`` (imported from ``model_bf16``), so the device sees only
+    BF16 and runs the bf16 forward graph. Dequant is exact (the scale is a power of
+    two), so logits match the BF16/HF reference within tolerance.
+  - ``["mlp"]``: the decoder layer builds ``Qwen3VLTextAttentionMX`` (native
+    on-device MX) + ``Qwen3VLTextMLPBF16`` (bf16 CPU-dequant).
   - ``[]``: full-transformer MXFP8 — both attention AND the MLP (``Qwen3VLTextMLPMX``,
     prefill CTE + decode TKG) run on-device MX. The K/V cache stays bf16.
 
-MX MLP requires MX attention (the MX decoder layer that owns the MX MLP is only built
-when attention is MX), so ``["self_attn"]`` alone (bf16 attn + MX mlp) is rejected at
-load. ``Qwen3VLTextMLPMX`` is validated in isolation by the MLP CTE + TKG three-way
-module tests. See the ``Qwen3VLTextMLPMX`` section comment.
+MX MLP requires MX attention (the decoder layer only builds the MX MLP when attention
+is also MX), so ``["self_attn"]`` alone (bf16 attn + MX mlp) is rejected at load.
+``Qwen3VLTextMLPMX`` is validated in isolation by the MLP CTE + TKG three-way module
+tests. See the ``Qwen3VLTextMLPMX`` section comment.
 """
 
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 import torch
 import torch.nn as nn
+from vllm.distributed.parallel_state import get_tp_group
+
+import vllm_neuron.functional as NF
 
 # nkilib's MLP CTE-vs-TKG kernel split (mlp_parameters.is_mlp_tkg, AUTO mode): B*S
 # <= threshold -> TKG kernel, else CTE. Aliased on import (not hard-coded) so the
@@ -38,21 +46,41 @@ from nkilib.core.utils.common_types import (
     QKVWeightLayout,
     QuantizationType,
 )
-
-import vllm_neuron.functional as NF
+from vllm_neuron.model.interfaces import (
+    SupportsMRoPE,
+    SupportsEncoderWarmup,
+)
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
-from vllm_neuron.utils.weight_loader import set_weight_loader
+from vllm_neuron.utils.weight_loader import (
+    set_weight_loader,
+)
 
-from .config import Qwen3VLTextConfig
-from .model_bf16 import HF_TEXT_PREFIX
-from .model_bf16 import Qwen3VLForConditionalGeneration as _Bf16Model
+from .config import Qwen3VLConfig, Qwen3VLTextConfig
+
+# Modules reused from the BF16 model by composition, not inheritance. RMSNorm is a
+# quantization-independent building block; the attention/MLP aliases are exactly the
+# BF16 fallback that ``modules_to_not_convert`` selects and instantiates. The MX
+# classes here instantiate these — they do not subclass them — so reusing them does
+# not reintroduce the bf16 inheritance coupling this model removed.
 from .model_bf16 import (
-    Qwen3VLTextAttention,
-    Qwen3VLTextDecoderLayer,
-    Qwen3VLTextMLP,
-    Qwen3VLTextModel,
+    HF_TEXT_PREFIX,
+    Qwen3VLTextRMSNorm,
+)
+from .model_bf16 import Qwen3VLTextAttention as Qwen3VLTextAttentionBF16
+from .model_bf16 import Qwen3VLTextMLP as Qwen3VLTextMLPBF16
+
+# Quantization-agnostic orchestration shared with the BF16 model: the top-level
+# forward, vision encoding, KV spec/bind, M-RoPE, from_configs, the text backbone
+# forward, and the shared __init__ wiring (via _init_*_common helpers this model's
+# __init__ calls with its own MX classes). The mixins carry no per-quant compute
+# and define no __init__ of their own, so they do not reintroduce inheritance
+# coupling.
+from .model_common import (
+    Qwen3VLGenerationMixin,
+    Qwen3VLTextBackboneForwardMixin,
 )
 from .utils.decode_kv import build_per_head_block_table, scatter_new_kv
+from ..kv_cache import paged_slot_indices
 from .weight_loaders_mxfp8 import (
     _FP8_DTYPE,
     _Q_WIDTH,
@@ -80,113 +108,14 @@ from .weight_loaders_mxfp8 import (
     pre_shuffle_h,
 )
 
-# Quantized projection param suffixes per text decoder layer. Each pairs with
-# its HF ``.weight`` + ``.weight_scale`` companion in the mappings built below.
-_QUANT_SUFFIXES = (
-    "self_attn.qkv_proj_weight",
-    "self_attn.o_proj_weight",
-    "mlp.gate_proj_weight",
-    "mlp.up_proj_weight",
-    "mlp.down_proj_weight",
-)
 
-
-def _keep_bf16(name: str, skip: list[str] | None) -> bool:
-    """True if projection ``name`` is CPU-dequanted to BF16 (kept out of the
-    on-device FP8 path). A projection whose FQN contains a skip-list token is
-    dequanted; otherwise it takes the native MX path."""
-    return bool(skip) and any(token in name for token in skip)
-
-
-def _attn_on_device_mx(skip: list[str] | None) -> bool:
-    """True if attention runs the on-device native-MXFP8 path.
-
-    Attention is on-device MX iff ``"self_attn"`` is NOT in ``modules_to_not_convert``:
-    ``["self_attn", "mlp"]`` -> both bf16; ``["mlp"]`` -> MX attention + bf16 MLP;
-    ``[]`` -> both on-device MX (full-transformer MXFP8).
-    """
-    return not _keep_bf16("self_attn", skip)
-
-
-def _mlp_on_device_mx(skip: list[str] | None) -> bool:
-    """True if the MLP runs the on-device native-MXFP8 path.
-
-    MLP is on-device MX iff ``"mlp"`` is NOT in ``modules_to_not_convert``. Only
-    reachable when attention is ALSO MX (the served MX decoder layer is built only
-    then), so ``[]`` -> full-transformer MX; ``["mlp"]`` -> MX attention + bf16 MLP.
-    """
-    return not _keep_bf16("mlp", skip)
-
-
-def _validate_mlp_mx_bucket_bounds(neuron_config: object) -> None:
-    """Reject a config whose MX-MLP buckets would straddle nkilib's CTE/TKG split.
-
-    ``Qwen3VLTextMLPMX`` carries incompatible per-path weight layouts and picks one by
-    ``is_prefill``, but ``NF.mlp`` (mode=AUTO) lets nkilib pick the KERNEL by token
-    count (``is_mlp_tkg``: ``B*S <= TKG_BS_SEQLEN_THRESHOLD`` -> TKG). So the served MX
-    MLP only works when every DECODE bucket stays ``<= threshold`` (TKG layout -> TKG
-    kernel) and every PREFILL bucket stays ``> threshold`` (CTE layout -> CTE kernel).
-    A decode ``num_seqs`` bucket > threshold (e.g. ``max_num_seqs=128``, or spec-decode
-    that multiplies B*S) or a prefill ``num_batched_tokens`` bucket <= threshold would
-    hand the wrong-rank weights to the kernel — caught here at config-load with an
-    actionable message instead of an opaque shape error at warmup-compile. Buckets that
-    are ``None`` here are defaulted downstream (by the scheduler / model runner) and are
-    re-checked by the per-forward routing-seam guard in ``Qwen3VLTextMLPMX.forward``,
-    which is the ultimate backstop.
-
-    Note: this cannot see the spec-decode width (unknown to the model at load), so the
-    runtime guard remains authoritative; this is the early, explicit config check.
-    """
-    threshold = _MLP_TKG_BS_SEQLEN_THRESHOLD
-    decode_buckets = getattr(neuron_config, "num_seqs_buckets", None)
-    if decode_buckets:
-        too_big = [b for b in decode_buckets if b > threshold]
-        assert not too_big, (
-            f"Full-transformer MX MLP (modules_to_not_convert excludes 'mlp') needs "
-            f"every decode num_seqs bucket <= the nkilib TKG threshold ({threshold}); "
-            f"got buckets {decode_buckets} with {too_big} over it. A decode step with "
-            f"B*S > {threshold} routes to the CTE MLP kernel, which rejects the 3D TKG "
-            f"weight layout. Keep max_num_seqs (and any spec-decode width) so decode "
-            f"B*S <= {threshold}, or keep 'mlp' in modules_to_not_convert (bf16 MLP)."
-        )
-    prefill_buckets = getattr(neuron_config, "num_batched_tokens_buckets", None)
-    if prefill_buckets:
-        too_small = [b for b in prefill_buckets if b <= threshold]
-        assert not too_small, (
-            f"Full-transformer MX MLP needs every prefill num_batched_tokens bucket > "
-            f"the nkilib TKG threshold ({threshold}); got buckets {prefill_buckets} "
-            f"with {too_small} at/under it. A prefill of <= {threshold} tokens routes "
-            f"to the TKG MLP kernel, which rejects the 6D CTE weight layout. Raise the "
-            f"small prefill bucket(s) above {threshold}, or keep 'mlp' in "
-            f"modules_to_not_convert."
-        )
-
-
-def _rmsnorm_row_pack(
-    hidden_states: torch.Tensor, ln_w: torch.Tensor, eps: float
-) -> torch.Tensor:
-    """S0: fused input RMSNorm + ROW FP8 quant -> packed ``[T, H+4]`` activation.
-
-    The single definition of the native-MX prefill S0, shared by the served MX
-    decoder layer (``Qwen3VLTextDecoderLayerMX``) and the CTE three-way test's
-    attention-only wrapper so the two cannot drift. ``NF.qkv_proj(MX)`` reads the
-    per-row scale from the +4 tail (no ``qkv_in_scale``).
-    """
-    return NF.rmsnorm_quant(
-        hidden_states,
-        ln_w,
-        None,
-        eps=eps,
-        quantization_type=QuantizationType.ROW,
-    )
-
-
+# ---------------------------------------------------------------------------
+# Section 3: Attention
 # ---------------------------------------------------------------------------
 # Native-MXFP8 attention (prefill + decode) — on-device QuantizationType.MX
 # ---------------------------------------------------------------------------
-# On-device FP8 attention. Subclasses the BF16 attention so all TP / head-sharding
-# / QK-norm / RoPE setup is inherited; it re-creates the QKV + O-Proj params as
-# native MX weights and overrides both forward paths. QKV is one native 3D-fp8 layout
+# Standalone on-device FP8 attention. TP / head-sharding / QK-norm / RoPE setup
+# is self-contained. QKV is one native 3D-fp8 layout
 # shared by prefill and decode; O-Proj needs TWO buffers (see the TODO). S0 (input
 # RMSNorm + ROW quant) is not done here — it lives on Qwen3VLTextDecoderLayerMX.
 #
@@ -195,16 +124,59 @@ def _rmsnorm_row_pack(
 # mega-kernel wants 3D-unpacked-fp8 ``[N*D//4, H, 4]`` (is_h_transposed_by_4), so
 # both are materialized at load time from the same checkpoint key (no runtime
 # repack, ~one extra o-proj weight/layer/rank): ``o_proj_weight_decode`` (3D-fp8)
-# and ``o_proj_weight_prefill`` (2D-uint32). The inherited ``_run_decode_megakernel``
+# and ``o_proj_weight_prefill`` (2D-uint32). ``_run_decode_megakernel``
 # reads the decode buffer via the ``_decode_o_proj_weight`` hook. Unify once the two
 # kernels accept a single canonical layout, then drop the second buffer + the hook.
 
 
-class Qwen3VLTextAttentionMX(Qwen3VLTextAttention):
+class Qwen3VLTextAttentionMX(nn.Module):
     """Qwen3-VL text attention with native-MXFP8 QKV + O-Proj (prefill + decode)."""
 
     def __init__(self, config: Qwen3VLTextConfig, layer_idx: int):
-        super().__init__(config, layer_idx=layer_idx)
+        super().__init__()
+
+        self.layer_idx = layer_idx
+        self.head_dim = config.head_dim
+        self.dtype = config.torch_dtype
+        self.rms_norm_eps = config.rms_norm_eps
+        self.hidden_size = config.hidden_size
+        self.num_attention_heads = config.num_attention_heads
+        self.num_key_value_heads = config.num_key_value_heads
+        self.scaling = config.head_dim**-0.5
+
+        self.tp_group = get_tp_group()
+        self.world_size = self.tp_group.world_size
+
+        self.num_attention_heads_per_rank = self.num_attention_heads // self.world_size
+        if self.world_size >= self.num_key_value_heads:
+            self.num_key_value_heads_per_rank = 1
+            self.num_kv_replicas = self.world_size // self.num_key_value_heads
+        else:
+            self.num_key_value_heads_per_rank = (
+                self.num_key_value_heads // self.world_size
+            )
+            self.num_kv_replicas = 1
+
+        self.num_key_value_groups = (
+            self.num_attention_heads_per_rank // self.num_key_value_heads_per_rank
+        )
+
+        # >>> PARALLELISM: QKV weight shapes for TP <<<
+        q_size = self.num_attention_heads_per_rank * self.head_dim
+        kv_size = self.num_key_value_heads_per_rank * self.head_dim
+        self.q_size = q_size
+        self.kv_size = kv_size
+        self.qkv_split_indices = [q_size, q_size + kv_size]
+
+        self.q_layernorm = Qwen3VLTextRMSNorm(
+            self.head_dim, config.rms_norm_eps, self.dtype
+        )
+        self.k_layernorm = Qwen3VLTextRMSNorm(
+            self.head_dim, config.rms_norm_eps, self.dtype
+        )
+
+        self.k_cache = None
+        self.v_cache = None
 
         fused_i = self.q_size + 2 * self.kv_size  # per-rank fused QKV out-dim
         # O-proj per-rank in-dim = Q out-dim. Assumes O-proj N*D total ==
@@ -222,10 +194,8 @@ class Qwen3VLTextAttentionMX(Qwen3VLTextAttention):
         nd_per_rank = self.nd_per_rank
         H = self.hidden_size
 
-        # Rebind the inherited BF16 projections as native MX (layouts + rationale
-        # in the class TODO). Shapes below encode each buffer's layout.
-        del self.qkv_proj_weight
-        del self.o_proj_weight  # base bf16 o-proj; replaced by the two MX buffers below
+        # Initialize native MX projection buffers (layouts + rationale in the class
+        # TODO). Shapes below encode each buffer's layout.
         self.qkv_proj_weight = nn.Parameter(
             torch.empty(H // _Q_WIDTH, fused_i, _Q_WIDTH, dtype=_FP8_DTYPE),
             requires_grad=False,
@@ -249,21 +219,9 @@ class Qwen3VLTextAttentionMX(Qwen3VLTextAttention):
 
         self._setup_weight_loaders()
 
-    @property
-    def _decode_o_proj_weight(self) -> torch.Tensor:
-        """The 3D-fp8 decode-layout O-Proj buffer the inherited mega-kernel reads
-        as ``W_out`` (base ``_run_decode_megakernel``)."""
-        return self.o_proj_weight_decode
-
     def _setup_weight_loaders(self):
         """Attach the native MX loaders (3D-fp8 QKV weight, two O-Proj weight
         buffers — 3D-fp8 for decode + 2D-uint32 for prefill — and uint8 scales)."""
-        # Guard: super().__init__ calls this BEFORE the MX params exist (it runs
-        # against the inherited BF16 params). Skip until the MX params are bound;
-        # __init__ re-invokes this after re-creating them.
-        if not hasattr(self, "qkv_weight_scale"):
-            return super()._setup_weight_loaders()
-
         set_weight_loader(
             self.qkv_proj_weight,
             fused_qkv_weight_loader_3d(self.world_size, self.num_kv_replicas),
@@ -287,6 +245,8 @@ class Qwen3VLTextAttentionMX(Qwen3VLTextAttention):
             self.o_proj_weight_scale,
             o_proj_scale_loader(nd_per_rank, self.world_size),
         )
+
+    # ── Forward dispatch ─────────────────────────────────────────────────
 
     def forward(
         self,
@@ -315,6 +275,8 @@ class Qwen3VLTextAttentionMX(Qwen3VLTextAttention):
         return self.forward_prefill(
             hidden_states, positions, position_embeddings, attn_metadata
         )
+
+    # ── Prefill path ─────────────────────────────────────────────────────
 
     def forward_prefill(
         self,
@@ -386,9 +348,13 @@ class Qwen3VLTextAttentionMX(Qwen3VLTextAttention):
         layer_name = f"layers.{self.layer_idx}.self_attn"
         slot_mapping = attn_metadata[layer_name]["slot_mapping"]
         block_size = attn_metadata[layer_name]["block_size"]
+        block_table = attn_metadata[layer_name]["block_table_tensor"]
+        cached_seq_len = attn_metadata[layer_name].get("cached_seq_len")
+        kv_segment_size = attn_metadata[layer_name].get("kv_segment_size")
 
-        block_indices = slot_mapping // block_size
-        position_indices = slot_mapping % block_size
+        block_indices, position_indices = paged_slot_indices(
+            slot_mapping, block_size, self.k_cache.shape[0]
+        )
 
         k_flat = k.reshape(-1, self.head_dim)
         v_flat = v.reshape(-1, self.head_dim)
@@ -412,22 +378,41 @@ class Qwen3VLTextAttentionMX(Qwen3VLTextAttention):
             v_flat,
         )
 
-        # Flash attention (bf16 q/k/v).
-        k = k.repeat_interleave(self.num_key_value_groups, dim=0)
-        v = v.repeat_interleave(self.num_key_value_groups, dim=0)
+        # Attention (bf16 q/k/v — MXFP8 applies to the projection weights, not
+        # the KV cache). Under segmented / chunked prefill the current segment's
+        # queries must attend over all prior cached KV, so route to the
+        # segmented kernel which reads K/V from the paged cache (block_table +
+        # prior_tokens). Otherwise plain flash attention over the current tokens
+        # is sufficient.
+        if kv_segment_size:
+            attn_output = NF.segmented_attention(
+                q,
+                k_cache=self.k_cache,
+                v_cache=self.v_cache,
+                block_tables=block_table,
+                prior_tokens=cached_seq_len,
+                block_size=block_size,
+                kv_segment_size=kv_segment_size,
+                scale=self.scaling,
+                tp_q=True,
+                tp_out=True,
+            )
+        else:
+            k = k.repeat_interleave(self.num_key_value_groups, dim=0)
+            v = v.repeat_interleave(self.num_key_value_groups, dim=0)
 
-        q_flash = q.transpose(1, 2)
-        k_flash = k.transpose(1, 2)
-        v_flash = v
+            q_flash = q.transpose(1, 2)
+            k_flash = k.transpose(1, 2)
+            v_flash = v
 
-        attn_output = NF.flash_attention(
-            q_flash,
-            k_flash,
-            v_flash,
-            scale=self.scaling,
-            tp_q=False,
-            tp_out=True,
-        )
+            attn_output = NF.flash_attention(
+                q_flash,
+                k_flash,
+                v_flash,
+                scale=self.scaling,
+                tp_q=False,
+                tp_out=True,
+            )
 
         # Output projection (native MX) — uses the 2D-uint32 prefill buffer.
         attn_output = attn_output.unsqueeze(0)
@@ -446,6 +431,81 @@ class Qwen3VLTextAttentionMX(Qwen3VLTextAttention):
 
         return attn_output.contiguous()
 
+    # ── Decode path ──────────────────────────────────────────────────────
+
+    def _decode_cos_sin(
+        self,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        B: int,
+        S_decode: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reshape HF ``[T, head_dim]`` cos/sin into the kernel's ``[half_d, B, S]``
+        layout."""
+        cos, sin = position_embeddings
+        half_d = self.head_dim // 2
+        cos_kernel = (
+            cos[:, :half_d]
+            .view(B, S_decode, half_d)
+            .permute(2, 0, 1)
+            .contiguous()
+            .to(self.dtype)
+        )
+        sin_kernel = (
+            sin[:, :half_d]
+            .view(B, S_decode, half_d)
+            .permute(2, 0, 1)
+            .contiguous()
+            .to(self.dtype)
+        )
+        return cos_kernel, sin_kernel
+
+    @property
+    def _decode_o_proj_weight(self) -> torch.Tensor:
+        """The 3D-fp8 decode-layout O-Proj buffer ``_run_decode_megakernel`` reads
+        as ``W_out``."""
+        return self.o_proj_weight_decode
+
+    def _run_decode_megakernel(
+        self,
+        X: torch.Tensor,
+        cos_kernel: torch.Tensor,
+        sin_kernel: torch.Tensor,
+        active_blocks_table: torch.Tensor,
+        K_cache: torch.Tensor,
+        V_cache: torch.Tensor,
+        pos_ids_kernel: torch.Tensor,
+        **quant_kwargs,
+    ):
+        """Invoke the fused decode mega-kernel (QKV+QK-norm+RoPE+attn+O-proj).
+
+        Returns ``(output, K_new, V_new)``; the caller does the KV-cache scatter.
+        """
+        W_q_norm = self.q_layernorm.weight.view(self.head_dim, 1)
+        W_k_norm = self.k_layernorm.weight.view(self.head_dim, 1)
+
+        return NF.attention_decode(
+            X=X,
+            W_qkv=self.qkv_proj_weight,
+            rmsnorm_QK_pre_rope_enabled=True,
+            rmsnorm_QK_pre_rope_W_Q=W_q_norm,
+            rmsnorm_QK_pre_rope_W_K=W_k_norm,
+            cos=cos_kernel,
+            sin=sin_kernel,
+            rope_contiguous_layout=True,
+            K_cache_transposed=False,
+            active_blocks_table=active_blocks_table,
+            K_cache=K_cache,
+            V_cache=V_cache,
+            pos_ids=pos_ids_kernel,
+            swa_start_pos_ids=None,
+            softmax_scale=self.scaling,
+            update_cache=False,
+            W_out=self._decode_o_proj_weight,
+            transposed_out=False,
+            out_in_sb=False,
+            **quant_kwargs,
+        )
+
     def forward_decode(
         self,
         hidden_states: torch.Tensor,
@@ -455,9 +515,9 @@ class Qwen3VLTextAttentionMX(Qwen3VLTextAttention):
     ):
         """Native-MXFP8 decode via the fused mega-kernel (QK-norm, RoPE, GQA).
 
-        The o_proj weight is the 3D-fp8 ``self.o_proj_weight_decode`` (consumed by the
-        inherited ``_run_decode_megakernel`` as ``W_out`` via the
-        ``_decode_o_proj_weight`` hook), not the prefill buffer.
+        The o_proj weight is the 3D-fp8 ``self.o_proj_weight_decode`` (consumed by
+        ``_run_decode_megakernel`` as ``W_out`` via the ``_decode_o_proj_weight``
+        hook), not the prefill buffer.
         """
         layer_name = f"layers.{self.layer_idx}.self_attn"
         slot_mapping = attn_metadata[layer_name]["slot_mapping"]
@@ -537,6 +597,8 @@ class Qwen3VLTextAttentionMX(Qwen3VLTextAttention):
 
 
 # ---------------------------------------------------------------------------
+# Section 5: MLP
+# ---------------------------------------------------------------------------
 # Native-MXFP8 MLP (prefill CTE + decode TKG) — on-device QuantizationType.MX
 # ---------------------------------------------------------------------------
 # NMI-189: the MLP counterpart of the attention MX chain above. Two MX kernels:
@@ -555,7 +617,7 @@ class Qwen3VLTextAttentionMX(Qwen3VLTextAttention):
 # forward-time buffer selection.
 
 
-class Qwen3VLTextMLPMX(Qwen3VLTextMLP):
+class Qwen3VLTextMLPMX(nn.Module):
     """Qwen3-VL SwiGLU MLP with native-MXFP8 gate/up/down, prefill (CTE) + decode (TKG).
 
     Two weight buffer sets (like the attention module's o_proj two-buffer split): the
@@ -566,9 +628,17 @@ class Qwen3VLTextMLPMX(Qwen3VLTextMLP):
     """
 
     def __init__(self, config: Qwen3VLTextConfig):
-        super().__init__(config)
+        super().__init__()
 
+        # >>> PARALLELISM: TP group setup <<<
+        self.tp_group = get_tp_group()
+        self.world_size = self.tp_group.world_size
+
+        self.hidden_size = config.hidden_size
+        # >>> PARALLELISM: Intermediate dim sharded across TP <<<
+        self.intermediate_size_per_rank = config.intermediate_size // self.world_size
         self.dtype = config.torch_dtype
+
         H = self.hidden_size
         i_pr = self.intermediate_size_per_rank
         # Tile constants come from the loader module so these nn.Parameter shapes
@@ -579,13 +649,10 @@ class Qwen3VLTextMLPMX(Qwen3VLTextMLP):
         n_i512_tkg = _n_i512_tiles_tkg(i_pr)  # TKG plain-ceil count (shards H, not I)
         n_h_scale = _SCALES_PER_TILE
 
-        # Replace inherited BF16 params with the native MX layouts. The CTE (prefill)
+        # Native MX weight layouts. The CTE (prefill)
         # buffers use the 6D/4D H_X4_INNERMOST swizzle; the TKG (decode) buffers use
         # the 3D uint32 layout the decode kernel reads (H-x4 for gate/up, I-x4 for
         # down). The torch.empty(...) calls below are the source of truth for shapes.
-        del self.gate_proj_weight
-        del self.up_proj_weight
-        del self.down_proj_weight
         # --- CTE (prefill): 6D/4D scalar-fp8 + 5D/3D u8 scales (H_X4_INNERMOST) ---
         self.gate_proj_weight_prefill = nn.Parameter(
             torch.empty(128, n_h512, n_i512, _Q_WIDTH, 128, _Q_WIDTH, dtype=_FP8_DTYPE),
@@ -652,12 +719,6 @@ class Qwen3VLTextMLPMX(Qwen3VLTextMLP):
 
     def _setup_weight_loaders(self):
         """Attach the native-MX MLP loaders — CTE (6D/4D) + TKG (3D uint32/u8)."""
-        # Guard: super().__init__ calls this BEFORE the MX params exist (it runs
-        # against the inherited BF16 params). Skip until the MX params are bound;
-        # __init__ re-invokes this after re-creating them. Mirrors the attention MX.
-        if not hasattr(self, "gate_proj_weight_scale_prefill"):
-            return super()._setup_weight_loaders()
-
         H = self.hidden_size
         i_pr = self.intermediate_size_per_rank
         ws = self.world_size
@@ -814,40 +875,163 @@ class Qwen3VLTextMLPMX(Qwen3VLTextMLP):
 
 
 # ---------------------------------------------------------------------------
-# Native-MXFP8 decoder layer — on-device MX attention + bf16 MLP
+# Section 6: Decoder Layer
 # ---------------------------------------------------------------------------
-# The production decoder layer. Subclasses the bf16 Qwen3VLTextDecoderLayer to
-# inherit MLP, post_attention_layernorm and the prefill/decode dispatch; it only
-# swaps self_attn for the native-MX attention and routes S0 the MX way. Used when
-# modules_to_not_convert excludes "self_attn" (MX attention) but keeps "mlp"
-# (bf16 MLP). The CTE attention chain (S0->S7) is validated in isolation by an
-# attention-only wrapper in the CTE three-way module test.
+# Single decoder layer that routes between BF16 and MX modules based on
+# ``modules_to_not_convert``. No separate BF16/MX decoder layer variants.
+
+# Quantized projection param suffixes per text decoder layer. Each pairs with
+# its HF ``.weight`` + ``.weight_scale`` companion in the mappings built below.
+_QUANT_SUFFIXES = (
+    "self_attn.qkv_proj_weight",
+    "self_attn.o_proj_weight",
+    "mlp.gate_proj_weight",
+    "mlp.up_proj_weight",
+    "mlp.down_proj_weight",
+)
 
 
-class Qwen3VLTextDecoderLayerMX(Qwen3VLTextDecoderLayer):
-    """Production decoder layer with native-MXFP8 attention + (optionally) MX MLP.
+def _keep_bf16(name: str, skip: list[str] | None) -> bool:
+    """True if projection ``name`` is CPU-dequanted to BF16 (kept out of the
+    on-device FP8 path). A projection whose FQN contains a skip-list token is
+    dequanted; otherwise it takes the native MX path."""
+    return bool(skip) and any(token in name for token in skip)
 
-    input_layernorm (bf16) -> {prefill: rmsnorm_quant(ROW) pack [T,H+4] ; decode:
-    plain bf16} -> Qwen3VLTextAttentionMX -> +residual -> post_attention_layernorm
-    (bf16) -> MLP -> +residual. The MLP is native-MX (``Qwen3VLTextMLPMX``) when
-    ``"mlp"`` is excluded from ``modules_to_not_convert`` (full-transformer MXFP8),
-    else the inherited bf16 ``Qwen3VLTextMLP``. For the MX MLP, S0 is path-specific
-    like attention: prefill feeds the ROW-packed FP8 [T,H+4], decode feeds plain bf16.
+
+def _attn_on_device_mx(skip: list[str] | None) -> bool:
+    """True if attention runs the on-device native-MXFP8 path.
+
+    Attention is on-device MX iff ``"self_attn"`` is NOT in ``modules_to_not_convert``:
+    ``["self_attn", "mlp"]`` -> both bf16; ``["mlp"]`` -> MX attention + bf16 MLP;
+    ``[]`` -> both on-device MX (full-transformer MXFP8).
+    """
+    return not _keep_bf16("self_attn", skip)
+
+
+def _mlp_on_device_mx(skip: list[str] | None) -> bool:
+    """True if the MLP runs the on-device native-MXFP8 path.
+
+    MLP is on-device MX iff ``"mlp"`` is NOT in ``modules_to_not_convert``. Only
+    reachable when attention is ALSO MX (the served MX decoder layer is built only
+    then), so ``[]`` -> full-transformer MX; ``["mlp"]`` -> MX attention + bf16 MLP.
+    """
+    return not _keep_bf16("mlp", skip)
+
+
+def _validate_mlp_mx_bucket_bounds(neuron_config: object) -> None:
+    """Reject a config whose MX-MLP buckets would straddle nkilib's CTE/TKG split.
+
+    ``Qwen3VLTextMLPMX`` carries incompatible per-path weight layouts and picks one by
+    ``is_prefill``, but ``NF.mlp`` (mode=AUTO) lets nkilib pick the KERNEL by token
+    count (``is_mlp_tkg``: ``B*S <= TKG_BS_SEQLEN_THRESHOLD`` -> TKG). So the served MX
+    MLP only works when every DECODE bucket stays ``<= threshold`` (TKG layout -> TKG
+    kernel) and every PREFILL bucket stays ``> threshold`` (CTE layout -> CTE kernel).
+    A decode ``num_seqs`` bucket > threshold (e.g. ``max_num_seqs=128``, or spec-decode
+    that multiplies B*S) or a prefill ``num_batched_tokens`` bucket <= threshold would
+    hand the wrong-rank weights to the kernel — caught here at config-load with an
+    actionable message instead of an opaque shape error at warmup-compile. Buckets that
+    are ``None`` here are defaulted downstream (by the scheduler / model runner) and are
+    re-checked by the per-forward routing-seam guard in ``Qwen3VLTextMLPMX.forward``,
+    which is the ultimate backstop.
+
+    Note: this cannot see the spec-decode width (unknown to the model at load), so the
+    runtime guard remains authoritative; this is the early, explicit config check.
+    """
+    threshold = _MLP_TKG_BS_SEQLEN_THRESHOLD
+    decode_buckets = getattr(neuron_config, "num_seqs_buckets", None)
+    if decode_buckets:
+        too_big = [b for b in decode_buckets if b > threshold]
+        assert not too_big, (
+            f"Full-transformer MX MLP (modules_to_not_convert excludes 'mlp') needs "
+            f"every decode num_seqs bucket <= the nkilib TKG threshold ({threshold}); "
+            f"got buckets {decode_buckets} with {too_big} over it. A decode step with "
+            f"B*S > {threshold} routes to the CTE MLP kernel, which rejects the 3D TKG "
+            f"weight layout. Keep max_num_seqs (and any spec-decode width) so decode "
+            f"B*S <= {threshold}, or keep 'mlp' in modules_to_not_convert (bf16 MLP)."
+        )
+    prefill_buckets = getattr(neuron_config, "num_batched_tokens_buckets", None)
+    if prefill_buckets:
+        too_small = [b for b in prefill_buckets if b <= threshold]
+        assert not too_small, (
+            f"Full-transformer MX MLP needs every prefill num_batched_tokens bucket > "
+            f"the nkilib TKG threshold ({threshold}); got buckets {prefill_buckets} "
+            f"with {too_small} at/under it. A prefill of <= {threshold} tokens routes "
+            f"to the TKG MLP kernel, which rejects the 6D CTE weight layout. Raise the "
+            f"small prefill bucket(s) above {threshold}, or keep 'mlp' in "
+            f"modules_to_not_convert."
+        )
+
+
+def _rmsnorm_row_pack(
+    hidden_states: torch.Tensor, ln_w: torch.Tensor, eps: float
+) -> torch.Tensor:
+    """S0: fused input RMSNorm + ROW FP8 quant -> packed ``[T, H+4]`` activation.
+
+    The single definition of the native-MX prefill S0, shared by the served MX
+    decoder layer (``Qwen3VLTextDecoderLayerMX``) and the CTE three-way test's
+    attention-only wrapper so the two cannot drift. ``NF.qkv_proj(MX)`` reads the
+    per-row scale from the +4 tail (no ``qkv_in_scale``).
+    """
+    return NF.rmsnorm_quant(
+        hidden_states,
+        ln_w,
+        None,
+        eps=eps,
+        quantization_type=QuantizationType.ROW,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Native-MXFP8 decoder layer
+# ---------------------------------------------------------------------------
+# The production decoder layer. A standalone nn.Module that selects BF16 or MX
+# attention/MLP per projection from modules_to_not_convert (see the class
+# docstring for the three modes), owning its own MLP, post_attention_layernorm
+# and prefill/decode dispatch. The CTE attention chain (S0->S7) is validated in
+# isolation by an attention-only wrapper in the CTE three-way module test.
+
+
+class Qwen3VLTextDecoderLayer(nn.Module):
+    """Unified decoder layer that selects BF16 or MX attention/MLP based on
+    ``modules_to_not_convert``.
+
+    Modes:
+      - ["self_attn", "mlp"]: Qwen3VLTextAttentionBF16 + Qwen3VLTextMLPBF16
+      - ["mlp"]: Qwen3VLTextAttentionMX + Qwen3VLTextMLPBF16
+      - []: Qwen3VLTextAttentionMX + Qwen3VLTextMLPMX
     """
 
     def __init__(self, config: Qwen3VLTextConfig, layer_idx: int):
-        super().__init__(config, layer_idx=layer_idx)
-        # self_attn always swaps to MX here (this layer is built only when attention
-        # is on-device MX). The MLP swaps to MX only when "mlp" is also excluded from
-        # the skip list; otherwise it stays the inherited bf16 Qwen3VLTextMLP.
-        self.self_attn = Qwen3VLTextAttentionMX(config, layer_idx=layer_idx)
+        super().__init__()
         nc = config.neuron_config
         skip = nc.modules_to_not_convert if nc else None
+
+        self.attn_on_device_mx = _attn_on_device_mx(skip)
+        if self.attn_on_device_mx:
+            self.self_attn = Qwen3VLTextAttentionMX(config, layer_idx=layer_idx)
+        else:
+            self.self_attn = Qwen3VLTextAttentionBF16(config, layer_idx=layer_idx)
+
         self.mlp_on_device_mx = _mlp_on_device_mx(skip)
         if self.mlp_on_device_mx:
             self.mlp = Qwen3VLTextMLPMX(config)
+        else:
+            self.mlp = Qwen3VLTextMLPBF16(config)
+
+        self.input_layernorm = Qwen3VLTextRMSNorm(
+            config.hidden_size, config.rms_norm_eps, config.torch_dtype
+        )
+        self.post_attention_layernorm = Qwen3VLTextRMSNorm(
+            config.hidden_size, config.rms_norm_eps, config.torch_dtype
+        )
         self.rms_norm_eps = config.rms_norm_eps
         self.dtype = config.torch_dtype
+
+    def _is_decode(self, attn_metadata: object) -> bool:
+        layer_name = f"layers.{self.self_attn.layer_idx}.self_attn"
+        max_query_len = attn_metadata[layer_name]["max_query_len"]
+        decode_token_threshold = attn_metadata[layer_name]["decode_token_threshold"]
+        return max_query_len <= decode_token_threshold
 
     def forward(
         self,
@@ -858,27 +1042,21 @@ class Qwen3VLTextDecoderLayerMX(Qwen3VLTextDecoderLayer):
     ) -> torch.Tensor:
         is_decode = self._is_decode(attn_metadata)
 
-        # Self attention (native MX). S0 differs by path: prefill feeds the
-        # ROW-packed FP8 [T,H+4] the MX qkv kernel expects (rmsnorm_quant(ROW));
-        # decode feeds plain bf16 input_layernorm (forward_decode pre-shuffles +
-        # drives the megakernel; S0 stays a plain norm on the layer).
+        # Attention: MX prefill uses rmsnorm_row_pack, everything else uses plain norm
         residual = hidden_states
-        if is_decode:
-            attn_in = self.input_layernorm(hidden_states)
-        else:
+        if self.attn_on_device_mx and not is_decode:
             attn_in = _rmsnorm_row_pack(
                 hidden_states.to(self.dtype),
                 self.input_layernorm.weight,
                 self.rms_norm_eps,
             )
+        else:
+            attn_in = self.input_layernorm(hidden_states)
         hidden_states = residual + self.self_attn(
             attn_in, positions, position_embeddings, attn_metadata
         )
 
-        # MLP feed-forward. S0 mirrors attention when the MLP is native-MX: prefill
-        # packs ROW FP8 [T,H+4] for the CTE kernel; decode feeds plain bf16 (the TKG
-        # kernel quantizes online). The bf16 MLP takes a plain post-attn norm on both
-        # paths (its own forward handles is_prefill internally).
+        # MLP: MX MLP prefill uses rmsnorm_row_pack, everything else uses plain norm
         residual = hidden_states
         if self.mlp_on_device_mx and not is_decode:
             mlp_in = _rmsnorm_row_pack(
@@ -893,29 +1071,59 @@ class Qwen3VLTextDecoderLayerMX(Qwen3VLTextDecoderLayer):
         return hidden_states
 
 
-class Qwen3VLTextModelMX(Qwen3VLTextModel):
-    """Text backbone whose decoder layers use native-MX attention when the skip
-    list excludes ``self_attn`` (else the inherited bf16 layer)."""
-
-    def _build_decoder_layer(self, config, layer_idx: int) -> nn.Module:
-        nc = config.neuron_config
-        skip = nc.modules_to_not_convert if nc else None
-        if _attn_on_device_mx(skip):
-            return Qwen3VLTextDecoderLayerMX(config, layer_idx)
-        return super()._build_decoder_layer(config, layer_idx)
+# ---------------------------------------------------------------------------
+# Section 7: Model Backbone
+# ---------------------------------------------------------------------------
+# Vocab-sharded embedding → decoder layers → final RMSNorm.
+# SP: embedding reduce-scatters during prefill, all-reduces during decode.
+# After all layers, all-gather reconstructs the full sequence for prefill.
 
 
-class Qwen3VLForConditionalGeneration(_Bf16Model):
-    """MXFP8 model: on-device native-MX attention when the skip list excludes
-    ``self_attn``, else the full CPU-dequant BF16 baseline.
+class Qwen3VLTextModel(Qwen3VLTextBackboneForwardMixin, nn.Module):
+    """Qwen3-VL text transformer backbone.
 
-    Selected by ``factory.py`` when ``neuron_config.quantization == "mxfp8"``.
+    Supports optional vision inputs for multimodal inference:
+    - vision_embeddings: scattered into token embeddings at vision_mask positions
+    - deepstack_vision_embeds: added to hidden states after specific decoder layers
+      (DeepStack: visual features from intermediate vision encoder layers are
+      injected into early text decoder layers)
+
     """
 
-    def _build_text_model(self, text_config) -> nn.Module:
-        """Build the MX-aware text backbone (swaps in on-device MX decoder layers
-        when attention is not skip-listed; otherwise identical to bf16)."""
-        return Qwen3VLTextModelMX(text_config)
+    def __init__(self, config: Qwen3VLTextConfig):
+        super().__init__()
+        # Shared backbone wiring lives in the mixin; pass the MX decoder layer.
+        self._init_backbone_common(config, Qwen3VLTextDecoderLayer)
+
+    # forward() is provided by Qwen3VLTextBackboneForwardMixin (model_common).
+
+
+# ---------------------------------------------------------------------------
+# Section 8: LM Head + Weight Loading
+# ---------------------------------------------------------------------------
+# Top-level multimodal model. Contains the text backbone (language_model)
+# and the vision encoder (visual).
+
+
+class Qwen3VLForConditionalGeneration(
+    Qwen3VLGenerationMixin, nn.Module, SupportsEncoderWarmup, SupportsMRoPE
+):
+    """Qwen3-VL multimodal model with language modeling head.
+
+    Supports both text-only and vision+text flows. The forward signature
+    accepts vision_embeddings, vision_mask, and deepstack_vision_embeds
+    which are empty for text-only inputs.
+    """
+
+    def __init__(
+        self,
+        config: Qwen3VLConfig,
+    ):
+        super().__init__()
+        # Shared top-level wiring lives in the mixin; pass the MX text backbone.
+        self._init_generation_common(config, Qwen3VLTextModel)
+
+    # ── Weight Loading ───────────────────────────────────────────────────
 
     def load_weights(
         self, checkpoint_path: str, device: torch.device, cache_dir: str | None

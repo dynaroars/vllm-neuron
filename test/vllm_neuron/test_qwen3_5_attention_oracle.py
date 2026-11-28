@@ -178,7 +178,10 @@ def test_interleaved_mrope_matches_hf():
     freqs = torch.randn(3, 2, 9, band, dtype=torch.float32)
 
     hf_rope = hf_modeling.Qwen3_5TextRotaryEmbedding(_hf_config(config))
-    expected = hf_rope.apply_interleaved_mrope(freqs.clone(), section)
+    if hasattr(hf_rope, "recomposition_frequencies"):
+        expected = hf_rope.recomposition_frequencies(freqs.clone())[..., :band]
+    else:
+        expected = hf_rope.apply_interleaved_mrope(freqs.clone(), section)
     actual = compute_interleaved_mrope(freqs.clone(), section)
 
     torch.testing.assert_close(actual, expected, **EXACT)
@@ -192,7 +195,7 @@ def test_rotary_cos_sin_matches_hf():
     positions = torch.arange(11, dtype=torch.long)
     dummy = torch.zeros(1, 11, config.hidden_size, dtype=torch.float32)
 
-    hf_cos, hf_sin = hf_rope(dummy, positions[None, :].expand(3, -1))
+    hf_cos, hf_sin = hf_rope(dummy, positions[None, None, :].expand(3, 1, -1))
     our_cos, our_sin = ours(positions, dtype=torch.float32)
 
     # HF returns the already-doubled rotary_dim width; ours returns the band.

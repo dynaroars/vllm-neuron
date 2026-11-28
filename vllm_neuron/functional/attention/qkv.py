@@ -308,6 +308,51 @@ def _apply_qk_norm(
     return output
 
 
+def _apply_qkv_output_layout(
+    x: Tensor,
+    d_head: Optional[int],
+    output_layout: QKVOutputLayout,
+) -> Tensor:
+    """Permute a ``[B, S, num_heads * d_head]`` tensor into ``output_layout``.
+
+    ``num_heads`` is ``x.shape[-1] // d_head``, so this serves the fused Q+K+V
+    tensor of the plain path and the Q-only tensor of the KV-cache-write path.
+
+    Args:
+        x: A projection output, shape ``[B, S, num_heads * d_head]``.
+        d_head: The head dimension. Each layout except ``BSD`` needs it.
+        output_layout: The requested layout.
+
+    Returns:
+        ``x`` when ``output_layout`` is ``BSD``. A permuted view for each other
+        layout.
+
+    Examples:
+        >>> import torch
+        >>> from nkilib.core.utils.common_types import QKVOutputLayout
+        >>> q = torch.zeros(1, 8, 256)  # 4 heads x d_head 64
+        >>> _apply_qkv_output_layout(q, 64, QKVOutputLayout.BNSd).shape
+        torch.Size([1, 4, 8, 64])
+    """
+    if output_layout == QKVOutputLayout.BSD:
+        return x
+
+    if d_head is None:
+        raise ValueError(f"d_head must be specified for {output_layout} output layout")
+
+    # Use reshape: on the KV-cache-write path x is a non-contiguous slice.
+    B, S, D = x.shape
+    x = x.reshape(B, S, D // d_head, d_head)
+
+    if output_layout == QKVOutputLayout.BNSd:
+        return x.permute(0, 2, 1, 3)
+    if output_layout == QKVOutputLayout.NBSd:
+        return x.permute(2, 0, 1, 3)
+    if output_layout == QKVOutputLayout.NBdS:
+        return x.permute(2, 0, 3, 1)
+    raise ValueError(f"Unsupported output layout: {output_layout}")
+
+
 def _torch_qkv_in_kernel_cache_write_impl(
     hidden: Tensor,
     qkv_weights: Tensor,
@@ -328,13 +373,39 @@ def _torch_qkv_in_kernel_cache_write_impl(
     fp8_packed: bool,
     block_size: Optional[int],
     slot_mapping: Optional[Tensor],
+    output_layout: QKVOutputLayout = QKVOutputLayout.BSD,
+    norm_weights: Optional[Tensor] = None,
+    norm_type: NormType = NormType.NO_NORM,
+    eps: float = 1e-6,
+    qk_norm_pre_rope_q_norm: Optional[NormType] = None,
+    qk_norm_pre_rope_k_norm: Optional[NormType] = None,
+    qk_norm_pre_rope_eps: float = 1e-6,
+    qk_norm_pre_rope_gamma_fused_in_rope_caches: bool = False,
+    qk_norm_pre_rope_q_gamma: Optional[Tensor] = None,
+    qk_norm_pre_rope_k_gamma: Optional[Tensor] = None,
+    qk_norm_pre_rope_q_beta: Optional[Tensor] = None,
+    qk_norm_pre_rope_k_beta: Optional[Tensor] = None,
+    qk_norm_post_rope_q_norm: Optional[NormType] = None,
+    qk_norm_post_rope_k_norm: Optional[NormType] = None,
+    qk_norm_post_rope_eps: float = 1e-6,
+    qk_norm_post_rope_gamma_fused_in_rope_caches: bool = False,
+    qk_norm_post_rope_q_gamma: Optional[Tensor] = None,
+    qk_norm_post_rope_k_gamma: Optional[Tensor] = None,
+    qk_norm_post_rope_q_beta: Optional[Tensor] = None,
+    qk_norm_post_rope_k_beta: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """PyTorch fallback for ``qkv_proj(use_block_kv=True, ...)``.
 
-    Returns ``(q, k_cache, v_cache)``: runs projection + fused RoPE via the
-    shared ``_torch_qkv_impl``, then scatters the post-RoPE K/V into the
-    paged cache **in place** at the ``slot_mapping`` positions (mirroring the
+    Returns ``(q, k_cache, v_cache)``: runs projection + fused norm + QK-norm +
+    RoPE via the shared ``_torch_qkv_impl``, then scatters the post-RoPE K/V into
+    the paged cache **in place** at the ``slot_mapping`` positions (mirroring the
     kernel's must-alias semantics so downstream cache readers see the write).
+
+    The fused-norm and QK-norm parameters MUST be forwarded to ``_torch_qkv_impl``
+    so the fallback matches the kernel exactly: models like Qwen3 apply a per-head
+    RMS QK-norm before RoPE, and dropping it here makes the projected Q and the
+    cached K diverge from the kernel (and from the plain non-cache-write fallback),
+    silently corrupting attention.
 
     Intentionally does not use ``nkilib...qkv_cte.qkv_cte_torch_ref``: it is
     numpy + python per-slot iteration (not dynamo/XLA traceable) and
@@ -369,13 +440,32 @@ def _torch_qkv_in_kernel_cache_write_impl(
     qkv_out = _torch_qkv_impl(
         hidden=hidden,
         qkv_weights=qkv_weights,
-        bias=bias,
+        norm_weights=norm_weights,
         d_head=d_head,
         output_layout=QKVOutputLayout.BSD,
+        eps=eps,
+        norm_type=norm_type,
+        bias=bias,
         cos_cache=cos_cache,
         sin_cache=sin_cache,
         num_q_heads=num_q_heads,
         num_kv_heads=num_kv_heads,
+        qk_norm_pre_rope_q_norm=qk_norm_pre_rope_q_norm,
+        qk_norm_pre_rope_k_norm=qk_norm_pre_rope_k_norm,
+        qk_norm_pre_rope_eps=qk_norm_pre_rope_eps,
+        qk_norm_pre_rope_gamma_fused_in_rope_caches=qk_norm_pre_rope_gamma_fused_in_rope_caches,
+        qk_norm_pre_rope_q_gamma=qk_norm_pre_rope_q_gamma,
+        qk_norm_pre_rope_k_gamma=qk_norm_pre_rope_k_gamma,
+        qk_norm_pre_rope_q_beta=qk_norm_pre_rope_q_beta,
+        qk_norm_pre_rope_k_beta=qk_norm_pre_rope_k_beta,
+        qk_norm_post_rope_q_norm=qk_norm_post_rope_q_norm,
+        qk_norm_post_rope_k_norm=qk_norm_post_rope_k_norm,
+        qk_norm_post_rope_eps=qk_norm_post_rope_eps,
+        qk_norm_post_rope_gamma_fused_in_rope_caches=qk_norm_post_rope_gamma_fused_in_rope_caches,
+        qk_norm_post_rope_q_gamma=qk_norm_post_rope_q_gamma,
+        qk_norm_post_rope_k_gamma=qk_norm_post_rope_k_gamma,
+        qk_norm_post_rope_q_beta=qk_norm_post_rope_q_beta,
+        qk_norm_post_rope_k_beta=qk_norm_post_rope_k_beta,
     )  # [B, S, (num_q_heads + 2 * num_kv_heads) * d_head]
 
     q_dim = num_q_heads * d_head
@@ -408,6 +498,11 @@ def _torch_qkv_in_kernel_cache_write_impl(
 
     k_vals = k.reshape(n_tokens * num_kv_heads, d_head).to(store_dtype)
     v_vals = v.reshape(n_tokens * num_kv_heads, d_head).to(store_dtype)
+    # Q only: the cache keeps its own layout. Relayout Q before the scatter,
+    # because the helper can raise and a raise after the scatter leaves the
+    # caches half written.
+    q = _apply_qkv_output_layout(q, d_head, output_layout)
+
     k_cache.index_put_((block_index, head_index, pos_index), k_vals)
     v_cache.index_put_((block_index, head_index, pos_index), v_vals)
 
@@ -570,29 +665,8 @@ def _torch_qkv_impl(
             qk_norm_post_rope_k_beta,
         )
 
-    # Step 6: Handle output layout
-    if output_layout == QKVOutputLayout.BSD:
-        return output
-
-    elif output_layout == QKVOutputLayout.NBSd:
-        if d_head is None:
-            raise ValueError("d_head must be specified for NBSd output layout")
-
-        num_heads = fused_qkv_dim // d_head
-        output = output.reshape(B, S, num_heads, d_head)
-        output = output.permute(2, 0, 1, 3)
-        return output
-
-    elif output_layout == QKVOutputLayout.NBdS:
-        if d_head is None:
-            raise ValueError("d_head must be specified for NBdS output layout")
-
-        num_heads = fused_qkv_dim // d_head
-        output = output.reshape(B, S, num_heads, d_head)
-        output = output.permute(2, 0, 3, 1)
-        return output
-    else:
-        raise ValueError(f"Unsupported output layout: {output_layout}")
+    # Step 6: Handle output layout. Here the head count spans Q, K and V.
+    return _apply_qkv_output_layout(output, d_head, output_layout)
 
 
 def _can_use_qkv_kernel(
@@ -609,6 +683,7 @@ def _can_use_qkv_kernel(
     qk_norm_pre_rope_k_beta: Optional[Tensor] = None,
     qk_norm_post_rope_q_beta: Optional[Tensor] = None,
     qk_norm_post_rope_k_beta: Optional[Tensor] = None,
+    fused_rope: bool = False,
 ) -> bool:
     """
     Check if the NKI QKV kernel can be used based on constraints.
@@ -616,6 +691,15 @@ def _can_use_qkv_kernel(
     Returns True if all constraints are satisfied, False otherwise.
     """
     if not can_run_kernel(hidden):
+        return False
+
+    # The fused RoPE path needs a d_head that divides the 512-element PSUM bank.
+    # qkv_cte evicts PSUM per head and computes
+    # ``NUM_HEADS_PER_PSUM_BANK = 512 // d_head``.
+    # The division truncates, so a d_head that does not divide 512 leaves a remainder,
+    # and each head that crosses a bank boundary reads the wrong PSUM offset and
+    # produces incorrect output.
+    if fused_rope and (d_head is None or 512 % d_head != 0):
         return False
 
     # nkilib nki_qkv_kernel does not support qk_norm beta weights yet
@@ -640,13 +724,6 @@ def _can_use_qkv_kernel(
         return False
 
     if fused_qkv_dim > 4096:
-        return False
-
-    # The kernel produces incorrect results when fused_qkv_dim is large
-    # relative to H (e.g., vision TP=1: H=1280, fused_qkv_dim=3*H=3840).
-    # Validated configurations have fused_qkv_dim <= H. Fall back to PyTorch
-    # when this is exceeded until the kernel is validated for larger ratios.
-    if fused_qkv_dim > H:
         return False
 
     # Residual add: both must be provided or neither
@@ -797,10 +874,13 @@ def qkv_proj(
         norm_weights: Optional normalization weights (gamma) with shape [1, H]
         mlp_prev: Optional previous MLP output for residual with shape [B, S, H]
         attn_prev: Optional previous attention output for residual with shape [B, S, H]
-        d_head: Head dimension. Required for NBSd output layout and RoPE
+        d_head: Head dimension. Required for each output layout except BSD, and
+            for RoPE
         output_layout: Output tensor layout:
             - BSD: [B, S, fused_qkv_dim]
             - NBSd: [num_heads, B, S, d_head]
+            - BNSd: [B, num_heads, S, d_head]
+            - NBdS: [num_heads, B, d_head, S]
         eps: Epsilon for numerical stability in normalization. Default: 1e-6
         norm_type: Normalization type:
             - NO_NORM: No normalization
@@ -841,7 +921,9 @@ def qkv_proj(
         qk_norm_post_rope_k_beta: Per-head beta for K heads applied after RoPE [1, d_head]
 
     Returns:
-        Output tensor with shape determined by output_layout
+        Output tensor with shape determined by output_layout. With a KV cache
+        the call returns ``(q, k_cache, v_cache)``, and output_layout applies to
+        Q only. K and V keep the paged cache layout.
 
     Kernel Constraints (falls back to PyTorch if violated):
         - hidden must be 3D tensor with shape [B, S, H]
@@ -853,7 +935,7 @@ def qkv_proj(
         - mlp_prev and attn_prev must both be provided or neither
         - norm_b is only supported for LAYER_NORM
         - For NBSd layout, d_head must be 128
-        - NBdS layout is not supported
+        - NBdS layout is not kernel-supported (falls back to PyTorch)
 
     Notes:
         - The kernel automatically selects between decode (TKG) and prefill (CTE)
@@ -888,6 +970,7 @@ def qkv_proj(
         qk_norm_pre_rope_k_beta=qk_norm_pre_rope_k_beta,
         qk_norm_post_rope_q_beta=qk_norm_post_rope_q_beta,
         qk_norm_post_rope_k_beta=qk_norm_post_rope_k_beta,
+        fused_rope=cos_cache is not None or sin_cache is not None,
     )
 
     if can_use_kernel:
@@ -1063,6 +1146,7 @@ def qkv_proj(
                 qkv_weights=qkv_weights,
                 bias=bias,
                 d_head=d_head,
+                output_layout=output_layout,
                 cos_cache=cos_cache,
                 sin_cache=sin_cache,
                 num_q_heads=num_q_heads,
@@ -1078,6 +1162,28 @@ def qkv_proj(
                 fp8_packed=fp8_packed,
                 block_size=block_size,
                 slot_mapping=slot_mapping,
+                # Forward fused-norm + QK-norm so the fallback matches the kernel
+                # (e.g. Qwen3's per-head RMS QK-norm before RoPE). Omitting these
+                # silently corrupts Q and the cached K.
+                norm_weights=norm_weights,
+                norm_type=norm_type,
+                eps=eps,
+                qk_norm_pre_rope_q_norm=qk_norm_pre_rope_q_norm,
+                qk_norm_pre_rope_k_norm=qk_norm_pre_rope_k_norm,
+                qk_norm_pre_rope_eps=qk_norm_pre_rope_eps,
+                qk_norm_pre_rope_gamma_fused_in_rope_caches=qk_norm_pre_rope_gamma_fused_in_rope_caches,
+                qk_norm_pre_rope_q_gamma=qk_norm_pre_rope_q_gamma,
+                qk_norm_pre_rope_k_gamma=qk_norm_pre_rope_k_gamma,
+                qk_norm_pre_rope_q_beta=qk_norm_pre_rope_q_beta,
+                qk_norm_pre_rope_k_beta=qk_norm_pre_rope_k_beta,
+                qk_norm_post_rope_q_norm=qk_norm_post_rope_q_norm,
+                qk_norm_post_rope_k_norm=qk_norm_post_rope_k_norm,
+                qk_norm_post_rope_eps=qk_norm_post_rope_eps,
+                qk_norm_post_rope_gamma_fused_in_rope_caches=qk_norm_post_rope_gamma_fused_in_rope_caches,
+                qk_norm_post_rope_q_gamma=qk_norm_post_rope_q_gamma,
+                qk_norm_post_rope_k_gamma=qk_norm_post_rope_k_gamma,
+                qk_norm_post_rope_q_beta=qk_norm_post_rope_q_beta,
+                qk_norm_post_rope_k_beta=qk_norm_post_rope_k_beta,
             )
 
         return _torch_qkv_impl(
