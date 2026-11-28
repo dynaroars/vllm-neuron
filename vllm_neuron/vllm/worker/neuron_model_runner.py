@@ -6144,7 +6144,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         kv_segment_size: int = 0,
     ) -> dict:
         """
-        Build attention metadata for warmup without using InputBatch.
+        Build synthetic attention metadata with the serving block-table shapes.
 
         Creates synthetic block_table_tensor and slot_mapping tensors
         that match the shapes used by InputBatch during actual inference.
@@ -6182,45 +6182,26 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         is_prefill = (num_tokens // num_reqs) > decode_token_threshold
 
-        for _, kv_cache_group_spec in enumerate(self.kv_cache_config.kv_cache_groups):
+        for group_id, kv_cache_group_spec in enumerate(
+            self.kv_cache_config.kv_cache_groups
+        ):
             spec = kv_cache_group_spec.kv_cache_spec
             block_size = spec.block_size
-            # Block-table seq dim. Defaults to max_model_len; overridden by
-            # ctx_bucket for decode_context_length_buckets warmup. SWA path below
-            # may further reduce this for SWA groups.
-            # With DCP, each rank stores only ctx_for_blocks / dcp_size tokens.
-            # vLLM's BlockTableManager uses total_cp_world_size = dcp_size (no PCP).
-            ctx_for_blocks = (
-                ctx_bucket if ctx_bucket is not None else self.max_model_len
-            )
+            # InputBatch applies vLLM's block-table alignment when it allocates
+            # the serving table. Read its width so both graphs agree for any
+            # cache page size, including hybrid pages such as Qwen's 800 tokens.
+            full_max_blocks_per_req = self.input_batch.block_table[
+                group_id
+            ].max_num_blocks_per_req
+            max_num_blocks_per_req = full_max_blocks_per_req
             dcp_block_size = block_size * max(self._dcp_size, 1)
-            max_num_blocks_per_req = (
-                ctx_for_blocks + dcp_block_size - 1
+            logical_blocks = (
+                self.max_model_len + dcp_block_size - 1
             ) // dcp_block_size
-            # Match upstream's TRTLLM alignment (vLLM PR #39324): InputBatch
-            # block_table width is rounded up to a multiple of 128/block_size.
-            # Prefill doesn't trim at runtime so warmup must use the aligned
-            # width. Decode with ctx-length buckets trims back below.
-            alignment = 128 // block_size if block_size <= 128 else 1
-            max_num_blocks_per_req = (
-                (max_num_blocks_per_req + alignment - 1) // alignment * alignment
-            )
-            # Untrimmed block-table seq dim — used by the on-device
-            # ``correct_spec_decode_positions_and_slot_mapping`` correction
-            # which needs to compute slot indices into the *full* KV cache,
-            # not the SWA-windowed view. Always sized at max_model_len.
-            full_max_blocks_per_req = (
-                self.max_model_len + block_size - 1
-            ) // block_size
 
             swa_kv_pos_offset = None
-            # For SWA decode, warmup must match the trimmed shape that
-            # `_build_attention_metadata` produces at runtime so the compiled
-            # NEFF receives the correct block_table dim. `_compute_swa_num_blocks`
-            # already clips to the full-context width; here we additionally take
-            # the min with the per-bucket `max_num_blocks_per_req` (which may be
-            # sized from a decode_context_length_buckets `ctx_bucket` rather than
-            # max_model_len).
+            # Match the runtime trims. Sliding-window groups use their window
+            # for every decode context bucket.
             if not is_prefill and isinstance(spec, SlidingWindowSpec):
                 num_swa_blocks = self._compute_swa_num_blocks(
                     spec.sliding_window, block_size, num_reqs
@@ -6234,13 +6215,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 not is_prefill
                 and self.neuron_config.decode_context_length_buckets is not None
             ):
-                # Trim to the DCP-aware bucket block count, matching the
-                # index_select trim that _build_attention_metadata applies at
-                # runtime. Without this, the aligned width would be wider than
-                # what the runtime produces after trimming.
-                dcp_blocks = (ctx_for_blocks + dcp_block_size - 1) // dcp_block_size
-                if dcp_blocks < max_num_blocks_per_req:
-                    max_num_blocks_per_req = dcp_blocks
+                ctx_for_blocks = (
+                    ctx_bucket if ctx_bucket is not None else self.max_model_len
+                )
+                bucket_blocks = (ctx_for_blocks + dcp_block_size - 1) // dcp_block_size
+                max_num_blocks_per_req = min(max_num_blocks_per_req, bucket_blocks)
                 # Non-SWA decode with ctx-length bucketing also passes a zero
                 # swa_kv_pos_offset at runtime; warmup must include it or
                 # torch.compile will refuse to recompile when the dict gains
@@ -6257,18 +6236,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # would still let later passes write to real blocks. A null block
             # table keeps every computed slot in the discard block.
             def _block_ids(width: int) -> torch.Tensor:
-                base = (
-                    torch.full((width,), NULL_BLOCK_ID, dtype=torch.int32)
-                    if null_kv
-                    else torch.arange(width, dtype=torch.int32)
-                )
+                if null_kv:
+                    base = torch.full((width,), NULL_BLOCK_ID, dtype=torch.int32)
+                else:
+                    base = torch.arange(width, dtype=torch.int32)
+                    # Alignment columns don't have backing pages in a compact cache.
+                    base[logical_blocks:] = PAD_SLOT_ID
                 return base.unsqueeze(0).expand(num_reqs, -1).contiguous().to(device)
 
             block_table_tensor = _block_ids(max_num_blocks_per_req)
-            # Always provide an untrimmed block_table with the full
-            # ``max_model_len`` dim so the on-device spec-decode correction
-            # (which needs to compute slot indices into the full KV cache)
-            # traces a shape consistent with runtime.
+            # Spec-decode correction also consumes the untrimmed serving shape.
             full_block_table_tensor = _block_ids(full_max_blocks_per_req)
 
             # Dummy slot_mapping: full-length [num_tokens] for all prefill paths.
