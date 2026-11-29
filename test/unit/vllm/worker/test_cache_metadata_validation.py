@@ -241,3 +241,37 @@ def test_steady_decode_metadata_preserves_per_group_values():
     changed = runner._build_attention_metadata(1, 1, 1, 0)
     assert torch.all(full == 1)
     assert torch.all(changed["attn"]["full_block_table_tensor"] == 2)
+
+
+def test_prepared_metadata_rebuilds_on_scheduler_page_remap():
+    from vllm_neuron.vllm.worker.single_token_metadata import SingleTokenMetadata
+
+    runner = _single_request_metadata_runner("attn", "gdn")
+    runner.model = torch.nn.Identity()
+    runner.input_batch.req_ids = ["request"]
+    tables = runner.input_batch.block_table.block_tables
+    for table in tables:
+        table.block_table.cpu.fill_(1)
+        table.slot_mapping.cpu[0] = 16
+    runner._save_block_table_to_device()
+    runner._save_slot_mapping_to_device(1)
+    build = SingleTokenMetadata(runner, runner._build_attention_metadata)
+    first = build(1, 1, 1, 0)
+    for table in tables:
+        table.slot_mapping.cpu[0] = 17
+    runner._save_slot_mapping_to_device(1)
+    assert build(1, 1, 1, 0, 1) is first
+    assert first["attn"]["slot_mapping"].item() == 17
+    assert first["gdn"]["cached_seq_len"].item() == 1
+
+    tables[0].block_table.cpu.fill_(2)
+    tables[0].slot_mapping.cpu[0] = 34
+    runner._save_block_table_to_device()
+    runner._save_slot_mapping_to_device(1)
+    remapped = build(1, 1, 1, 0, 2)
+    assert remapped is not first
+    assert remapped["attn"]["slot_mapping"].item() == 34
+    for key in ("block_table_tensor", "full_block_table_tensor"):
+        assert torch.all(first["attn"][key] == 1)
+        assert torch.all(remapped["attn"][key] == 2)
+        assert torch.all(remapped["gdn"][key] == 1)

@@ -207,6 +207,7 @@ class NeuronConfig:
     enable_decode_sequence_parallel: bool = False
     # Optimize host scheduling and CPU sampling for one synchronous request.
     optimize_single_request_decode: bool = False
+    reuse_single_token_metadata: bool = False
     # Load wide Qwen FP8 attention projections as independent rank-local chunks.
     qwen_prepack_qkv: bool = False
     # Store each rank's Gated DeltaNet projections in contraction-by-output order.
@@ -295,6 +296,7 @@ class NeuronConfig:
             ),
             qwen_prepack_gdn=config_dict.get("qwen_prepack_gdn", False),
             qwen_gdn_output_tile_size=config_dict.get("qwen_gdn_output_tile_size", 0),
+            reuse_single_token_metadata=config_dict.get("reuse_single_token_metadata", False),
             qwen_gdn_direct_pages=config_dict.get("qwen_gdn_direct_pages", False),
             qwen_prepack_qkv=config_dict.get("qwen_prepack_qkv", False),
             fp8_packed_kv=config_dict.get("fp8_packed_kv", False),
@@ -340,6 +342,8 @@ class NeuronConfig:
             )
         if not isinstance(self.qwen_gdn_direct_pages, bool):
             raise TypeError("qwen_gdn_direct_pages must be a boolean")
+        if not isinstance(self.reuse_single_token_metadata, bool):
+            raise TypeError("reuse_single_token_metadata must be a boolean")
         if type(self.qwen_gdn_output_tile_size) is not int or self.qwen_gdn_output_tile_size not in (0, 128, 256, 512):
             raise ValueError("qwen_gdn_output_tile_size must be 0, 128, 256 or 512")
         if not isinstance(self.qwen_prepack_gdn, bool):

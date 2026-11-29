@@ -140,6 +140,14 @@ The Qwen3.8-27B FP8 TP4 benchmark launcher enables this boolean with
 requests. It uses batch bucket `[1]`, prefill buckets `[1024, 4096]`, and the
 full 4,096-token decode graph.
 
+Set `BENCH_PRESET=decode-29.65` on `tools/qwen3_5/serve_27b_fp8_tp4_bench.sh`
+to reproduce the 29.65 decode tok/s control. This selects single-request mode,
+512-column GDN projections, direct GDN page writes, and prepacked attention QKV.
+The `decode-mlp-bindings` preset also selects the batch-one FP8 MLP tiles
+and the TorchNeuron immutable-weight binding cache. It requires the pinned SDK
+patch and a private nkilib package. Both presets use TorchNeuron Native 2.14
+and vLLM 0.29. [Setup and hardware measurements](../../model-dev/qwen3-8-27b-decode-25ms-0.29.md)
+
 The option defaults to `false`. With synchronous scheduling, one active batch,
 CPU sampling, PP=1, and speculative decoding and structured outputs disabled,
 the worker samples in the same call as model execution. It enables recursive
@@ -150,6 +158,16 @@ vLLM applies its usual logit processors and uses a vectorized greedy reduction.
 Each KV group also reuses the two device block tables required by the graph
 until its physical page IDs change. A one-token step uploads the active compact
 slot and reuses its constant token-owner and valid-count tensors.
+
+### reuse_single_token_metadata
+
+The `decode-prepared-metadata` benchmark preset enables this flag with
+`optimize_single_request_decode`. A synchronous one-token step reuses the
+per-layer metadata dictionaries while the request, model, KV configuration and
+physical block tables match. Each call reads the current physical slot and
+cached sequence length. A page remap or request change rebuilds the metadata.
+The preset uses the same patched nkilib and TorchNeuron dependencies as
+`decode-mlp-bindings`.
 
 ### Qwen projection weight layouts
 

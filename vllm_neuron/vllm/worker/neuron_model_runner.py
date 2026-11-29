@@ -1774,6 +1774,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             else None
         )
         self.single_request_decode = self._can_optimize_single_request_decode()
+        if self.single_request_decode and self.neuron_config.reuse_single_token_metadata:
+            from .single_token_metadata import SingleTokenMetadata
+
+            self._build_attention_metadata = SingleTokenMetadata(self, self._build_attention_metadata)
+
         if self.single_request_decode:
             from torch._dynamo import config as dynamo_config
 

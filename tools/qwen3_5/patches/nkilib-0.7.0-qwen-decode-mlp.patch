@@ -1,0 +1,115 @@
+--- a/nkilib/core/mlp/mlp_tkg/mlp_tkg_constants.py
++++ b/nkilib/core/mlp/mlp_tkg/mlp_tkg_constants.py
+@@ -304,6 +304,11 @@
+             # compute num_allocated_w_tile
+             num_allocated_w_tile = min(4, num_available_w_tile)
+ 
++        if dims.T == 1 and dims.I == 4352 and params.quant_params.is_quant_row():
++            HTile = 512
++            w_tile_sz = I * (HTile // dims._pmax) * w_dtype_sz
++            num_required_w_tile = div_ceil(dims.H_per_shard, HTile)
++            num_allocated_w_tile = 2 if sbm.is_auto_alloc() else min(4, remaining_space // w_tile_sz)
+         kernel_assert(
+             num_allocated_w_tile > 0,
+             "Not enough memory for Gate/Up projection weights",
+@@ -371,6 +376,8 @@
+         else:
+             down_HTile = dims.H1_shard * dims.H0
+ 
++        if dims.T == 1 and dims.I == 4352 and params.quant_params.is_quant_row():
++            down_HTile = min(down_HTile, 1024)
+         if sbm.is_auto_alloc():
+             return MLPTKGConstantsDownTileCounts(
+                 HTile=down_HTile,
+--- a/nkilib/core/mlp/mlp_tkg/mlp_tkg_gate_up_projection.py
++++ b/nkilib/core/mlp/mlp_tkg/mlp_tkg_gate_up_projection.py
+@@ -168,24 +168,28 @@
+     used_columns = 0
+ 
+     # Gate Up Projection
+-    for hidden_tiles in TiledRange(H, tiles.HTile):
+-        # Compute start offset
++    h_tiles = list(TiledRange(H, tiles.HTile))
++
++    def load_weight(tile):
++        h_offset = tile.index * (tiles.HTile // H0)
++        count = tile.size // H0
++        idx = (weight_base_idx + tile.index) % num_allocated_w_tile
++        dest = weight_tiles[idx].slice(dim=1, start=0, end=count).slice(dim=2, start=0, end=I)
++        source = weight.reshape_dim(dim=0, shape=(H0, H1_shard)).slice(dim=1, start=h_offset, end=h_offset + count)
++        nisa.dma_copy(dst=dest, src=source, dge_mode=_DGE_MODE_NONE)
++
++    prefetch = dims.T == 1 and dims.I == 4352 and params.quant_params.is_quant_row() and num_allocated_w_tile > 1
++    if prefetch:
++        load_weight(h_tiles[0])
++    for hidden_tiles in h_tiles:
+         h_offset = hidden_tiles.index * (tiles.HTile // H0)
+         h1_tiles = hidden_tiles.size // H0
+-
+-        # Load weight tile [HTile, I] → SBUF layout [H0, HTile/H0, I]
+         weight_idx = (weight_base_idx + hidden_tiles.index) % num_allocated_w_tile
+-        weight_view = weight.reshape_dim(dim=0, shape=(H0, H1_shard)).slice(
+-            dim=1, start=h_offset, end=h_offset + h1_tiles
+-        )
+-        # Slice weight tile
+         weight_sb_tile_slice = weight_tiles[weight_idx].slice(dim=1, start=0, end=h1_tiles).slice(dim=2, start=0, end=I)
+-
+-        nisa.dma_copy(
+-            dst=weight_sb_tile_slice,
+-            src=weight_view,
+-            dge_mode=_DGE_MODE_NONE,
+-        )
++        if prefetch and hidden_tiles.index + 1 < len(h_tiles):
++            load_weight(h_tiles[hidden_tiles.index + 1])
++        if not prefetch:
++            load_weight(hidden_tiles)
+ 
+         # Matmul
+         for i_tile in TiledRange(I, dims._psum_fmax):
+--- a/nkilib/core/mlp/mlp_tkg/mlp_tkg_down_projection.py
++++ b/nkilib/core/mlp/mlp_tkg/mlp_tkg_down_projection.py
+@@ -121,27 +121,25 @@
+             )
+             result_psums.append(result_psum)
+ 
+-        for i_tile in TiledRange(I, I0):
+-            weight_idx = (weight_base_idx + hidden_tiles.index * num_Itiles + i_tile.index) % tiles.num_allocated_w_tile
++        i_tiles = list(TiledRange(I, I0))
+ 
+-            hidden_sb_tile_slice = hidden.slice(dim=0, start=0, end=i_tile.size).slice(
+-                dim=1, start=i_tile.index, end=i_tile.index + 1
+-            )
+-            weight_sb_tile_slice = (
+-                weight_tiles[weight_idx]
+-                .slice(dim=0, start=0, end=i_tile.size)
+-                .slice(dim=1, start=0, end=hidden_tiles.size)
+-            )
++        def load_weight(tile):
++            idx = (weight_base_idx + hidden_tiles.index * num_Itiles + tile.index) % tiles.num_allocated_w_tile
++            dest = weight_tiles[idx].slice(dim=0, start=0, end=tile.size).slice(dim=1, start=0, end=hidden_tiles.size)
++            source = weight.slice(dim=0, start=tile.start_offset, end=tile.end_offset).slice(dim=1, start=h_offset, end=h_offset + hidden_tiles.size)
++            nisa.dma_copy(dst=dest, src=source, dge_mode=_DGE_MODE_NONE)
+ 
+-            # Load weight [I0, HTile] from HBM into SBUF tile
+-            weight_view = weight.slice(dim=0, start=i_tile.start_offset, end=i_tile.end_offset).slice(
+-                dim=1, start=h_offset, end=h_offset + hidden_tiles.size
+-            )
+-            nisa.dma_copy(
+-                dst=weight_sb_tile_slice,
+-                src=weight_view,
+-                dge_mode=_DGE_MODE_NONE,
+-            )
++        prefetch = dims.T == 1 and dims.I == 4352 and params.quant_params.is_quant_row() and tiles.num_allocated_w_tile > 1
++        if prefetch:
++            load_weight(i_tiles[0])
++        for i_tile in i_tiles:
++            weight_idx = (weight_base_idx + hidden_tiles.index * num_Itiles + i_tile.index) % tiles.num_allocated_w_tile
++            hidden_sb_tile_slice = hidden.slice(dim=0, start=0, end=i_tile.size).slice(dim=1, start=i_tile.index, end=i_tile.index + 1)
++            weight_sb_tile_slice = weight_tiles[weight_idx].slice(dim=0, start=0, end=i_tile.size).slice(dim=1, start=0, end=hidden_tiles.size)
++            if prefetch and i_tile.index + 1 < len(i_tiles):
++                load_weight(i_tiles[i_tile.index + 1])
++            if not prefetch:
++                load_weight(i_tile)
+ 
+             # Matmul with column tiling: distribute tiles across columns and PSUM banks
+             for compute_tile in TiledRange(hidden_tiles.size, dims._psum_fmax):

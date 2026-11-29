@@ -4,6 +4,9 @@
 #   ./serve_27b_fp8_tp4_bench.sh [port]
 #   SINGLE_REQUEST=1 ./serve_27b_fp8_tp4_bench.sh [port]
 #
+#   BENCH_PRESET=decode-29.65 ./serve_27b_fp8_tp4_bench.sh [port]
+#   QWEN_DECODE_NKILIB_ROOT=/path/to/overlay BENCH_PRESET=decode-mlp-bindings ./serve_27b_fp8_tp4_bench.sh [port]
+#
 # The default admits eight active sequences for the throughput sweep.
 # SINGLE_REQUEST admits one active sequence and queues additional requests.
 # It keeps the 4096-token context and uses 1024- and 4096-token prefill graphs.
@@ -14,6 +17,34 @@
 # editable install, and VLLM_NEURON_ENABLE_QWEN3_5 opens the registry gate.
 set -euo pipefail
 
+single_request=${SINGLE_REQUEST:-0}
+decode_layout=''
+case ${BENCH_PRESET:-default} in
+  default) ;;
+  decode-29.65|decode-mlp-bindings|decode-prepared-metadata)
+    single_request=1
+    decode_layout=',"qwen_gdn_output_tile_size":512,"qwen_gdn_direct_pages":true,"qwen_prepack_qkv":true'
+    MODEL=${MODEL:-/mnt/s3/fs1/weights/Qwen3.8-27B-FP8}
+    VENV=${VENV:-/opt/aws_neuronx_venv_torch_neuronx_2_14_0}
+    LOG=${LOG:-./qwen-${BENCH_PRESET}.log}
+    if [[ $BENCH_PRESET == decode-prepared-metadata ]]; then
+      decode_layout+=',"reuse_single_token_metadata":true'
+    fi
+    if [[ $BENCH_PRESET != decode-29.65 ]]; then
+      : "${QWEN_DECODE_NKILIB_ROOT:?Set QWEN_DECODE_NKILIB_ROOT to the directory containing the patched nkilib package}"
+      if [[ ! -f "$QWEN_DECODE_NKILIB_ROOT/nkilib/__init__.py" ]]; then
+        echo "Missing nkilib package under $QWEN_DECODE_NKILIB_ROOT" >&2
+        exit 2
+      fi
+      export PYTHONPATH="$QWEN_DECODE_NKILIB_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+      export NKI_TRACE_CACHE_ROOTS="$QWEN_DECODE_NKILIB_ROOT${NKI_TRACE_CACHE_ROOTS:+:$NKI_TRACE_CACHE_ROOTS}"
+      export TORCH_NEURONX_CACHE_IMMUTABLE_WEIGHTS=1
+    fi
+    export VLLM_USE_V2_MODEL_RUNNER=0
+    ;;
+  *) echo "Unknown BENCH_PRESET: $BENCH_PRESET" >&2; exit 2 ;;
+esac
+
 PORT=${1:-8300}
 MODEL=${MODEL:-/mnt/s3/fs2/weights/Qwen3.8-27B-FP8}
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -22,6 +53,12 @@ LOG=${LOG:-/mnt/s3/fs2/data/qwen38-tp4-pp1-bench/serve.log}
 
 export PATH="$VENV/bin:$PATH"
 export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
+if [[ ${BENCH_PRESET:-} == decode-mlp-bindings || ${BENCH_PRESET:-} == decode-prepared-metadata ]]; then
+  if ! python -c 'from torch_neuronx.neuron_dynamo_backend.executor import MIN_BULK_WEIGHT_COUNT'; then
+    echo "The $BENCH_PRESET preset requires the pinned TorchNeuron bulk weight-binding patch." >&2
+    exit 2
+  fi
+fi
 export NEURON_SKIP_EFA_AFFINITY=1
 export VLLM_NEURON_ENABLE_QWEN3_5=1
 export NEURON_CC_FLAGS="--internal-hlo2tensorizer-options=--experimental-unsafe-fp8e4m3fn-as-fp8e4m3${NEURON_CC_FLAGS:+ $NEURON_CC_FLAGS}"
@@ -68,7 +105,7 @@ extra_args=()
 if [[ -n ${BIND_HOST:-} ]]; then
   extra_args+=(--host "$BIND_HOST")
 fi
-case ${SINGLE_REQUEST:-0} in
+case $single_request in
   0) ;;
   1)
     max_seqs=1
@@ -87,7 +124,7 @@ NEURON_CONFIG='{"neuron_config":{
   "on_device_sampling_config":null,
   "optimize_single_request_decode":'$optimize_single_request',
   "num_batched_tokens_buckets":'"$TOKENS_BUCKETS"',
-  "num_seqs_buckets":'"$SEQS_BUCKETS"'
+  "num_seqs_buckets":'"${SEQS_BUCKETS}${decode_layout}"'
 }}'
 
 # 72 blocks. Do NOT compute this as max_num_seqs x max_model_len / block_size:

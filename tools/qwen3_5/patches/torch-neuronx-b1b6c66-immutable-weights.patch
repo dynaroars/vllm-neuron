@@ -1,0 +1,207 @@
+diff --git a/tests/neuron_dynamo_backend/unit/test_executor.py b/tests/neuron_dynamo_backend/unit/test_executor.py
+index ab1f181..2f797af 100644
+--- a/tests/neuron_dynamo_backend/unit/test_executor.py
++++ b/tests/neuron_dynamo_backend/unit/test_executor.py
+@@ -41,6 +41,81 @@ class TestExecutor:
+         assert executor.cast_spec == cast_spec
+         assert executor.has_collectives is False
+ 
++    def test_immutable_weight_binding_lifetime(self, monkeypatch):
++        monkeypatch.setenv("TORCH_NEURONX_CACHE_IMMUTABLE_WEIGHTS", "1")
++        spec = TensorSpec(dtype="float32", shape=[128, 128])
++        io = FunctionIO(inputs=[spec] * 3, outputs=[spec])
++
++        def executor():
++            return Executor("decode", "key", io, [spec], alias_buffer_map={0: 2})
++
++        def argument(immutable=False):
++            tensor = MagicMock(spec=torch.Tensor)
++            tensor.device = torch.device("neuron:0")
++            tensor.dtype = torch.float32
++            tensor.is_contiguous.return_value = True
++            tensor._neuron_immutable_weight = immutable
++            return tensor
++
++        run = executor()
++        weight, token, page = argument(True), argument(), argument(True)
++        inputs = [weight, token, page]
++        assert all(a is b for a, b in zip(run._prepare_inputs(inputs, 0), inputs, strict=False))
++        assert run._weight_bindings[0][0][0] is weight
++        assert run._weight_bindings[0][1:] == [None, None]
++
++        replacement, remapped = argument(True), argument()
++        inputs = [replacement, argument(), remapped]
++        assert all(a is b for a, b in zip(run._prepare_inputs(inputs, 0), inputs, strict=False))
++        assert run._weight_bindings[0][0][0] is replacement
++        replacement.is_contiguous.return_value = False
++        assert run._prepare_inputs(inputs, 0)[0] is replacement.contiguous.return_value
++        assert run._weight_bindings[0][0] is None
++        replacement.is_contiguous.return_value = True
++        assert run._prepare_inputs(inputs, 1)[0] is replacement
++        assert run._weight_bindings[1][0] is None
++        assert not executor()._weight_bindings
++
++    def test_bulk_weight_binding_invalidation(self, monkeypatch):
++        """Use the new weights and page when an input changes."""
++        monkeypatch.setenv("TORCH_NEURONX_CACHE_IMMUTABLE_WEIGHTS", "1")
++        spec = TensorSpec(dtype="float32", shape=[4, 4])
++        num_weights = 32
++        alias_index = num_weights + 1
++        io = FunctionIO(inputs=[spec] * (alias_index + 1), outputs=[spec])
++        device_id = torch.neuron.current_device()
++        device = torch.device("neuron", device_id)
++        run = Executor("decode", "binding-test", io, [spec], alias_buffer_map={0: alias_index})
++
++        def weight(value):
++            tensor = torch.full((4, 4), float(value), device=device)
++            tensor._neuron_immutable_weight = True
++            return tensor
++
++        inputs = [weight(i) for i in range(num_weights)]
++        inputs.extend([torch.ones((4, 4), device=device), torch.zeros((4, 4), device=device)])
++        run._prepare_inputs(inputs, device_id)
++        initial = run._bulk_guards[device_id]
++        run._prepare_inputs(inputs, device_id)
++        assert run._bulk_guards[device_id] is initial
++
++        old_page = inputs[alias_index]
++        inputs[0] = weight(42)
++        inputs[alias_index] = torch.ones_like(old_page)
++        prepared = run._prepare_inputs(inputs, device_id)
++        assert run._bulk_guards[device_id] is not initial
++        assert run._weight_bindings[device_id][-2:] == [None, None]
++        output = run._allocate_output(0, spec, prepared, device)
++        assert output is inputs[alias_index]
++        output.copy_(prepared[0])
++        assert torch.all(output.cpu() == 42)
++        assert torch.all(old_page.cpu() == 0)
++
++        inputs[0].data = inputs[0].T.contiguous().T
++        prepared = run._prepare_inputs(inputs, device_id)
++        assert prepared[0].is_contiguous()
++        assert run._weight_bindings[device_id][0] is None
++
+     def test_executor_initialization_with_collectives(self):
+         """Test Executor initialization with collectives"""
+         input_spec = TensorSpec(dtype="float32", shape=[2, 3])
+diff --git a/torch_neuronx/neuron_dynamo_backend/executor.py b/torch_neuronx/neuron_dynamo_backend/executor.py
+index 775ff46..4490ce1 100644
+--- a/torch_neuronx/neuron_dynamo_backend/executor.py
++++ b/torch_neuronx/neuron_dynamo_backend/executor.py
+@@ -4,6 +4,7 @@ NEFF execution for TorchNeuronEager async runtime
+ 
+ import logging
+ import math
++from operator import is_, itemgetter
+ from typing import Final
+ 
+ import torch
+@@ -29,6 +30,8 @@ from torch_neuronx.neuron_dynamo_backend.wlo_contract import (
+ 
+ logger = logging.getLogger(__name__)
+ 
++MIN_BULK_WEIGHT_COUNT = 32
++
+ 
+ class Executor:
+     """Execute a separately compiled graph through cache-based NEFF execution.
+@@ -108,6 +111,10 @@ class Executor:
+         self.wlo_transforms = wlo_transforms or []
+         self._wlo_cache: dict[int, tuple[int, torch.Tensor]] = {}
+ 
++        self._weight_bindings = {}
++        self._bulk_guards = {}
++        self._cache_weights = _getenv_bool("TORCH_NEURONX_CACHE_IMMUTABLE_WEIGHTS", False)
++
+         relayout_indices = set()
+         for t in self.wlo_transforms:
+             validate_transform(t)
+@@ -119,6 +126,8 @@ class Executor:
+                 )
+             relayout_indices.add(t["input_index"])
+ 
++        self._dynamic_indices = relayout_indices.union((alias_buffer_map or {}).values())
++
+         # A relayout buffer holds permuted bytes under the caller's original shape, so it can
+         # be neither end of an alias. Rejected at construction, before the NEFF writes.
+         for out_idx, neff_in_idx in (alias_buffer_map or {}).items():
+@@ -159,11 +168,78 @@ class Executor:
+             RuntimeError: If CPU tensors are provided and
+                           TORCH_NEURONX_DYNAMO_DISABLE_CPU_AUTOCOPY=1.
+         """
++        if not self._cache_weights:
++            return self._prepare_indexed_inputs(enumerate(inputs), device_id)
++
++        # Keep only explicitly registered, zero-copy inputs. Mutation targets and
++        # WLO buffers retain the complete original preparation on every call.
++        prepared = list(inputs)
++        bindings = self._weight_bindings.get(device_id)
++        if bindings is None or len(bindings) != len(prepared):
++            bindings = [None] * len(prepared)
++            self._weight_bindings[device_id] = bindings
++        bulk = self._bulk_guards.get(device_id)
++        match = False
++        if bulk is not None and len(prepared) == bulk[0]:
++            _, take, expected, guards, dynamic_indices = bulk
++            current = take(prepared)
++            match = all(map(is_, current, expected)) and guards.check(*current)
++        if match:
++            dynamic = [(i, prepared[i]) for i in dynamic_indices]
++        else:
++            dynamic = []
++            for i, inp in enumerate(prepared):
++                binding = bindings[i]
++                if (
++                    binding is not None
++                    and inp is binding[0]
++                    and inp.dtype == binding[1]
++                    and inp.device == binding[2]
++                    and inp.is_contiguous()
++                ):
++                    continue
++                dynamic.append((i, inp))
++
++        values = self._prepare_indexed_inputs(dynamic, device_id)
++        for (i, inp), tensor in zip(dynamic, values, strict=True):
++            prepared[i] = tensor
++            if (
++                tensor is inp
++                and i not in self._dynamic_indices
++                and getattr(inp, "_neuron_immutable_weight", False) is True
++                and inp.device.type == "neuron"
++                and inp.device.index == device_id
++            ):
++                bindings[i] = (inp, inp.dtype, inp.device)
++                match = False
++            else:
++                bindings[i] = None
++        if not match:
++            self._bulk_guards.pop(device_id, None)
++            indices = [i for i, binding in enumerate(bindings) if binding is not None]
++            if len(indices) >= MIN_BULK_WEIGHT_COUNT:
++                # The native guard checks the metadata of all bound tensors in one call.
++                take = itemgetter(*indices)
++                expected = take(prepared)
++                guards = torch._C._dynamo.guards.TensorGuards(
++                    *expected, dynamic_dims_sizes=None, dynamic_dims_strides=None
++                )
++                dynamic_indices = [i for i, binding in enumerate(bindings) if binding is None]
++                self._bulk_guards[device_id] = (
++                    len(prepared),
++                    take,
++                    expected,
++                    guards,
++                    dynamic_indices,
++                )
++        return prepared
++
++    def _prepare_indexed_inputs(self, indexed_inputs, device_id):
+         device_str = f"neuron:{device_id}"
+         disable_cpu_autocopy = _getenv_bool("TORCH_NEURONX_DYNAMO_DISABLE_CPU_AUTOCOPY", False)
+         prepared = []
+ 
+-        for i, inp in enumerate(inputs):
++        for i, inp in indexed_inputs:
+             # Convert Python scalars to scalar tensors
+             if not isinstance(inp, torch.Tensor):
+                 tensor = torch.tensor(inp, device=device_str)

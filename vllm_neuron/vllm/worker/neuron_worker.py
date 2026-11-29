@@ -1194,6 +1194,12 @@ class NeuronWorker(WorkerBase):
             self.model_runner.load_model()
             self.model_runner.init_tensor_capture()
             self.model_runner.init_tensor_replacement()
+            if (
+                os.environ.get("TORCH_NEURONX_CACHE_IMMUTABLE_WEIGHTS") == "1"
+                and getattr(self.model_runner, "single_request_decode", False)
+            ):
+                for weight in self.model_runner.model.parameters():
+                    weight._neuron_immutable_weight = True
 
     def _configure_torchinductor_cache_dir(self) -> None:
         """Isolate this worker's TorchInductor cache by configuration and rank.

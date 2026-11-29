@@ -93,3 +93,67 @@ def test_single_request_cpu_greedy_matches_vllm(logits):
     actual = _single_request_greedy_sample(logits)
     assert torch.equal(actual, expected)
     assert actual.dtype == expected.dtype and actual.shape == expected.shape
+
+
+def test_reuse_single_token_metadata_validates_opt_in():
+    assert not NeuronConfig.from_dict({}).reuse_single_token_metadata
+    assert NeuronConfig.from_dict(
+        {"reuse_single_token_metadata": True}
+    ).reuse_single_token_metadata
+    with pytest.raises(TypeError, match="reuse_single_token_metadata"):
+        NeuronConfig.from_dict({"reuse_single_token_metadata": "false"})
+
+
+def test_prepared_metadata_refreshes_inputs_and_invalidates_on_remap():
+    from vllm_neuron.vllm.worker.single_token_metadata import SingleTokenMetadata
+
+    class Runner:
+        def build(self, batch, tokens, query, draft, length, *unused):
+            self.calls.append(length)
+            group = {
+                "block_table_tensor": self.block.block_table.gpu,
+                "cached_seq_len": torch.tensor([[length]], dtype=torch.int32),
+                "slot_mapping": self.block.slot_mapping.gpu[:1],
+                "kv_segment_size": 0,
+            }
+            return {"a": group, "b": group}
+
+    runner = Runner()
+    runner.calls = []
+    runner.block = SimpleNamespace(
+        block_table=SimpleNamespace(gpu=torch.tensor([[3]])),
+        slot_mapping=SimpleNamespace(gpu=torch.tensor([2407])),
+    )
+    runner.device = "cpu"
+    runner.model = torch.nn.Identity()
+    runner.input_batch = SimpleNamespace(
+        req_ids=["A"], block_table=SimpleNamespace(block_tables=[runner.block])
+    )
+    runner.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(layer_names=["a", "b"])]
+    )
+    runner.neuron_config = NeuronConfig.from_dict({})
+    build = SingleTokenMetadata(runner, runner.build)
+    meta = build(1, 1, 1, 0, 7)
+    runner.block.slot_mapping.gpu = torch.tensor([2408])
+    assert build(1, 1, 1, 0, 8) is meta
+    assert meta["b"] is meta["a"]
+    assert meta["a"]["cached_seq_len"].item() == 8
+    assert meta["b"]["slot_mapping"].item() == 2408
+    assert runner.calls == [7]
+
+    runner.block.block_table.gpu = torch.tensor([[5]])
+    runner.block.slot_mapping.gpu = torch.tensor([4009])
+    remapped = build(1, 1, 1, 0, 9)
+    assert remapped is not meta
+    assert remapped["a"]["block_table_tensor"].item() == 5
+    assert meta["a"]["block_table_tensor"].item() == 3
+
+    runner.input_batch.req_ids = ["B"]
+    build(1, 1, 1, 0, 0)
+    runner.input_batch.req_ids = ["A"]
+    build(1, 1, 1, 0, 0)
+    runner.model = torch.nn.Identity()
+    build(1, 1, 1, 0, 1)
+    build(2, 2, 1, 0, 2)
+    assert runner.calls == [7, 9, 0, 0, 1, 2]
