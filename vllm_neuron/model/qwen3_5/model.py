@@ -1107,6 +1107,26 @@ class Qwen3_5TextForCausalLM(nn.Module):
                 )
         return KVSpec(layers=layers)
 
+    def bind_decode_state_pages(self, pages):
+        """Use the allocator's existing typed storage for single-token GDN DMA."""
+        bound = 0
+        for i, layer in self.model.owned_layers():
+            if not layer.is_linear:
+                continue
+            gdn = layer.linear_attn
+            page = pages.get(linear_layer_name(i))
+            conv, state = gdn.conv_state_cache, gdn.recurrent_state_cache
+            if (page is not None and page.dtype == conv.dtype == state.dtype == torch.float32
+                    and gdn.world_size == 4 and tuple(conv.shape[1:]) == (2560, 3)
+                    and tuple(state.shape[1:]) == (12, 128, 128)
+                    and page.shape[0] == conv.shape[0] == state.shape[0]
+                    and page.shape[1] == conv.stride(0) == state.stride(0)
+                    and page.shape[1] % 128 == 0 and page.shape[1] >= 204288
+                    and conv.storage_offset() == 0 and state.storage_offset() == 7680):
+                gdn.backing = page
+                bound += 1
+        logger.info("Bound direct GDN decode state pages for %d layers", bound)
+
     def bind_kv_cache(self, kv_caches: dict[str, list[torch.Tensor]]) -> None:
         expected = {spec.name for spec in self.get_kv_spec().layers}
         missing = expected - set(kv_caches)
@@ -1121,6 +1141,7 @@ class Qwen3_5TextForCausalLM(nn.Module):
         for i, layer in self.model.owned_layers():
             if layer.is_linear:
                 conv_state, recurrent_state = kv_caches[linear_layer_name(i)]
+                layer.linear_attn.backing = None
                 layer.linear_attn.conv_state_cache = conv_state
                 layer.linear_attn.recurrent_state_cache = recurrent_state
             else:

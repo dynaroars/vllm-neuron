@@ -41,9 +41,13 @@ from nkilib.core.utils.common_types import QuantizationType
 from torch import nn
 
 import vllm_neuron.functional as NF
-from vllm_neuron.utils.weight_loader import get_weight_loader, set_weight_loader
+from vllm_neuron.utils.weight_loader import (
+    SafetensorsWeightLoader,
+    get_weight_loader,
+    set_weight_loader,
+)
 
-from .model import Qwen3_5Attention, Qwen3_5MLP
+from .model import Qwen3_5Attention, Qwen3_5MLP, _qkv_chunks
 from .weight_loaders_fp8 import (
     FP8_CLAMP_MAX,
     FP8_DTYPE,
@@ -354,14 +358,47 @@ class Qwen3_5AttentionFP8(Qwen3_5Attention):
     kernel that lifts ``D <= 128`` or a model with a 128-wide head.
     """
 
-    _FP8_WEIGHTS = ("qkv_proj_weight",)
-
     def __init__(self, config, policy, layer_idx):
         super().__init__(config, policy, layer_idx)
-        for name in self._FP8_WEIGHTS:
-            _quantize_parameter(self, name)
+        bounds = _qkv_chunks(self.qkv_proj_weight.shape[1])
+        self.prepacked_qkv = bool(
+            config.neuron_config
+            and config.neuron_config.qwen_prepack_qkv
+            and len(bounds) == 2
+        )
+        if self.prepacked_qkv:
+            original = self.qkv_proj_weight
+            loader = get_weight_loader(original)
+            for (lo, hi), name in zip(bounds, ("qkv_proj_weight", "qkv_tail_weight")):
+                # Shard and fuse in checkpoint order, then quantize only this
+                # chunk's columns. Each ROW scale depends on one output column.
+                weight = nn.Parameter(original.new_empty((original.shape[0], hi - lo)))
+
+                def load_columns(slices, rank, start=lo, end=hi):
+                    shard = loader.load(slices, rank)
+                    return shard[:, start:end].contiguous()
+
+                set_weight_loader(weight, SafetensorsWeightLoader(transform=load_columns))
+                setattr(self, name, weight)
+                _quantize_parameter(self, name)
+        else:
+            _quantize_parameter(self, "qkv_proj_weight")
 
     def _qkv_proj(self, hidden_states):
+        if self.prepacked_qkv:
+            first = self._qkv_projection(
+                hidden_states,
+                self.qkv_proj_weight,
+                self.qkv_proj_weight_scale,
+                quantization_type=QuantizationType.ROW,
+            )
+            second = self._qkv_projection(
+                hidden_states,
+                self.qkv_tail_weight,
+                self.qkv_tail_weight_scale,
+                quantization_type=QuantizationType.ROW,
+            )
+            return torch.cat((first, second), dim=-1)
         # Shares the BF16 path's output-dim split, which the 27B needs at TP=4
         # (fused width 3584 exceeds the kernel's SBUF budget, in *both*
         # precisions -- see Qwen3_5Attention._qkv_projection). Splitting a ROW

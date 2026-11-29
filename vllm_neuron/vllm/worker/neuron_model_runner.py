@@ -133,6 +133,21 @@ NULL_BLOCK_ID = 0
 PAD_SLOT_ID = -1
 
 
+def _single_request_greedy_sample(logits: torch.Tensor) -> torch.Tensor:
+    """Reduce a single CPU vocabulary row after vLLM applies its logit processors."""
+    if (
+        logits.device.type == "cpu"
+        and logits.dtype == torch.float32
+        and logits.ndim == 2
+        and logits.shape[0] == 1
+        and logits.shape[1] > 0
+    ):
+        # NumPy vectorizes this contiguous vocabulary scan. Both reducers
+        # choose the first maximum, including the first NaN when present.
+        return torch.from_numpy(logits.numpy(force=True).argmax(axis=-1))
+    return Sampler.greedy_sample(logits)
+
+
 def _pin_sampler_to_host(sampler: Sampler) -> Sampler:
     """Make vLLM's top-k/top-p filtering run on the host.
 
@@ -559,6 +574,7 @@ class _BlockTableGroupState:
         next_slot: Index of the ring slot for the next remap.
         uploaded_host: Copy of the raw host table of the last upload, or None.
         uploaded_device: Device tensor of the last upload, or None.
+        full_device: Distinct untrimmed copy required by the compiled graph.
     """
 
     stage: list[np.ndarray] = field(default_factory=list)
@@ -566,6 +582,7 @@ class _BlockTableGroupState:
     next_slot: int = 0
     uploaded_host: np.ndarray | None = None
     uploaded_device: torch.Tensor | None = None
+    full_device: torch.Tensor | None = None
 
     def fits(self, shape: tuple[int, ...], dtype: np.dtype) -> bool:
         """Report whether the ring fits a table of this shape and this dtype."""
@@ -587,6 +604,7 @@ class _BlockTableGroupState:
         self.next_slot = 0
         self.uploaded_host = None
         self.uploaded_device = None
+        self.full_device = None
 
 
 @dataclass(slots=True)
@@ -1100,6 +1118,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
     # without ``__init__`` and ``Mock(spec=...)`` allows class attributes only. ``__init__``
     # assigns the real value. Each dictionary starts as None and its owner method creates it on
     # first use, since a mutable class attribute would be shared between runners.
+    single_request_decode: bool = False
     _async_reorder_kwargs: dict | None = None
     _model_supports_async_reorder: bool | None = None
     _block_table_groups: "dict[int, _BlockTableGroupState] | None" = None
@@ -1696,6 +1715,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # must not dispatch to an accelerator kernel. See
             # _pin_sampler_to_host.
             _pin_sampler_to_host(self.sampler)
+            logger.info("Using vLLM CPU sampler")
 
         # Cache numpy arange for efficient tensor operations
         self.arange_np = np.arange(
@@ -1753,6 +1773,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             if self.pipeline_stage is not None and self.pipeline_stage.enabled
             else None
         )
+        self.single_request_decode = self._can_optimize_single_request_decode()
+        if self.single_request_decode:
+            from torch._dynamo import config as dynamo_config
+
+            self.sampler.greedy_sample = _single_request_greedy_sample
+
+            # Dynamo can skip unchanged module dictionaries and still invalidate
+            # their guards when a module changes. Set this before graph warmup.
+            if hasattr(dynamo_config, "use_recursive_dict_tags_for_guards"):
+                dynamo_config.use_recursive_dict_tags_for_guards = True
+
         self._pipeline_step = 0
         if self.pipeline_transport is not None:
             logger.info("NeuronModelRunner runs %s", self.pipeline_stage.describe())
@@ -1766,6 +1797,20 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self.vocab_size,
             self.max_model_len,
             self.device,
+        )
+
+    def _can_optimize_single_request_decode(self) -> bool:
+        # Only the synchronous, single-batch EngineCore.step consumes a
+        # non-None execute_model result in place of the sampling RPC.
+        return (
+            self.neuron_config.optimize_single_request_decode
+            and self.max_num_reqs == 1
+            and self.vllm_config.max_concurrent_batches == 1
+            and not self.use_async_scheduling
+            and self.pipeline_transport is None
+            and self.speculative_config is None
+            and not self.on_device_sampling
+            and not self.neuron_config.enable_structured_outputs
         )
 
     def _init_encoder_cache(self, vllm_config) -> None:
@@ -3512,17 +3557,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         raw = getattr(buffer, "np", None)
         return raw if isinstance(raw, np.ndarray) else buffer.cpu.numpy()
 
-    def _block_table_device_tensor(self, group_id: int, buffer: Any) -> torch.Tensor:
+    def _block_table_device_tensor(self, group_id: int, raw: np.ndarray) -> torch.Tensor:
         """Return the device block table of one KV-cache group.
 
-        Remaps the null block to the sentinel on the host and uploads the result, skipping both
-        when the raw host table has not changed since the last upload. The remap runs in numpy,
-        because the earlier order of uploading the raw table and remapping on device with
-        ``torch.where`` added a host round trip for a value the host already held.
+        Reuse the last upload when the physical block IDs match. On a change,
+        replace null blocks with the sentinel on the host before uploading.
 
         Args:
             group_id: Index of the KV-cache group that owns the block table.
-            buffer: Buffer whose ``cpu`` mirror holds the raw table.
+            raw: Host view of the table after resolving compact physical page IDs.
 
         Returns:
             A device tensor that holds the remapped block table.
@@ -3530,7 +3573,6 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if self._block_table_groups is None:
             self._block_table_groups = {}
         state = self._block_table_groups.setdefault(group_id, _BlockTableGroupState())
-        raw = self._raw_block_table(buffer)
         if not state.fits(raw.shape, raw.dtype):
             state.reset(raw)
         elif state.uploaded_device is not None and np.array_equal(
@@ -3550,33 +3592,34 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # Build a new device tensor for each upload. An in-place copy is unsafe, because
         # the NEFF of the previous step can still reference the old device tensor.
-        device_table = torch.from_numpy(stage).to(self.device)
+        device_table = torch.from_numpy(stage).to(self.device, copy=True)
         # Copy the raw table. The scheduler changes the host buffer in place between
         # steps, so a view would compare the next table against itself and report a
         # false cache hit.
+        # The graph takes two distinct table tensors. Finish both allocations
+        # before publishing the cache entry, so a failed clone can be retried.
+        full_device = device_table.clone()
         state.uploaded_host = raw.copy()
         state.uploaded_device = device_table
+        state.full_device = full_device
         return device_table
 
     def _save_block_table_to_device(self) -> None:
-        """
-        To avoid data dependencies that block async execution, we should store the
-        full block table tensor on device instead of updating it in place with commit_block_table
-        """
+        """Upload changed physical block tables out of place for in-flight steps."""
         for group_id, block_table in enumerate(
             self.input_batch.block_table.block_tables
         ):
-            block_table_cpu = block_table.block_table.cpu
+            buffer = block_table.block_table
+            table = buffer.cpu
             if self._compact_kv_block_mappers is not None:
-                block_table_cpu = self._compact_kv_block_mappers[
-                    group_id
-                ].remap_block_table(
-                    block_table_cpu,
-                    live_row_lengths=self._compact_live_row_lengths(group_id),
+                # A scheduler ID can acquire a different page between requests.
+                table = self._compact_kv_block_mappers[group_id].remap_block_table(
+                    table, live_row_lengths=self._compact_live_row_lengths(group_id)
                 )
-            block_table.block_table.gpu = _remap_null_block_to_sentinel(
-                block_table_cpu.to(self.device)
-            )
+            if self.single_request_decode:
+                buffer.gpu = self._block_table_device_tensor(group_id, table.numpy())
+            else:
+                buffer.gpu = _remap_null_block_to_sentinel(table.to(self.device))
         # Snapshot block tables for KV cache analysis (survives request freeing).
         # Apply remap on CPU tensor directly to avoid device→CPU transfer.
         if self._kv_snapshot_enabled:
@@ -3587,8 +3630,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
     def _save_slot_mapping_to_device(self, num_valid_tokens: int | None = None) -> None:
         """
-        To avoid data dependencies that block async execution, we should store the
-        full slot mapping tensor on device instead of updating it in place with commit_slot_mapping
+        Upload slot mappings out of place so in-flight steps retain their inputs.
+        Single-token compact decode only uploads the live prefix.
 
         Args:
             num_valid_tokens: Leading slot-mapping entries that hold real
@@ -3600,9 +3643,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self.input_batch.block_table.block_tables
         ):
             if self._compact_kv_block_mappers is not None:
+                slots = block_table.slot_mapping.np
+                if self.single_request_decode and num_valid_tokens == 1:
+                    # A single decode token consumes one slot in this group.
+                    slots = slots[:1]
                 slot_mapping = torch.from_numpy(
                     self._compact_kv_block_mappers[group_id].remap_slot_mapping(
-                        block_table.slot_mapping.np,
+                        slots,
                         block_table.block_size,
                         num_valid_tokens=num_valid_tokens,
                     )
@@ -4571,11 +4618,24 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # filler tokens to the end of each request's block, so the real tokens
         # are the leading ones. Request slots beyond `num_reqs` are batch
         # padding and hold nothing real, hence the zero fill.
-        valid_token_counts = torch.zeros(padded_num_reqs, dtype=torch.int32)
-        for i, req_id in enumerate(req_ids[:num_reqs]):
-            valid_token_counts[i] = int(
-                num_scheduled_tokens_padded[i] - padding_map.get(req_id, 0)
-            )
+        if (
+            self.single_request_decode
+            and actual_tokens_list == [1]
+            and total_num_scheduled_tokens_padded == 1
+        ):
+            # This row owns its sole token. Let each KV group reuse the same
+            # device values between steps, with the tensor identities it traced.
+            valid_token_counts = token_to_request = None
+        else:
+            valid_token_counts = torch.zeros(padded_num_reqs, dtype=torch.int32)
+            for i, req_id in enumerate(req_ids[:num_reqs]):
+                valid_token_counts[i] = int(
+                    num_scheduled_tokens_padded[i] - padding_map.get(req_id, 0)
+                )
+            token_to_request = torch.repeat_interleave(
+                torch.arange(padded_num_reqs, dtype=torch.int32),
+                max_num_scheduled_tokens_padded,
+            )[:total_num_scheduled_tokens_padded]
 
         # Build attention metadata
         attn_metadata = self._build_attention_metadata(
@@ -4585,10 +4645,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             max_num_draft_tokens,
             cached_seq_len,
             max_decode_ctx_len=max_decode_ctx_len,
-            token_to_request=torch.repeat_interleave(
-                torch.arange(padded_num_reqs, dtype=torch.int32),
-                max_num_scheduled_tokens_padded,
-            )[:total_num_scheduled_tokens_padded],
+            token_to_request=token_to_request,
             valid_token_counts=valid_token_counts,
         )
 
@@ -5892,7 +5949,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # always traces with two distinct tensors. For SWA models, the
             # clone is also necessary because ``blk_table_tensor`` gets
             # reassigned to a trimmed view below.
-            full_blk_table_tensor = blk_table_tensor.clone()
+            table_state = (
+                self._block_table_groups.get(kv_cache_group_id)
+                if self.single_request_decode and self._block_table_groups
+                else None
+            )
+            if (
+                table_state is not None
+                and table_state.uploaded_device is blk_table.block_table.gpu
+                and table_state.full_device is not None
+            ):
+                full_blk_table_tensor = table_state.full_device[:padded_num_reqs]
+            else:
+                full_blk_table_tensor = blk_table_tensor.clone()
             # for dcp, slot mapping would set the slot for non-owned tokens to NULL_BLOCK_ID
             # A prefix upload sizes the device tensor for the token count of its own call
             # site. Another caller can ask for more tokens, because the jump-forward branch
@@ -5908,7 +5977,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 and isinstance(slot_mapping_cpu, torch.Tensor)
                 and slot_mapping_gpu.shape[0] < total_num_scheduled_tokens
             ):
-                blk_table.slot_mapping.gpu = slot_mapping_cpu.to(self.device)
+                if self.single_request_decode:
+                    # A wider subsequent consumer must resolve logical slots
+                    # against current physical ownership before using them.
+                    self._save_slot_mapping_to_device(total_num_scheduled_tokens)
+                else:
+                    blk_table.slot_mapping.gpu = slot_mapping_cpu.to(self.device)
             slot_mapping = blk_table.slot_mapping.gpu[:total_num_scheduled_tokens]
             if not is_decode and self.cp_world_size > 1:
                 I = block_size
@@ -6030,6 +6104,40 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     ),
                 )
 
+            if (
+                self.single_request_decode
+                and total_num_scheduled_tokens == padded_num_reqs == max_query_len == 1
+                and token_to_request is None
+                and valid_token_counts is None
+            ):
+                group_owners = self._cached_constant_tensor(
+                    ("single_token_owner", kv_cache_group_id),
+                    lambda: torch.zeros(1, dtype=torch.int32, device=self.device),
+                )
+                group_counts = self._cached_constant_tensor(
+                    ("single_token_count", kv_cache_group_id),
+                    lambda: torch.ones(1, dtype=torch.int32, device=self.device),
+                )
+            else:
+                group_owners = (
+                    token_to_request.to(device=self.device, dtype=torch.int32)
+                    if token_to_request is not None
+                    else torch.arange(total_num_scheduled_tokens, device=self.device)
+                    .mul(padded_num_reqs)
+                    .div(total_num_scheduled_tokens, rounding_mode="floor")
+                    .to(torch.int32)
+                )
+                group_counts = (
+                    valid_token_counts.to(device=self.device, dtype=torch.int32)
+                    if valid_token_counts is not None
+                    else torch.full(
+                        (padded_num_reqs,),
+                        max_query_len,
+                        dtype=torch.int32,
+                        device=self.device,
+                    )
+                )
+
             attn_metadata_i = {
                 "block_table_tensor": blk_table_tensor,
                 "slot_mapping": slot_mapping,
@@ -6046,27 +6154,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 "full_block_table_tensor": full_blk_table_tensor,
                 # Explicit ownership for packed, unequal-length request rows.
                 # Attention must never infer this from T // B.
-                "token_to_request": (
-                    token_to_request.to(device=self.device, dtype=torch.int32)
-                    if token_to_request is not None
-                    else torch.arange(total_num_scheduled_tokens, device=self.device)
-                    .mul(padded_num_reqs)
-                    .div(total_num_scheduled_tokens, rounding_mode="floor")
-                    .to(torch.int32)
-                ),
-                # Real tokens per request row. A value, never a shape, so the
-                # traced graph is identical to warmup's (which pads nothing and
-                # therefore passes a full row).
-                "num_valid_tokens": (
-                    valid_token_counts.to(device=self.device, dtype=torch.int32)
-                    if valid_token_counts is not None
-                    else torch.full(
-                        (padded_num_reqs,),
-                        max_query_len,
-                        dtype=torch.int32,
-                        device=self.device,
-                    )
-                ),
+                "token_to_request": group_owners,
+                "num_valid_tokens": group_counts,
             }
             if raw_blk_table_tensor is not None:
                 attn_metadata_i["raw_block_table_tensor"] = raw_blk_table_tensor
@@ -7292,8 +7381,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         """
         Execute model forward pass and store state for sampling.
 
-        For async execution, this returns None and stores state in execute_model_state.
-        For sync execution, this calls sample_tokens() internally and returns output.
+        Store state for the sampling RPC, or complete CPU sampling here when
+        the synchronous single-request preset is active.
 
         Args:
             scheduler_output: Output from vLLM scheduler
@@ -7789,6 +7878,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         )
 
         self.kv_connector_output = kv_connector_output
+        if (
+            self.single_request_decode
+            and not scheduler_output.has_structured_output_requests
+        ):
+            return self.sample_tokens(None)
         return None
 
     def sample_tokens(
@@ -10834,7 +10928,6 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 return sampler_output
 
             if not self.on_device_sampling:
-                logger.info("Using vLLM Sampler")
                 logits = self._logits_for_host_sampler(model_output_tensor)
                 sampler_output = self.sampler(
                     logits=logits,
@@ -10898,7 +10991,6 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # creates a new tensor with separate storage from the original
             # logits tensor. This means any in-place operations on bonus_logits
             # won't affect the original logits tensor.
-            logger.info("Using vLLM Sampler")
             bonus_logits = model_output_tensor[
                 spec_decode_metadata.bonus_logits_indices.cpu()
             ]
@@ -11647,6 +11739,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # Build KV caches per group
         kv_caches = {}
+        decode_state_pages = {}
+        direct_pages = getattr(self.neuron_config, "qwen_gdn_direct_pages", False)
+
         for group in kv_cache_config.kv_cache_groups:
             kv_cache_spec = group.kv_cache_spec
 
@@ -11710,6 +11805,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     # prefix-shareable or transferable the way a KV page is, so
                     # this exists for accounting rather than for a connector.
                     self._kv_cache_full_tensors[layer_name] = raw_tensor
+                    if direct_pages and all(dtype == torch.float32 for dtype in kv_cache_spec.dtypes):
+                        decode_state_pages[layer_name] = _shared_dtype_view(
+                            raw_tensor, torch.float32
+                        ).view(num_blocks, -1)
+
 
             # This is the case that all layers have the same kv_hidden_size.
             elif isinstance(kv_cache_spec, (FullAttentionSpec, SlidingWindowSpec)):
@@ -11830,6 +11930,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # This binds the cache tensors to the model
         self.model.bind_kv_cache(kv_caches)
+        if decode_state_pages and hasattr(self.model, "bind_decode_state_pages"):
+            self.model.bind_decode_state_pages(decode_state_pages)
+
 
         if self.speculative_config and self.speculative_config.use_eagle():
             assert isinstance(self.drafter, (EagleProposer, DFlashProposer))

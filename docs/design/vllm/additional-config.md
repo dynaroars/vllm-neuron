@@ -133,6 +133,47 @@ For applications with varying load:
 "num_seqs_buckets": [1, 2, 4, 8]  # Handle 1-8 concurrent requests
 ```
 
+### optimize_single_request_decode
+
+The Qwen3.8-27B FP8 TP4 benchmark launcher enables this boolean with
+`SINGLE_REQUEST=1`. The preset admits one active request and queues additional
+requests. It uses batch bucket `[1]`, prefill buckets `[1024, 4096]`, and the
+full 4,096-token decode graph.
+
+The option defaults to `false`. With synchronous scheduling, one active batch,
+CPU sampling, PP=1, and speculative decoding and structured outputs disabled,
+the worker samples in the same call as model execution. It enables recursive
+dictionary guards on supported PyTorch versions. After warmup, each worker
+binds its serving thread to a separate physical CPU core when its affinity
+mask contains enough cores for the TP group. For a single CPU vocabulary row,
+vLLM applies its usual logit processors and uses a vectorized greedy reduction.
+Each KV group also reuses the two device block tables required by the graph
+until its physical page IDs change. A one-token step uploads the active compact
+slot and reuses its constant token-owner and valid-count tensors.
+
+### Qwen projection weight layouts
+
+The boolean options `qwen_prepack_gdn` and `qwen_prepack_qkv` default to
+`false`. Set them in `additional_config.neuron_config` when compiling an
+experimental Qwen graph. Both use the original checkpoint and support
+independent request rows.
+
+- `qwen_prepack_gdn` transposes each rank's BF16 Gated DeltaNet QKV, Z and
+  output projection shards while loading them. Decode consumes the
+  contraction-by-output layout directly.
+- `qwen_prepack_qkv` stores the two chunks of a wide FP8 attention QKV
+  projection as separate contiguous weights with matching per-column scales.
+  At TP4 on Qwen3.8-27B these chunks have 1,792 output columns each.
+
+### Qwen Gated DeltaNet decode
+
+Set these options in `additional_config.neuron_config` when compiling a Qwen3.8-27B-FP8 TP4 decode graph.
+
+- `qwen_gdn_output_tile_size` defaults to `0`. A width of `128`, `256`, or `512` groups each divisible BF16 projection shard by its output columns during checkpoint loading. Decode uses a batched matrix multiplication over these groups. Prefill restores the original contraction layout. A positive width takes precedence over `qwen_prepack_gdn`.
+- `qwen_gdn_direct_pages` defaults to `false`. Enabling it writes each row’s updated FP32 convolution and recurrent state directly into its allocated page on single-token steps. Other cache geometries and prefill use the existing indexed writes.
+
+The benchmarked combination used `qwen_gdn_output_tile_size=512`, `qwen_gdn_direct_pages=true`, and `qwen_prepack_qkv=true` with `optimize_single_request_decode=true`.
+
 ### decode_context_length_buckets
 
 **Purpose:** Opt in to a second bucketing dimension on decode so the worker compiles smaller-shape NEFFs whose attention block-table is sized to a user-specified context-length bucket instead of `max_model_len`. Cuts decode attention HBM traffic when `max_model_len` is much larger than the typical effective KV (e.g. disaggregated inference with `max_model_len=131072` but effective KV under 16K).

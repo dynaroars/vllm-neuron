@@ -6,7 +6,11 @@ import pytest
 import torch
 from vllm.v1.worker.block_table import MultiGroupBlockTable
 
-from vllm_neuron.vllm.worker.neuron_model_runner import NeuronModelRunner
+from vllm_neuron.vllm.worker.neuron_model_runner import (
+    _BLOCK_TABLE_STAGE_DEPTH,
+    NeuronModelRunner,
+    _CompactKVBlockMapper,
+)
 
 
 def _metadata(table, slots, block_size=4):
@@ -102,3 +106,138 @@ def test_warmup_matches_serving_block_table_alignment(
         assert warmup[key].shape == serving[key].shape
         assert warmup[key].stride() == serving[key].stride()
     assert warmup["full_block_table_tensor"].tolist() == [[0, 1, 2, -1]]
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_block_table_upload_tracks_physical_pages(compact):
+    device = torch.device("cpu")
+    tables = MultiGroupBlockTable(
+        max_num_reqs=1,
+        max_num_batched_tokens=32,
+        pin_memory=False,
+        device=device,
+        block_sizes=[16],
+        kernel_block_sizes=[16],
+        max_num_blocks=[2],
+    )
+    runner = NeuronModelRunner.__new__(NeuronModelRunner)
+    runner.device = device
+    runner.input_batch = SimpleNamespace(block_table=tables, num_reqs=1)
+    runner.single_request_decode = True
+    runner._block_table_groups = {}
+    runner._kv_snapshot_enabled = True
+    mapper = _CompactKVBlockMapper(max_live_blocks=3, scheduler_num_blocks=16)
+    runner._compact_kv_block_mappers = [mapper] if compact else None
+    buffer = tables[0].block_table
+    buffer.cpu.zero_()
+    buffer.cpu[0, 0] = 7
+    tables[0].num_blocks_per_row[0] = 1
+    mapper.sync([7, 8])
+
+    runner._save_block_table_to_device()
+    first = buffer.gpu
+    original_page = 1 if compact else 7
+    assert first[0, 0].item() == original_page
+    assert (first[0, 1:] == -1).all()
+    runner._save_block_table_to_device()
+    assert buffer.gpu is first
+
+    if compact:
+        # Scheduler ID 7 is reused after another request acquires its old page.
+        mapper.sync([8])
+        with pytest.raises(ValueError, match="no page for live scheduler"):
+            runner._save_block_table_to_device()
+        mapper.sync([6, 7, 8])
+    else:
+        buffer.cpu[0, 0] = 3
+    runner._save_block_table_to_device()
+    assert buffer.gpu is not first
+    assert buffer.gpu[0, 0].item() == 3
+    assert first[0, 0].item() == original_page
+    assert runner._block_table_snapshot[0][0, 0].item() == (7 if compact else 3)
+
+    # A CPU-mode caller can still hold a table after the host ring wraps.
+    for i in range(_BLOCK_TABLE_STAGE_DEPTH):
+        buffer.cpu[0, 0] = 7 if i % 2 else 8
+        runner._save_block_table_to_device()
+    assert first[0, 0].item() == original_page
+
+
+def _single_request_metadata_runner(*layer_names):
+    device = torch.device("cpu")
+    tables = MultiGroupBlockTable(
+        max_num_reqs=1,
+        max_num_batched_tokens=32,
+        pin_memory=False,
+        device=device,
+        block_sizes=[16] * len(layer_names),
+        kernel_block_sizes=[16] * len(layer_names),
+        max_num_blocks=[2] * len(layer_names),
+    )
+    runner = NeuronModelRunner.__new__(NeuronModelRunner)
+    runner.device = device
+    runner.single_request_decode = True
+    runner.max_model_len = 16
+    runner._dcp_size = runner.cp_world_size = 1
+    runner._is_synthetic_model = runner.is_dflash_spec = False
+    runner._kv_snapshot_enabled = False
+    runner._compact_kv_block_mappers = None
+    runner.neuron_config = SimpleNamespace(
+        kv_segment_size_buckets=None, decode_context_length_buckets=None
+    )
+    runner.input_batch = SimpleNamespace(block_table=tables)
+    runner.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                kv_cache_spec=SimpleNamespace(block_size=16), layer_names=[name]
+            )
+            for name in layer_names
+        ]
+    )
+    return runner
+
+
+def test_compact_slot_upload_grows_after_single_token_decode():
+    runner = _single_request_metadata_runner("attn")
+    mapper = _CompactKVBlockMapper(max_live_blocks=2, scheduler_num_blocks=16)
+    runner._compact_kv_block_mappers = [mapper]
+    mapper.sync([7, 8])
+    slots = runner.input_batch.block_table[0].slot_mapping
+    slots.cpu.zero_()
+    slots.cpu[:3] = torch.tensor([7 * 16 + 2, 8 * 16 + 1, 12 * 16])
+    runner._save_slot_mapping_to_device(num_valid_tokens=1)
+    first = slots.gpu
+    assert first.tolist() == [18]
+    meta = runner._build_attention_metadata(1, 2, 2, 0)["attn"]
+    assert meta["slot_mapping"].tolist() == [18, 33]
+    assert first.tolist() == [18]
+    with pytest.raises(ValueError, match="no page for live scheduler"):
+        runner._save_slot_mapping_to_device(3)
+
+
+def test_steady_decode_metadata_preserves_per_group_values():
+    runner = _single_request_metadata_runner("attn", "gdn")
+    tables = runner.input_batch.block_table
+    for table in tables.block_tables:
+        table.block_table.cpu.fill_(1)
+    runner._save_block_table_to_device()
+    first = runner._build_attention_metadata(1, 1, 1, 0)
+    next_step = runner._build_attention_metadata(1, 1, 1, 0)
+    for key, value in (("token_to_request", 0), ("num_valid_tokens", 1)):
+        assert first["attn"][key].tolist() == [value]
+        assert first["attn"][key] is next_step["attn"][key]
+        assert first["attn"][key] is not first["gdn"][key]
+
+    explicit = runner._build_attention_metadata(
+        1, 1, 1, 0, valid_token_counts=torch.tensor([0], dtype=torch.int32)
+    )
+    assert explicit["attn"]["num_valid_tokens"].tolist() == [0]
+
+    full = first["attn"]["full_block_table_tensor"]
+    assert full.data_ptr() != first["attn"]["block_table_tensor"].data_ptr()
+    assert full.data_ptr() == next_step["attn"]["full_block_table_tensor"].data_ptr()
+    tables[0].block_table.cpu.fill_(2)
+    runner._save_block_table_to_device()
+    changed = runner._build_attention_metadata(1, 1, 1, 0)
+    assert torch.all(full == 1)
+    assert torch.all(changed["attn"]["full_block_table_tensor"] == 2)

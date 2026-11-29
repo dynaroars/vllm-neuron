@@ -205,6 +205,14 @@ class NeuronConfig:
     gpt_oss_tail_hops: tuple[int, ...] = (8, 16)
     # Decode SP: all-reduce -> reduce-scatter + all-gather on token shards; Qwen3-32B MXFP8, tokens % TP == 0 only.
     enable_decode_sequence_parallel: bool = False
+    # Optimize host scheduling and CPU sampling for one synchronous request.
+    optimize_single_request_decode: bool = False
+    # Load wide Qwen FP8 attention projections as independent rank-local chunks.
+    qwen_prepack_qkv: bool = False
+    # Store each rank's Gated DeltaNet projections in contraction-by-output order.
+    qwen_prepack_gdn: bool = False
+    qwen_gdn_output_tile_size: int = 0
+    qwen_gdn_direct_pages: bool = False
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "NeuronConfig":
@@ -282,6 +290,13 @@ class NeuronConfig:
             enable_structured_outputs=config_dict.get(
                 "enable_structured_outputs", False
             ),
+            optimize_single_request_decode=config_dict.get(
+                "optimize_single_request_decode", False
+            ),
+            qwen_prepack_gdn=config_dict.get("qwen_prepack_gdn", False),
+            qwen_gdn_output_tile_size=config_dict.get("qwen_gdn_output_tile_size", 0),
+            qwen_gdn_direct_pages=config_dict.get("qwen_gdn_direct_pages", False),
+            qwen_prepack_qkv=config_dict.get("qwen_prepack_qkv", False),
             fp8_packed_kv=config_dict.get("fp8_packed_kv", False),
             pipeline_layer_counts=config_dict.get("pipeline_layer_counts"),
             max_jump_forward_tokens=config_dict.get("max_jump_forward_tokens", 0),
@@ -323,6 +338,16 @@ class NeuronConfig:
                 "draft_mlp_dp_size must be a positive integer, "
                 f"got {self.draft_mlp_dp_size}"
             )
+        if not isinstance(self.qwen_gdn_direct_pages, bool):
+            raise TypeError("qwen_gdn_direct_pages must be a boolean")
+        if type(self.qwen_gdn_output_tile_size) is not int or self.qwen_gdn_output_tile_size not in (0, 128, 256, 512):
+            raise ValueError("qwen_gdn_output_tile_size must be 0, 128, 256 or 512")
+        if not isinstance(self.qwen_prepack_gdn, bool):
+            raise TypeError("qwen_prepack_gdn must be a boolean")
+        if not isinstance(self.qwen_prepack_qkv, bool):
+            raise TypeError("qwen_prepack_qkv must be a boolean")
+        if not isinstance(self.optimize_single_request_decode, bool):
+            raise TypeError("optimize_single_request_decode must be a boolean")
         if not isinstance(self.enable_structured_outputs, bool):
             raise ValueError(
                 "enable_structured_outputs must be a boolean, "

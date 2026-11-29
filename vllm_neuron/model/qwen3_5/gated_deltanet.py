@@ -41,7 +41,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm_neuron.utils.weight_loader import set_weight_loader
+from vllm_neuron.utils.weight_loader import (
+    SafetensorsWeightLoader,
+    get_weight_loader,
+    set_weight_loader,
+)
 
 from .attention import Qwen3_5RMSNormGated
 from .config import Qwen3_5TextConfig
@@ -339,6 +343,59 @@ def recurrent_gated_delta_rule(
 # ===========================================================================
 
 
+class _OutputTiledLinear(nn.Module):
+    """Group independent output columns while retaining the full BF16 contraction."""
+
+    def __init__(self, linear: nn.Linear, tile: int):
+        super().__init__()
+        loader = get_weight_loader(linear.weight)
+        self.rows = linear.out_features
+        self.columns = linear.in_features
+        self.groups = self.rows // tile
+
+        def pack(weight):
+            return weight.reshape(-1, tile, weight.shape[1]).transpose(1, 2).contiguous()
+
+        def load(slices, rank):
+            return pack(loader.load(slices, rank))
+
+        self.weight = nn.Parameter(pack(linear.weight.detach()), requires_grad=linear.weight.requires_grad)
+        set_weight_loader(self.weight, SafetensorsWeightLoader(transform=load))
+
+    def forward(self, hidden):
+        if hidden.shape[1] != 1:
+            weight = self.weight.transpose(1, 2).reshape(self.rows, self.columns).contiguous()
+            return F.linear(hidden, weight)
+        rows = hidden.reshape(-1, self.columns)
+        tiles = torch.bmm(rows.unsqueeze(0).expand(self.groups, -1, -1), self.weight)
+        return tiles.transpose(0, 1).reshape(*hidden.shape[:-1], self.rows)
+
+
+class _InputMajorLinear(nn.Module):
+    """A bias-free BF16 projection stored in contraction-by-output order."""
+
+    def __init__(self, linear: nn.Linear):
+        super().__init__()
+        weight = linear.weight
+        loader = get_weight_loader(weight)
+        self.weight = nn.Parameter(
+            weight.detach().T.contiguous(),
+            requires_grad=weight.requires_grad,
+        )
+
+        def load_transposed(slices, rank):
+            return loader.load(slices, rank).T.contiguous()
+
+        set_weight_loader(self.weight, SafetensorsWeightLoader(transform=load_transposed))
+
+    def forward(self, hidden_states):
+        if hidden_states.shape[1] > 1:
+            # Keep the release prefill contraction. The reversed layout is
+            # materialized only during prefill and never kept between steps.
+            return F.linear(hidden_states, self.weight.T.contiguous())
+        return torch.matmul(hidden_states, self.weight)
+
+
 class Qwen3_5GatedDeltaNet(nn.Module):
     """Gated DeltaNet token mixer (CPU oracle form).
 
@@ -442,9 +499,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
         self._install_weight_loaders()
+        tile = config.neuron_config.qwen_gdn_output_tile_size if config.neuron_config else 0
+        if tile:
+            for name in ("in_proj_qkv", "in_proj_z", "out_proj"):
+                linear = getattr(self, name)
+                if linear.out_features % tile == 0:
+                    setattr(self, name, _OutputTiledLinear(linear, tile))
+        elif config.neuron_config and config.neuron_config.qwen_prepack_gdn:
+            self.in_proj_qkv = _InputMajorLinear(self.in_proj_qkv)
+            self.in_proj_z = _InputMajorLinear(self.in_proj_z)
+            self.out_proj = _InputMajorLinear(self.out_proj)
 
         # Bound by Qwen3_5TextForCausalLM.bind_kv_cache. Both are indexed by
         # request, not by token: [num_requests, ...].
+        self.backing = None
         self.conv_state_cache = None
         self.recurrent_state_cache = None
 
@@ -772,12 +840,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             valid_len=valid_len,
         )
 
-        self.conv_state_cache.index_copy_(
-            0, index, new_conv_state.to(self.conv_state_cache.dtype)
-        )
-        self.recurrent_state_cache.index_copy_(
-            0, index, new_recurrent_state.to(self.recurrent_state_cache.dtype)
-        )
+        if is_decode and self.backing is not None and x.shape[1] == 1:
+            from .nki_decode_page_io import store_decode_state
+
+            store_decode_state(self.backing, index, new_conv_state, new_recurrent_state)
+        else:
+            self.conv_state_cache.index_copy_(
+                0, index, new_conv_state.to(self.conv_state_cache.dtype)
+            )
+            self.recurrent_state_cache.index_copy_(
+                0, index, new_recurrent_state.to(self.recurrent_state_cache.dtype)
+            )
 
         output = output.reshape(tokens, -1)
 

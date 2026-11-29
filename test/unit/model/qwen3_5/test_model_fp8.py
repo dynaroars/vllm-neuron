@@ -117,6 +117,67 @@ def test_the_qkv_projection_is_fp8_with_a_scale():
     assert scale.shape == (_PMAX, weight.shape[1])
 
 
+def test_prepacked_qkv_chunks_match_fused_weight_and_scale(monkeypatch):
+    from vllm_neuron.model.neuron_config import NeuronConfig
+    from vllm_neuron.model.qwen3_5 import model
+    from vllm_neuron.model.qwen3_5.weight_loaders import text_weight_mappings
+
+    monkeypatch.setattr(model, "_MAX_FUSED_QKV_WIDTH", 384)
+    cfg = _small_config(neuron_config=NeuronConfig(qwen_prepack_qkv=False))
+    policy = _policy(cfg)
+    with torch.device("meta"):
+        baseline = Qwen3_5AttentionFP8(cfg, policy, layer_idx=3)
+        cfg.neuron_config.qwen_prepack_qkv = True
+        candidate = Qwen3_5AttentionFP8(cfg, policy, layer_idx=3)
+    assert candidate.prepacked_qkv
+    keys = text_weight_mappings(cfg)
+    prefix = "model.layers.3.self_attn"
+    assert keys[f"{prefix}.qkv_proj_weight"] == keys[f"{prefix}.qkv_tail_weight"]
+    columns = (
+        cfg.num_attention_heads * 2, cfg.num_key_value_heads, cfg.num_key_value_heads
+    )
+    generator = torch.Generator().manual_seed(13)
+    slices = [
+        torch.randn(heads * cfg.head_dim, cfg.hidden_size, generator=generator).bfloat16()
+        for heads in columns
+    ]
+    for suffix in ("", "_scale"):
+        fused = getattr(baseline, "qkv_proj_weight" + suffix)
+        reference = get_weight_loader(fused).load(slices, 0)
+        parts = [
+            get_weight_loader(getattr(candidate, name + suffix)).load(slices, 0)
+            for name in ("qkv_proj_weight", "qkv_tail_weight")
+        ]
+        assert all(part.is_contiguous() for part in parts)
+        assert torch.equal(torch.cat(parts, dim=1).view(torch.uint8), reference.view(torch.uint8))
+
+
+def test_input_major_gdn_uses_original_shard_order():
+    from vllm_neuron.model.neuron_config import NeuronConfig
+    from vllm_neuron.model.qwen3_5.gated_deltanet import Qwen3_5GatedDeltaNet
+
+    cfg = _small_config(neuron_config=NeuronConfig())
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        baseline = Qwen3_5GatedDeltaNet(cfg, layer_idx=0)
+        cfg.neuron_config.qwen_prepack_gdn = True
+        torch.manual_seed(42)
+        candidate = Qwen3_5GatedDeltaNet(cfg, layer_idx=0)
+    generator = torch.Generator().manual_seed(42)
+    for name in ("in_proj_qkv", "in_proj_z", "out_proj"):
+        original = getattr(baseline, name)
+        packed = getattr(candidate, name)
+        assert torch.equal(packed.weight.T, original.weight)
+        checkpoint = torch.randn(original.weight.shape, generator=generator).bfloat16()
+        shard = get_weight_loader(original.weight).load([checkpoint], 0)
+        loaded = get_weight_loader(packed.weight).load([checkpoint], 0)
+        assert loaded.is_contiguous() and torch.equal(loaded.T, shard)
+        packed.weight = torch.nn.Parameter(loaded, requires_grad=False)
+        for tokens in (1, 5):
+            hidden = torch.randn(2, tokens, shard.shape[1], generator=generator).bfloat16()
+            assert torch.equal(packed(hidden), torch.nn.functional.linear(hidden, shard))
+
+
 def test_the_output_projection_stays_bf16():
     """The o-proj ROW kernel asserts D <= 128 of the 4D layout and N <= 17 of
     the 2D one; this model's head_dim is 256, so neither reading is reachable.

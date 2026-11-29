@@ -1,15 +1,12 @@
 #!/bin/bash
-# Serve Qwen3.8-27B FP8 on one trn2.3xlarge at TP=4, PP=1, sized for a
-# throughput benchmark rather than for the single-request acceptance run.
+# Serve Qwen3.8-27B FP8 on one trn2.3xlarge at TP=4, PP=1.
 #
 #   ./serve_27b_fp8_tp4_bench.sh [port]
+#   SINGLE_REQUEST=1 ./serve_27b_fp8_tp4_bench.sh [port]
 #
-# This differs from serve_27b_fp8_tp4.sh only in capacity: that script pins
-# max_num_seqs=1 and a 2048-token context because it exists to prove the
-# topology works. A throughput number measured at one concurrent request is
-# not a throughput number, so this one admits a batch of 8 and a 4096-token
-# context, which is what the concurrency sweep in benchmark_throughput.py
-# needs in order to keep the decode graph busy.
+# The default admits eight active sequences for the throughput sweep.
+# SINGLE_REQUEST admits one active sequence and queues additional requests.
+# It keeps the 4096-token context and uses 1024- and 4096-token prefill graphs.
 #
 # The load-bearing environment is identical and is explained at length in
 # serve_27b_fp8_tp4.sh: PATH carries neuronx-cc, NEURON_CC_FLAGS carries the
@@ -20,7 +17,7 @@ set -euo pipefail
 PORT=${1:-8300}
 MODEL=${MODEL:-/mnt/s3/fs2/weights/Qwen3.8-27B-FP8}
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VENV=/home/ubuntu/.venv-torch-neuronx-dev
+VENV=${VENV:-/home/ubuntu/.venv-torch-neuronx-dev}
 LOG=${LOG:-/mnt/s3/fs2/data/qwen38-tp4-pp1-bench/serve.log}
 
 export PATH="$VENV/bin:$PATH"
@@ -64,9 +61,31 @@ SEQS_BUCKETS=${SEQS_BUCKETS:-'[8]'}
 # small one when short prompts matter and there is headroom.
 TOKENS_BUCKETS=${TOKENS_BUCKETS:-'[4096]'}
 MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-4096}
+max_seqs=8
+optimize_single_request=false
+cli=(vllm)
+extra_args=()
+if [[ -n ${BIND_HOST:-} ]]; then
+  extra_args+=(--host "$BIND_HOST")
+fi
+case ${SINGLE_REQUEST:-0} in
+  0) ;;
+  1)
+    max_seqs=1
+    optimize_single_request=true
+    cli=(python -m vllm.entrypoints.cli.main)
+    SEQS_BUCKETS='[1]'
+    TOKENS_BUCKETS='[1024,4096]'
+    MAX_BATCHED_TOKENS=4096
+    extra_args+=(--optimization-level 1)
+    ;;
+  *) echo 'SINGLE_REQUEST must be 0 or 1' >&2; exit 2 ;;
+esac
+
 NEURON_CONFIG='{"neuron_config":{
   "quantization":"fp8",
   "on_device_sampling_config":null,
+  "optimize_single_request_decode":'$optimize_single_request',
   "num_batched_tokens_buckets":'"$TOKENS_BUCKETS"',
   "num_seqs_buckets":'"$SEQS_BUCKETS"'
 }}'
@@ -87,16 +106,17 @@ NEURON_CONFIG='{"neuron_config":{
 # weights are ~9 GiB of each core's 24, and 16 full-attention layers x 32768
 # tokens x 1 KiB/token is another ~0.5 GiB, so 0.5 covers both with ~12 GiB
 # left for the graphs.
-exec vllm serve "$MODEL" \
+exec "${cli[@]}" serve "$MODEL" \
   -tp 4 \
   --port "$PORT" \
   --max-model-len 4096 \
-  --max-num-seqs 8 \
+  --max-num-seqs "$max_seqs" \
   --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
   --block-size 32 \
   --num-gpu-blocks-override 72 \
   --gpu-memory-utilization 0.5 \
   --no-async-scheduling \
   --no-enable-prefix-caching \
+  "${extra_args[@]}" \
   --additional-config "$NEURON_CONFIG" \
   2>&1 | tee "$LOG"

@@ -9,6 +9,7 @@ for AWS Neuron/Trainium hardware integration through vLLM Neuron.
 import contextlib
 import logging
 import os
+import subprocess
 import sys
 import math
 import re
@@ -659,6 +660,28 @@ class NeuronWorker(WorkerBase):
             self.local_rank,
         )
         return efa
+
+    def _pin_single_request_thread(self) -> None:
+        """Give each TP worker a physical core within its current CPU mask."""
+        from vllm.utils.cpu_resource_utils import get_allowed_cpu_list
+
+        try:
+            cores: dict[tuple[int, int], list[int]] = {}
+            for cpu in sorted(get_allowed_cpu_list(), key=lambda cpu: cpu.id):
+                cores.setdefault((cpu.numa_node, cpu.physical_core), []).append(cpu.id)
+            tp_size = self.vllm_config.parallel_config.tensor_parallel_size
+            if len(cores) < tp_size or self.local_rank not in range(len(cores)):
+                return
+            cpus = list(cores.values())[self.local_rank]
+            # On Linux, pid 0 sets only the calling thread's affinity.
+            os.sched_setaffinity(0, cpus)
+            logger.info(
+                "Single-request worker %d bound to CPUs %s", self.local_rank, cpus
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning(
+                "Could not bind single-request worker %d: %s", self.local_rank, exc
+            )
 
     def _set_cpu_affinity(self) -> None:
         """
@@ -1828,6 +1851,8 @@ class NeuronWorker(WorkerBase):
         if getattr(self, "_manifest_writer", None) is not None and self.local_rank == 0:
             self._manifest_writer.emit_and_cleanup(vllm_config=self.vllm_config)
 
+        if self.model_runner.single_request_decode:
+            self._pin_single_request_thread()
         return CompilationTimes(
             language_model=time.perf_counter() - warmup_start, encoder=0.0
         )

@@ -323,6 +323,10 @@ def text_weight_mappings(config: Qwen3_5TextConfig) -> dict:
                 f"{ckpt}.self_attn.k_proj.weight",
                 f"{ckpt}.self_attn.v_proj.weight",
             ]
+            if config.neuron_config and config.neuron_config.qwen_prepack_qkv:
+                mappings[f"{param}.self_attn.qkv_tail_weight"] = mappings[
+                    f"{param}.self_attn.qkv_proj_weight"
+                ]
             mappings[f"{param}.self_attn.o_proj_weight"] = (
                 f"{ckpt}.self_attn.o_proj.weight"
             )
