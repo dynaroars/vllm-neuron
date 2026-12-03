@@ -870,14 +870,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # reserved null page). Compiling the page and the valid count as
         # constants removes the dynamic state DMA (24.0 vs 27.4 ms per step on
         # the 27B). The runner asserts the invariant (single_token_metadata.py).
-        if (is_decode and x.shape[:2] == (1, 1) and self.backing is not None
-                and self.backing.shape[0] == 2
-                and self.config.neuron_config.qwen_gdn_single_page_decode):
+        single_page = (is_decode and x.shape[:2] == (1, 1) and self.backing is not None
+                       and self.backing.shape[0] == 2
+                       and self.config.neuron_config.qwen_gdn_single_page_decode)
+        if single_page:
             index = torch.ones_like(index)
             valid_len = torch.ones_like(index)
 
-        conv_state = self.conv_state_cache[index]
-        recurrent_state = self.recurrent_state_cache[index]
+        # The single live page is page 1 by construction. Indexing the strided
+        # state views with a tensor makes the compiler gather whole padded page
+        # rows (~3.7 MB per state per layer at TP4) to extract 0.82 MB of state;
+        # a static slice reads only the state itself. The values are the same.
+        static_read = single_page and self.config.neuron_config.qwen_gdn_static_page_read
+        pages = slice(1, 2) if static_read else index
+        conv_state = self.conv_state_cache[pages]
+        recurrent_state = self.recurrent_state_cache[pages]
 
         cached = meta.get("cached_seq_len")
         if cached is not None:

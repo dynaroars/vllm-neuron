@@ -175,6 +175,9 @@ PERMITTED_BRANCH_SUBJECTS = (
     "%",
     "is_decode",
     "world_size",
+    # A Python bool of static facts (shapes, the bound page pool, config flags);
+    # never a tensor value.
+    "single_page",
 )
 
 

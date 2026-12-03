@@ -223,6 +223,9 @@ class NeuronConfig:
     # sequence on a two-page compact state pool; the runner asserts that
     # invariant on every specialized step.
     qwen_gdn_single_page_decode: bool = False
+    # With qwen_gdn_single_page_decode: read the live page's state through a
+    # static slice rather than a gather of whole padded page rows. Same values.
+    qwen_gdn_static_page_read: bool = False
     # Single-request path: after two real decode steps, call the warmed SDK
     # executor directly instead of the torch.compile frame (direct_decode.py).
     direct_decode_dispatch: bool = False
@@ -315,6 +318,7 @@ class NeuronConfig:
             qwen_gdn_direct_pages=config_dict.get("qwen_gdn_direct_pages", False),
             qwen_gdn_fp8_projections=config_dict.get("qwen_gdn_fp8_projections", False),
             qwen_gdn_single_page_decode=config_dict.get("qwen_gdn_single_page_decode", False),
+            qwen_gdn_static_page_read=config_dict.get("qwen_gdn_static_page_read", False),
             direct_decode_dispatch=config_dict.get("direct_decode_dispatch", False),
             decode_lookahead=config_dict.get("decode_lookahead", False),
             qwen_prepack_qkv=config_dict.get("qwen_prepack_qkv", False),
