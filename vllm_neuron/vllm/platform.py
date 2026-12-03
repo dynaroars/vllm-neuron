@@ -40,6 +40,33 @@ logger = logging.getLogger(__name__)
 # defaulting in update_block_size_for_backend and _validate_dcp_config.
 _UPSTREAM_DCP_INTERLEAVE_DEFAULT = 1
 
+try:
+    from vllm.exceptions import VLLMValidationError as _ClientError
+except ImportError:  # vLLM without the client-error hierarchy
+    _ClientError = ValueError
+
+
+class NeuronRequestRejected(_ClientError, ValueError):
+    """A request this server cannot serve, rejected before scheduling.
+
+    vLLM maps ``VLLMClientError`` subclasses to HTTP 400 with the message; any
+    other exception raised while adding a request (a plain ``ValueError``
+    included) becomes an ``EngineGenerateError`` -- HTTP 500 with an empty
+    message. It is also a ``ValueError`` for callers that catch that.
+    """
+
+
+PROMPT_LOGPROBS_UNSUPPORTED_MESSAGE = (
+    "prompt_logprobs is not supported on Neuron: the model runner does not "
+    "compute log probabilities for prompt tokens. Retry without prompt_logprobs "
+    "(and without echo together with logprobs)."
+)
+THINKING_BUDGET_UNSUPPORTED_MESSAGE = (
+    "thinking_token_budget is not supported on Neuron: the model runner does not "
+    "enforce it. Retry without thinking_token_budget, or bound the response "
+    "with max_tokens."
+)
+
 SO_DISABLED_MESSAGE = (
     "Structured outputs were requested, but this Neuron server was started "
     "with additional_config.neuron_config.enable_structured_outputs=false. "
@@ -966,7 +993,14 @@ class NeuronPlatform(Platform):
             not cls._enable_structured_outputs
             and getattr(params, "structured_outputs", None) is not None
         ):
-            raise ValueError(SO_DISABLED_MESSAGE)
+            raise NeuronRequestRejected(SO_DISABLED_MESSAGE)
+        # The runner never fills prompt logprobs (it always reports an empty
+        # prompt_logprobs_dict) and never passes a reasoning config to its
+        # InputBatch, so these would be answered without what was asked for.
+        if getattr(params, "prompt_logprobs", None) is not None:
+            raise NeuronRequestRejected(PROMPT_LOGPROBS_UNSUPPORTED_MESSAGE)
+        if getattr(params, "thinking_token_budget", None) is not None:
+            raise NeuronRequestRejected(THINKING_BUDGET_UNSUPPORTED_MESSAGE)
 
         if cls._deepseek_dense_csa_bound is not None:
             from vllm_neuron.model.deepseek_v4.dense_csa import check_admission
