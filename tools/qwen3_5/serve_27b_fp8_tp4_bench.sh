@@ -35,7 +35,9 @@ case ${BENCH_PRESET:-default} in
       # On-device sampling, the single-page GatedDeltaNet decode graph, direct
       # executor dispatch and the one-step decode lookahead (direct_decode.py):
       # the next decode step is queued on the device behind each step.
-      decode_layout+=',"qwen_gdn_single_page_decode":true,"direct_decode_dispatch":true,"decode_lookahead":true'
+      # Staged lookahead inputs: the next steps' small inputs are uploaded in one
+      # batch per KV block, so decode graphs run back to back (~26.0 -> ~24.1 ms/token).
+      decode_layout+=',"qwen_gdn_single_page_decode":true,"qwen_gdn_static_page_read":true,"direct_decode_dispatch":true,"decode_lookahead":true,"decode_lookahead_stage_steps":32'
       ODS_CONFIG=${ODS_CONFIG:-'{"max_top_k":256}'}
     fi
     if [[ $BENCH_PRESET != decode-29.65 ]]; then
