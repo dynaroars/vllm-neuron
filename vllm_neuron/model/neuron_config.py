@@ -232,6 +232,10 @@ class NeuronConfig:
     # Single-request path with on-device sampling: allow the fast path with ODS
     # and keep the next decode step queued on the device (decode_lookahead.py).
     decode_lookahead: bool = False
+    # With decode_lookahead: upload the per-step inputs for up to this many future
+    # steps (until the next KV-block boundary) in one batch, so consecutive decode
+    # graphs are launched with no copy or event wait between them. 0 or 1: per step.
+    decode_lookahead_stage_steps: int = 0
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "NeuronConfig":
@@ -321,6 +325,7 @@ class NeuronConfig:
             qwen_gdn_static_page_read=config_dict.get("qwen_gdn_static_page_read", False),
             direct_decode_dispatch=config_dict.get("direct_decode_dispatch", False),
             decode_lookahead=config_dict.get("decode_lookahead", False),
+            decode_lookahead_stage_steps=int(config_dict.get("decode_lookahead_stage_steps", 0)),
             qwen_prepack_qkv=config_dict.get("qwen_prepack_qkv", False),
             fp8_packed_kv=config_dict.get("fp8_packed_kv", False),
             pipeline_layer_counts=config_dict.get("pipeline_layer_counts"),

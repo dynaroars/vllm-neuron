@@ -513,6 +513,13 @@ def _lookahead_methods():
         ):
             self.stats["skipped"] += 1
             return None
+        stage_steps = int(getattr(getattr(runner, "neuron_config", None), "decode_lookahead_stage_steps", 0) or 0)
+        if stage_steps > 1:
+            for index, kind, g in self.lookahead:
+                if kind == "slot" and nxt % batch.block_table.block_tables[g].block_size == 0:
+                    self.stats["skipped"] += 1
+                    return None  # the next position starts a new block
+            return self._queue_staged(args, sampled, request, position, stage_steps)
         next_args = list(args)
         slots = {}
         sources = []
@@ -555,6 +562,85 @@ def _lookahead_methods():
         pending.sources = sources
         return pending
 
+    def queue_staged(self, args, sampled, request, position, steps):
+        """Queue the next step from inputs uploaded ahead for a run of future steps.
+
+        Each step's own uploads end in an event the next graph must wait on, and those
+        copies only run after the current graph finishes, so the runtime cannot take the
+        next graph until the copies complete and TorchNeuron notices (most of the gap
+        between decode graphs). Here the per-step inputs for every position up to the
+        next KV-block boundary (at most ``steps``) are uploaded in one batch, waited on
+        once, and the following graphs are launched with no copy or wait between them.
+        The values are the ones the per-step path would upload.
+        """
+        nxt = position + 1
+        stage = self._stage
+        wait = None
+        if stage is None or stage["request"] != request or nxt not in stage["inputs"]:
+            stage = self._build_stage(args, request, position, steps)
+            wait = stage["uploaded"]
+        inputs = stage["inputs"][nxt]
+        next_args = list(args)
+        for index, kind, _g in self.lookahead:
+            if kind == "token":
+                current = args[index]
+                token = sampled.reshape(current.shape)
+                next_args[index] = token if token.dtype == current.dtype else token.to(current.dtype)
+            elif index in inputs:
+                next_args[index] = inputs[index]
+        if wait is not None:
+            torch.neuron.current_stream().wait_event(wait)
+        outputs = self.executor(*next_args)
+        self.stats["launched"] += 1
+        if wait is not None:
+            self.stats["staged_batches"] = self.stats.get("staged_batches", 0) + 1
+        pending = _Pending(request, nxt, stage["slots"][nxt], outputs, next_args)
+        pending.sources = stage["sources"]
+        return pending
+
+    def build_stage(self, args, request, position, steps):
+        runner = self.runner
+        batch = runner.input_batch
+        nxt = position + 1
+        end = nxt + steps
+        limit = getattr(runner, "max_model_len", None)
+        if limit:
+            end = min(end, limit)
+        base = {}
+        for _index, kind, g in self.lookahead:
+            if kind == "slot":
+                block = batch.block_table.block_tables[g]
+                end = min(end, (nxt // block.block_size + 1) * block.block_size)
+                base[g] = int(block.slot_mapping.np[0])
+        delta = _mrope_delta(runner, request)
+        inputs = {p: {} for p in range(nxt, end)}
+        slots = {p: {} for p in range(nxt, end)}
+        sources = []
+        side = self._side_stream()
+        with torch.neuron.stream(side):
+            for p in range(nxt, end):
+                for index, kind, g in self.lookahead:
+                    if kind in ("position", "cached"):
+                        value = p
+                    elif kind == "rotary":
+                        value = p + delta
+                    elif kind == "slot":
+                        value = _physical_slot(runner, g, base[g] + (p - position))
+                        slots[p][g] = value
+                    else:
+                        continue
+                    like = args[index]
+                    host = torch.full(like.shape, value, dtype=like.dtype)
+                    sources.append(host)
+                    inputs[p][index] = host.to(like.device, non_blocking=True)
+            uploaded = torch.neuron.Event()
+            uploaded.record()
+        # Host sources stay referenced by the stage (and by each pending step) until the
+        # stage is replaced; every graph that reads them waited for these copies first.
+        self._stage = {"request": request, "inputs": inputs, "slots": slots, "sources": sources,
+                       "uploaded": uploaded}
+        return self._stage
+
     def side_stream(self):
         side = getattr(self, "_side", None)
         if side is None:
@@ -567,6 +653,9 @@ def _lookahead_methods():
     DirectDecodeDispatch.expects_hit = expects_hit
     DirectDecodeDispatch._step_with_lookahead = step
     DirectDecodeDispatch._queue_next = queue_next
+    DirectDecodeDispatch._queue_staged = queue_staged
+    DirectDecodeDispatch._build_stage = build_stage
+    DirectDecodeDispatch._stage = None
 
 
 _lookahead_methods()
