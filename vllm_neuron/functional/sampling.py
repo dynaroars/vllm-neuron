@@ -288,8 +288,11 @@ def _top_p_filter(probs: Tensor, p: Tensor) -> Tensor:
     triu = torch.triu(probs.new_ones((vocab_size, vocab_size)))
     cumsum_sorted = sorted_probs @ triu
 
-    # Mask where cumsum exceeds per-row p threshold
-    sorted_mask = cumsum_sorted > p
+    # vLLM's rule: keep the smallest prefix whose mass reaches p, *including* the
+    # token that crosses p. Drop a token only when the tokens strictly above it
+    # already hold p. (Masking on cumsum_sorted > p dropped the crossing token,
+    # which made two-way forks such as 0.53/0.47 at p=0.95 deterministic.)
+    sorted_mask = (cumsum_sorted - sorted_probs) >= p
     sorted_mask[..., 0] = False  # Always keep at least one token
     sorted_probs = sorted_probs.masked_fill(sorted_mask, 0.0)
 
