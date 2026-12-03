@@ -1,0 +1,15 @@
+# On top of nkilib-0.7.0-qwen-decode-mlp.patch (the developer's decode MLP pipeline):
+# down-projection H tiles of 1280 columns for the Qwen3.8-27B TP4 decode MLP (T=1, I=4352, row FP8).
+# Two equal tiles per 2560-column shard: 150.6 -> 141.0 us per MLP in isolation, ~0.15 ms/token in the
+# full model. Bit-identical: each output still accumulates its 34 I-tiles in the same order.
+--- a/nkilib/core/mlp/mlp_tkg/mlp_tkg_constants.py	2026-11-29 07:27:15.121349171 +0000
++++ b/nkilib/core/mlp/mlp_tkg/mlp_tkg_constants.py	2026-12-03 17:16:26.527428775 +0000
+@@ -377,7 +377,7 @@
+             down_HTile = dims.H1_shard * dims.H0
+ 
+         if dims.T == 1 and dims.I == 4352 and params.quant_params.is_quant_row():
+-            down_HTile = min(down_HTile, 1024)
++            down_HTile = min(down_HTile, 1280)
+         if sbm.is_auto_alloc():
+             return MLPTKGConstantsDownTileCounts(
+                 HTile=down_HTile,
