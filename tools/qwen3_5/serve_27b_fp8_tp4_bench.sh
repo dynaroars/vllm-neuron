@@ -6,6 +6,7 @@
 #
 #   BENCH_PRESET=decode-29.65 ./serve_27b_fp8_tp4_bench.sh [port]
 #   QWEN_DECODE_NKILIB_ROOT=/path/to/overlay BENCH_PRESET=decode-mlp-bindings ./serve_27b_fp8_tp4_bench.sh [port]
+#   QWEN_DECODE_NKILIB_ROOT=/path/to/overlay BENCH_PRESET=decode-lookahead ./serve_27b_fp8_tp4_bench.sh [port]
 #
 # The default admits eight active sequences for the throughput sweep.
 # SINGLE_REQUEST admits one active sequence and queues additional requests.
@@ -21,14 +22,21 @@ single_request=${SINGLE_REQUEST:-0}
 decode_layout=''
 case ${BENCH_PRESET:-default} in
   default) ;;
-  decode-29.65|decode-mlp-bindings|decode-prepared-metadata)
+  decode-29.65|decode-mlp-bindings|decode-prepared-metadata|decode-lookahead)
     single_request=1
     decode_layout=',"qwen_gdn_output_tile_size":512,"qwen_gdn_direct_pages":true,"qwen_prepack_qkv":true'
     MODEL=${MODEL:-/mnt/s3/fs1/weights/Qwen3.8-27B-FP8}
     VENV=${VENV:-/opt/aws_neuronx_venv_torch_neuronx_2_14_0}
     LOG=${LOG:-./qwen-${BENCH_PRESET}.log}
-    if [[ $BENCH_PRESET == decode-prepared-metadata ]]; then
+    if [[ $BENCH_PRESET == decode-prepared-metadata || $BENCH_PRESET == decode-lookahead ]]; then
       decode_layout+=',"reuse_single_token_metadata":true'
+    fi
+    if [[ $BENCH_PRESET == decode-lookahead ]]; then
+      # On-device sampling, the single-page GatedDeltaNet decode graph, direct
+      # executor dispatch and the one-step decode lookahead (direct_decode.py):
+      # the next decode step is queued on the device behind each step.
+      decode_layout+=',"qwen_gdn_single_page_decode":true,"direct_decode_dispatch":true,"decode_lookahead":true'
+      ODS_CONFIG=${ODS_CONFIG:-'{"max_top_k":256}'}
     fi
     if [[ $BENCH_PRESET != decode-29.65 ]]; then
       : "${QWEN_DECODE_NKILIB_ROOT:?Set QWEN_DECODE_NKILIB_ROOT to the directory containing the patched nkilib package}"
@@ -53,7 +61,7 @@ LOG=${LOG:-/mnt/s3/fs2/data/qwen38-tp4-pp1-bench/serve.log}
 
 export PATH="$VENV/bin:$PATH"
 export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
-if [[ ${BENCH_PRESET:-} == decode-mlp-bindings || ${BENCH_PRESET:-} == decode-prepared-metadata ]]; then
+if [[ ${BENCH_PRESET:-} == decode-mlp-bindings || ${BENCH_PRESET:-} == decode-prepared-metadata || ${BENCH_PRESET:-} == decode-lookahead ]]; then
   if ! python -c 'from torch_neuronx.neuron_dynamo_backend.executor import MIN_BULK_WEIGHT_COUNT'; then
     echo "The $BENCH_PRESET preset requires the pinned TorchNeuron bulk weight-binding patch." >&2
     exit 2
@@ -105,6 +113,11 @@ extra_args=()
 if [[ -n ${BIND_HOST:-} ]]; then
   extra_args+=(--host "$BIND_HOST")
 fi
+# EXTRA_SERVE_ARGS: further vLLM serve flags, e.g. "--max-logprobs 0".
+if [[ -n ${EXTRA_SERVE_ARGS:-} ]]; then
+  read -r -a extra_serve <<< "$EXTRA_SERVE_ARGS"
+  extra_args+=("${extra_serve[@]}")
+fi
 case $single_request in
   0) ;;
   1)
@@ -112,19 +125,26 @@ case $single_request in
     optimize_single_request=true
     cli=(python -m vllm.entrypoints.cli.main)
     SEQS_BUCKETS='[1]'
-    TOKENS_BUCKETS='[1024,4096]'
-    MAX_BATCHED_TOKENS=4096
+    TOKENS_BUCKETS=${PREFILL_BUCKETS:-'[1024,4096]'}
+    MAX_BATCHED_TOKENS=${PREFILL_MAX_TOKENS:-4096}
     extra_args+=(--optimization-level 1)
     ;;
   *) echo 'SINGLE_REQUEST must be 0 or 1' >&2; exit 2 ;;
 esac
 
+# ASYNC=1 overlaps host scheduling/output processing with device execution.
+# The runner requires on-device sampling for it (set ODS_CONFIG).
+sched_flag=--no-async-scheduling
+if [[ ${ASYNC:-0} == 1 ]]; then
+  sched_flag=--async-scheduling
+fi
+
 NEURON_CONFIG='{"neuron_config":{
   "quantization":"fp8",
-  "on_device_sampling_config":null,
+  "on_device_sampling_config":'"${ODS_CONFIG:-null}"',
   "optimize_single_request_decode":'$optimize_single_request',
   "num_batched_tokens_buckets":'"$TOKENS_BUCKETS"',
-  "num_seqs_buckets":'"${SEQS_BUCKETS}${decode_layout}"'
+  "num_seqs_buckets":'"${SEQS_BUCKETS}${decode_layout}${EXTRA_NEURON_CONFIG:-}"'
 }}'
 
 # 72 blocks. Do NOT compute this as max_num_seqs x max_model_len / block_size:
@@ -152,7 +172,7 @@ exec "${cli[@]}" serve "$MODEL" \
   --block-size 32 \
   --num-gpu-blocks-override 72 \
   --gpu-memory-utilization 0.5 \
-  --no-async-scheduling \
+  "$sched_flag" \
   --no-enable-prefix-caching \
   "${extra_args[@]}" \
   --additional-config "$NEURON_CONFIG" \

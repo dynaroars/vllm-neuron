@@ -214,6 +214,21 @@ class NeuronConfig:
     qwen_prepack_gdn: bool = False
     qwen_gdn_output_tile_size: int = 0
     qwen_gdn_direct_pages: bool = False
+    # Hold the tiled Gated DeltaNet projections as per-output-channel FP8 (ROW)
+    # instead of BF16, halving their decode HBM traffic. Requires
+    # qwen_gdn_output_tile_size and an FP8 checkpoint or quantization.
+    qwen_gdn_fp8_projections: bool = False
+    # Compile single-token decode with the request's GatedDeltaNet state on
+    # private page 1 and a valid length of one. Only correct for one active
+    # sequence on a two-page compact state pool; the runner asserts that
+    # invariant on every specialized step.
+    qwen_gdn_single_page_decode: bool = False
+    # Single-request path: after two real decode steps, call the warmed SDK
+    # executor directly instead of the torch.compile frame (direct_decode.py).
+    direct_decode_dispatch: bool = False
+    # Single-request path with on-device sampling: allow the fast path with ODS
+    # and keep the next decode step queued on the device (decode_lookahead.py).
+    decode_lookahead: bool = False
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "NeuronConfig":
@@ -298,6 +313,10 @@ class NeuronConfig:
             qwen_gdn_output_tile_size=config_dict.get("qwen_gdn_output_tile_size", 0),
             reuse_single_token_metadata=config_dict.get("reuse_single_token_metadata", False),
             qwen_gdn_direct_pages=config_dict.get("qwen_gdn_direct_pages", False),
+            qwen_gdn_fp8_projections=config_dict.get("qwen_gdn_fp8_projections", False),
+            qwen_gdn_single_page_decode=config_dict.get("qwen_gdn_single_page_decode", False),
+            direct_decode_dispatch=config_dict.get("direct_decode_dispatch", False),
+            decode_lookahead=config_dict.get("decode_lookahead", False),
             qwen_prepack_qkv=config_dict.get("qwen_prepack_qkv", False),
             fp8_packed_kv=config_dict.get("fp8_packed_kv", False),
             pipeline_layer_counts=config_dict.get("pipeline_layer_counts"),

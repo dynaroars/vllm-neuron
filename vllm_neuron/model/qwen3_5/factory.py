@@ -29,6 +29,10 @@ logger = logging.getLogger(__name__)
 class Qwen3_5ForCausalLM(nn.Module):
     """Select the text decoder for bare and multimodal-wrapped Qwen checkpoints."""
 
+    #: forward() hands every kwarg to the text decoder, which assembles decode
+    #: input_ids from the async-reorder arguments (model.py).
+    supports_async_reorder = True
+
     def __init__(
         self,
         hf_config: PretrainedConfig,

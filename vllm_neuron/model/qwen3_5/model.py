@@ -865,6 +865,10 @@ class Qwen3_5TextForCausalLM(nn.Module):
     allocator pool in the compiled signature.
     """
 
+    #: The forward assembles decode input_ids from the async-reorder arguments,
+    #: so async scheduling keeps the previous step's sampled tokens on device.
+    supports_async_reorder = True
+
     requires_independent_kv_cache_tensors = True
     requires_compact_kv_cache_tensors = True
 
@@ -974,6 +978,30 @@ class Qwen3_5TextForCausalLM(nn.Module):
         **kwargs,
     ):
         positions = positions.to(torch.int32)
+
+        # Assemble the decode input_ids on the device.
+        #
+        # The runner gives the device future of the previous step, plus a permutation and a
+        # mask that it builds on the host from the request ids. A request that continues takes
+        # the reordered future. A new request, a resumed request, a row that still prefills,
+        # and a padded slot take the host input_ids. The host therefore does not read the
+        # sampled tokens of the previous step back.
+        #
+        # The arguments are absent on a step that does not use the reorder, and this block is
+        # then a no-op. Remove all three arguments in every case, so a later consumer of
+        # ``**kwargs`` never sees a partial set.
+        #
+        # Keep this block identical in every model that declares supports_async_reorder.
+        # test_async_reorder.py compares them and fails on a divergence.
+        async_reorder_perm = kwargs.pop("async_reorder_perm", None)
+        async_reorder_future = kwargs.pop("async_reorder_future", None)
+        async_reorder_mask = kwargs.pop("async_reorder_mask", None)
+        if async_reorder_perm is not None:
+            input_ids = torch.where(
+                async_reorder_mask,
+                input_ids,
+                torch.index_select(async_reorder_future, 0, async_reorder_perm),
+            )
 
         hidden_states, _ = self.model(
             input_ids,

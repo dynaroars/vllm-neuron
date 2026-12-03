@@ -371,6 +371,63 @@ class _OutputTiledLinear(nn.Module):
         return tiles.transpose(0, 1).reshape(*hidden.shape[:-1], self.rows)
 
 
+class _OutputTiledLinearFP8(nn.Module):
+    """:class:`_OutputTiledLinear` with per-output-channel (ROW) FP8 weights.
+
+    The BF16 tiled projection streams two bytes per weight on every decode
+    step, and the three tiled GatedDeltaNet projections are 2.77 GB per rank
+    and token on the 27B -- 30% of the step's HBM reads. Holding them as FP8
+    with one fp32 scale per output channel halves that traffic; the scale
+    factors out of the contraction exactly, so it is applied to the bmm
+    output. The weights are requantized from the shard this rank owns, after
+    the model's own loader has sharded it, exactly as the FP8 MLP does
+    (``weight_loaders_fp8``).
+    """
+
+    def __init__(self, linear: nn.Linear, tile: int):
+        super().__init__()
+        from .weight_loaders_fp8 import FP8_DTYPE, quantize_row_fp8, row_scale
+
+        loader = get_weight_loader(linear.weight)
+        self.rows = linear.out_features
+        self.columns = linear.in_features
+        self.groups = self.rows // tile
+        groups = self.groups
+
+        def pack(weight):
+            return weight.reshape(-1, tile, weight.shape[1]).transpose(1, 2).contiguous()
+
+        def load_weight(slices, rank):
+            weight = loader.load(slices, rank)  # [out, in], this rank's shard
+            return pack(quantize_row_fp8(weight.T)[0].T)
+
+        def load_scale(slices, rank):
+            weight = loader.load(slices, rank)
+            return row_scale(weight.T).reshape(groups, 1, tile).float()
+
+        self.weight = nn.Parameter(
+            torch.empty(groups, self.columns, tile, dtype=FP8_DTYPE), requires_grad=False
+        )
+        set_weight_loader(self.weight, SafetensorsWeightLoader(transform=load_weight))
+        # Named <weight>_scale so Qwen3_5ForCausalLM._fp8_scale_mappings points
+        # it at the same checkpoint key as the weight.
+        self.weight_scale = nn.Parameter(
+            torch.empty(groups, 1, tile, dtype=torch.float32), requires_grad=False
+        )
+        set_weight_loader(self.weight_scale, SafetensorsWeightLoader(transform=load_scale))
+
+    def forward(self, hidden):
+        weight = self.weight.to(hidden.dtype)
+        if hidden.shape[1] != 1:
+            weight = weight.transpose(1, 2).reshape(self.rows, self.columns)
+            scale = self.weight_scale.reshape(self.rows)
+            return (F.linear(hidden, weight).float() * scale).to(hidden.dtype)
+        rows = hidden.reshape(-1, self.columns)
+        tiles = torch.bmm(rows.unsqueeze(0).expand(self.groups, -1, -1), weight)
+        tiles = (tiles.float() * self.weight_scale).to(hidden.dtype)
+        return tiles.transpose(0, 1).reshape(*hidden.shape[:-1], self.rows)
+
+
 class _InputMajorLinear(nn.Module):
     """A bias-free BF16 projection stored in contraction-by-output order."""
 
@@ -504,7 +561,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             for name in ("in_proj_qkv", "in_proj_z", "out_proj"):
                 linear = getattr(self, name)
                 if linear.out_features % tile == 0:
-                    setattr(self, name, _OutputTiledLinear(linear, tile))
+                    tiled = (
+                        _OutputTiledLinearFP8
+                        if config.neuron_config.qwen_gdn_fp8_projections
+                        else _OutputTiledLinear
+                    )
+                    setattr(self, name, tiled(linear, tile))
         elif config.neuron_config and config.neuron_config.qwen_prepack_gdn:
             self.in_proj_qkv = _InputMajorLinear(self.in_proj_qkv)
             self.in_proj_z = _InputMajorLinear(self.in_proj_z)
@@ -804,6 +866,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
         x = hidden_states.view(batch, tokens // batch, -1)
         valid_len = self.valid_len(meta, x.shape[1])
+        # Single-sequence decode keeps its state on compact page 1 (page 0 is the
+        # reserved null page). Compiling the page and the valid count as
+        # constants removes the dynamic state DMA (24.0 vs 27.4 ms per step on
+        # the 27B). The runner asserts the invariant (single_token_metadata.py).
+        if (is_decode and x.shape[:2] == (1, 1) and self.backing is not None
+                and self.backing.shape[0] == 2
+                and self.config.neuron_config.qwen_gdn_single_page_decode):
+            index = torch.ones_like(index)
+            valid_len = torch.ones_like(index)
 
         conv_state = self.conv_state_cache[index]
         recurrent_state = self.recurrent_state_cache[index]

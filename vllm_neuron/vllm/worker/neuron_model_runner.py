@@ -133,6 +133,31 @@ NULL_BLOCK_ID = 0
 PAD_SLOT_ID = -1
 
 
+_FORWARD_TIMING = os.environ.get("VLLM_NEURON_LOOKAHEAD_TIMING") == "1"
+_FORWARD_SAMPLES: dict = {}
+
+
+def _forward_timer():
+    """Diagnostic (VLLM_NEURON_LOOKAHEAD_TIMING=1): split _execute_model_forward wall time."""
+    if not _FORWARD_TIMING:
+        return lambda name: None
+    import time
+
+    last = [time.perf_counter()]
+
+    def mark(name):
+        now = time.perf_counter()
+        _FORWARD_SAMPLES.setdefault(name, []).append(now - last[0])
+        last[0] = now
+        if name == "return" and len(_FORWARD_SAMPLES[name]) % 512 == 0:
+            import statistics
+
+            logger.info("Forward split (median ms over 512): %s", {
+                k: round(1000 * statistics.median(v[-512:]), 3) for k, v in _FORWARD_SAMPLES.items()
+            })
+    return mark
+
+
 def _single_request_greedy_sample(logits: torch.Tensor) -> torch.Tensor:
     """Reduce a single CPU vocabulary row after vLLM applies its logit processors."""
     if (
@@ -146,6 +171,70 @@ def _single_request_greedy_sample(logits: torch.Tensor) -> torch.Tensor:
         # choose the first maximum, including the first NaN when present.
         return torch.from_numpy(logits.numpy(force=True).argmax(axis=-1))
     return Sampler.greedy_sample(logits)
+
+
+#: Largest per-request top-k the host shortcut below serves. Beyond it the
+#: shortcut stops paying for itself and vLLM's full-vocabulary path runs.
+_HOST_TOPK_SHORTCUT_MAX_K = 1024
+
+
+def _host_top_k_top_p_sample(
+    logits: torch.Tensor,
+    generators: dict[int, torch.Generator],
+    k: torch.Tensor,
+    p: torch.Tensor | None,
+    use_fp64_gumbel: bool,
+) -> torch.Tensor | None:
+    """vLLM's top-k -> top-p -> exponential-race sample over the top-k survivors.
+
+    ``apply_top_k_top_p_pytorch`` sorts the whole vocabulary whenever a top-p
+    is set, then softmaxes and draws exponential noise over all of it: about
+    20 ms per row on a 248k vocabulary, which dominated the 27B's sampled
+    decode step. When every row has a top-k, only logits at or above the k-th
+    largest value can survive, so this keeps exactly those and applies the
+    same rules to them:
+
+    * top-k keeps every logit not below the k-th largest, ties included --
+      vLLM's ``logits_sort < threshold`` mask. The model's logits are bf16, so
+      ties at the threshold are common; they are all kept, as vLLM keeps them;
+    * top-p runs on the survivors in ascending order with vLLM's
+      ``cumsum <= 1 - p`` rule (masked logits contribute exact zeros there);
+    * the sample is vLLM's own exponential race over the survivors, with the
+      row's generator when the request is seeded.
+
+    The distribution is vLLM's. Seeded requests stay deterministic, but draw
+    a different noise stream than the full-vocabulary path. Returns None
+    (caller runs the full path) when the shortcut does not apply.
+    """
+    if logits.device.type != "cpu" or logits.ndim != 2:
+        return None
+    vocab = logits.shape[-1]
+    k = k.to(torch.long)
+    max_k = int(k.max())
+    if max_k <= 0 or max_k > _HOST_TOPK_SHORTCUT_MAX_K or max_k >= vocab or int(k.min()) <= 0:
+        return None
+    from vllm.v1.sample.ops.topk_topp_sampler import random_sample
+
+    top_values = logits.topk(max_k, dim=-1).values  # descending
+    thresholds = top_values.gather(1, (k - 1).unsqueeze(1))
+    sampled = torch.empty(logits.shape[0], dtype=torch.long)
+    for row in range(logits.shape[0]):
+        index = torch.nonzero(logits[row] >= thresholds[row], as_tuple=True)[0]
+        if index.numel() > 2 * _HOST_TOPK_SHORTCUT_MAX_K:
+            return None
+        values = logits[row, index]
+        order = torch.argsort(values)  # ascending, as vLLM sorts
+        index, values = index[order], values[order]
+        if p is not None:
+            cumulative = values.softmax(dim=-1).cumsum(dim=-1)
+            drop = cumulative <= 1 - p[row].to(cumulative.dtype)
+            drop[-1] = False
+            values = values.masked_fill(drop, float("-inf"))
+        probs = values.softmax(dim=-1, dtype=torch.float32).unsqueeze(0)
+        row_generators = {0: generators[row]} if row in generators else {}
+        choice = random_sample(probs, row_generators, use_fp64_gumbel)
+        sampled[row] = index[int(choice[0])]
+    return sampled
 
 
 def _pin_sampler_to_host(sampler: Sampler) -> Sampler:
@@ -171,6 +260,15 @@ def _pin_sampler_to_host(sampler: Sampler) -> Sampler:
     topk_topp = sampler.topk_topp_sampler
 
     def forward_host(logits, generators, k, p):
+        if k is not None and topk_topp.logprobs_mode not in (
+            "processed_logits",
+            "processed_logprobs",
+        ):
+            sampled = _host_top_k_top_p_sample(
+                logits, generators, k, p, topk_topp.use_fp64_gumbel
+            )
+            if sampled is not None:
+                return sampled, None
         logits = apply_top_k_top_p_pytorch(logits, k, p, allow_cpu_sync=True)
         logits_to_return = None
         if topk_topp.logprobs_mode == "processed_logits":
@@ -1778,6 +1876,23 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             from .single_token_metadata import SingleTokenMetadata
 
             self._build_attention_metadata = SingleTokenMetadata(self, self._build_attention_metadata)
+        self._direct_decode = None
+        if self.single_request_decode and self.neuron_config.direct_decode_dispatch:
+            from .direct_decode import DirectDecodeDispatch
+
+            self._direct_decode = DirectDecodeDispatch(
+                self,
+                lookahead=self.neuron_config.decode_lookahead and self.on_device_sampling,
+            )
+        if self.neuron_config.qwen_gdn_single_page_decode:
+            # The decode graph hard-codes the request's GatedDeltaNet state page.
+            # Refuse configurations that could put the request anywhere else, and
+            # check the mapping on every one-token step, on every decode path.
+            if self.max_num_reqs != 1:
+                raise ValueError("qwen_gdn_single_page_decode requires --max-num-seqs 1")
+            from .single_token_metadata import SinglePageDecodeGuard
+
+            self._build_attention_metadata = SinglePageDecodeGuard(self, self._build_attention_metadata)
 
         if self.single_request_decode:
             from torch._dynamo import config as dynamo_config
@@ -1804,6 +1919,27 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self.device,
         )
 
+    def _single_request_sampling_params(self) -> torch.Tensor:
+        """``[1, 3]`` device ``[top_k, top_p, temperature]`` for the one live request.
+
+        Read from the InputBatch host mirrors -- no device read -- with the
+        same defaults ``build_sampling_params_tensor`` uses: greedy rows get
+        temperature 0, rows without a top-k get -1, rows without a top-p 1.0.
+        Cached until the request or its values change.
+        """
+        batch = self.input_batch
+        req_id = batch.req_ids[0]
+        top_k = float(batch.top_k_cpu_tensor[0]) if req_id in batch.top_k_reqs else -1.0
+        top_p = float(batch.top_p_cpu_tensor[0]) if req_id in batch.top_p_reqs else 1.0
+        temperature = 0.0 if req_id in batch.greedy_reqs else float(batch.temperature_cpu_tensor[0])
+        key = (req_id, top_k, top_p, temperature)
+        cached = getattr(self, "_single_request_sampling_cache", None)
+        if cached is None or cached[0] != key:
+            tensor = torch.tensor([[top_k, top_p, temperature]], dtype=torch.float32).to(self.device)
+            cached = (key, tensor)
+            self._single_request_sampling_cache = cached
+        return cached[1]
+
     def _can_optimize_single_request_decode(self) -> bool:
         # Only the synchronous, single-batch EngineCore.step consumes a
         # non-None execute_model result in place of the sampling RPC.
@@ -1814,7 +1950,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             and not self.use_async_scheduling
             and self.pipeline_transport is None
             and self.speculative_config is None
-            and not self.on_device_sampling
+            and (not self.on_device_sampling or self.neuron_config.decode_lookahead)
             and not self.neuron_config.enable_structured_outputs
         )
 
@@ -3661,6 +3797,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 )
             else:
                 slot_mapping = block_table.slot_mapping.cpu
+            if getattr(self, "_lookahead_hit", False):
+                continue  # this step's graph already ran from the decode lookahead
             block_table.slot_mapping.gpu = slot_mapping.to(self.device)
 
     # Must match the grad mode encoder warmup compiles in.
@@ -4084,6 +4222,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             Tuple of (input_ids, positions, logit_indices, attention_metadata,
             spec_decode_metadata, rotary_position_ids, mm_kwargs)
         """
+        direct_decode = getattr(self, "_direct_decode", None)
+        self._lookahead_hit = bool(
+            direct_decode is not None
+            and self._tensor_replacer is None
+            and self._target_tensor_capture is None
+            and direct_decode.expects_hit(self)
+        )
         import traceback
 
         try:
@@ -9361,6 +9506,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 Can be logits (for CPU sampling)
                 or sampled token ids (already sampled on device)
         """
+        _ft = _forward_timer()
         # TODO: avoid f-string in production logging as f-strings are evaluated even if
         # the log is not printed
         if not self.use_async_scheduling:
@@ -9372,9 +9518,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
 
         # Move inputs to Neuron device
-        input_ids = input_ids.to(self.device)
-        positions = positions.to(self.device)
-        logits_indices = logits_indices.to(self.device)
+        _ft("entry")
+        # On a decode-lookahead hit this step's graph already ran with the
+        # lookahead's inputs; uploading these would only add copies to the
+        # Neuron stream between two decode graphs.
+        lookahead_hit = getattr(self, "_lookahead_hit", False)
+        if not lookahead_hit:
+            input_ids = input_ids.to(self.device)
+            positions = positions.to(self.device)
+            logits_indices = logits_indices.to(self.device)
+        _ft("h2d_inputs")
         if spec_decode_metadata is not None:
             spec_decode_metadata.cu_num_draft_tokens = (
                 spec_decode_metadata.cu_num_draft_tokens.to(self.device)
@@ -9403,9 +9556,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             sampling_metadata = self.input_batch.sampling_metadata
             num_reqs = self.input_batch.num_reqs
 
-            sampling_params_tensor = build_sampling_params_tensor(
-                sampling_metadata, num_reqs, self.device
-            )
+            if self.single_request_decode and num_reqs == 1:
+                # One request's [top_k, top_p, temperature] are fixed for its
+                # lifetime. Build them from the host mirrors and upload once,
+                # instead of stacking device tensors (and reading top_k back)
+                # on every decode step.
+                sampling_params_tensor = self._single_request_sampling_params()
+            else:
+                sampling_params_tensor = build_sampling_params_tensor(
+                    sampling_metadata, num_reqs, self.device
+                )
 
             # Pad sampling_params to match the decode batch bucket size.
             # block_table rows == padded_num_reqs (1 token per request),
@@ -9426,6 +9586,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
 
             sampling_params_tensor = sampling_params_tensor.to(self.device)
+        _ft("sampling_params")
 
         # Execute model on Neuron device (compiled with vllm_neuron backend)
         model_kwargs = {
@@ -9457,8 +9618,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 device=self.device,
                 step_id=pipeline_step,
             )
-        if rotary_position_ids is not None:
-            model_kwargs["rotary_position_ids"] = rotary_position_ids.to(self.device)
+        if rotary_position_ids is not None and lookahead_hit:
+            model_kwargs["rotary_position_ids"] = rotary_position_ids
+        elif rotary_position_ids is not None:
+            # A blocking upload of a multi-element tensor waits for every
+            # execution already queued on the Neuron stream (single-element
+            # uploads do not); with a decode step queued ahead that stalls the
+            # host for a whole graph. Upload asynchronously and keep the host
+            # source alive until the next step replaces it.
+            self._rotary_upload_source = rotary_position_ids
+            model_kwargs["rotary_position_ids"] = rotary_position_ids.to(
+                self.device, non_blocking=True
+            )
+        _ft("h2d_rotary")
 
         # On-device num_computed_tokens correction (async spec decode only).
         # Provide the previous step's rejection sampler output and the per-
@@ -9551,9 +9723,22 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             and _first_am["max_query_len"] == 1
             and spec_decode_metadata is None
         )
+        _ft("before_call")
         with self._snapshot_capture_context(positions, spec_decode_metadata):
             with model_forward_context(self.vllm_config):
-                model_output = self.model(**model_kwargs)
+                direct_decode = getattr(self, "_direct_decode", None)
+                if (
+                    direct_decode is not None
+                    and is_plain_decode
+                    and self._tensor_replacer is None
+                    and self._target_tensor_capture is None
+                    and len(self.input_batch.req_ids) == 1
+                ):
+                    model_output = direct_decode(self.model, model_kwargs)
+                else:
+                    model_output = self.model(**model_kwargs)
+        _ft("after_call")
+        self._lookahead_hit = False  # set per step by _prepare_model_input only
 
         if self._tensor_replacer is not None:
             set_active_context(None)
@@ -9661,7 +9846,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # Move model_output_tensor (logits or sampled token ids) back to CPU
         if not self.use_async_scheduling:
             model_output_tensor = model_output_tensor.to("cpu")
-
+        _ft("return")
         return model_output_tensor, aux_hidden_states, last_accepted_token
 
     def _has_component_dp(self) -> bool:
