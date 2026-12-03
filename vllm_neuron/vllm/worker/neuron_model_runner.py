@@ -60,10 +60,12 @@ from vllm.v1.outputs import (
     make_empty_encoder_model_runner_output,
 )
 from vllm.v1.sample.metadata import SamplingMetadata
+from vllm.v1.sample.logits_processor import build_logitsprocs
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 from vllm.v1.utils import record_function_or_nullcontext
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
+from vllm_neuron.vllm.worker.host_sampling import host_sampling_reasons
 from vllm_neuron.vllm.worker.input_batch_params import (
     build_input_batch_group_params,
     mla_cache_shape,
@@ -1808,12 +1810,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             vllm_config.model_config, "logprobs_mode", "raw_logprobs"
         )
         self.sampler = Sampler(logprobs_mode=logprobs_mode)
+        # This sampler is always handed CPU logits -- every request without
+        # on-device sampling, and the requests on-device sampling cannot serve
+        # (see _host_sampling_rows) -- so its top-k/top-p filtering must not
+        # dispatch to an accelerator kernel. See _pin_sampler_to_host.
+        _pin_sampler_to_host(self.sampler)
         if not self.on_device_sampling:
-            # This sampler is handed CPU logits, so its top-k/top-p filtering
-            # must not dispatch to an accelerator kernel. See
-            # _pin_sampler_to_host.
-            _pin_sampler_to_host(self.sampler)
             logger.info("Using vLLM CPU sampler")
+        # Logits processors loaded with --logits-processors act on any request,
+        # and only the host sampler runs them.
+        self._custom_logitsprocs: tuple = tuple(
+            getattr(vllm_config.model_config, "logits_processors", None) or ()
+        )
+        self._host_sampling_noted: dict[str, tuple[str, ...]] = {}
 
         # Cache numpy arange for efficient tensor operations
         self.arange_np = np.arange(
@@ -1939,6 +1948,56 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             cached = (key, tensor)
             self._single_request_sampling_cache = cached
         return cached[1]
+
+    def host_sampling_reasons(self, req_id: str) -> tuple[str, ...]:
+        """Why on-device sampling cannot sample ``req_id`` exactly (empty: it can).
+
+        See ``host_sampling.py``. Always empty without on-device sampling,
+        where every request is sampled on the host anyway.
+        """
+        if not self.on_device_sampling:
+            return ()
+        state = self.requests.get(req_id)
+        config = self.neuron_config.on_device_sampling_config
+        return host_sampling_reasons(
+            getattr(state, "sampling_params", None),
+            getattr(config, "max_top_k", 256),
+            custom_logits_processors=bool(getattr(self, "_custom_logitsprocs", ())),
+            device_greedy_only=bool(getattr(config, "all_greedy", False)),
+        )
+
+    def _host_sampling_rows(self, path_unsupported: str | None = None) -> list[int]:
+        """Rows of this batch that vLLM's host sampler must sample.
+
+        ``path_unsupported`` names the execution path when it cannot fall back
+        to the host (asynchronous scheduling, speculative or jump-forward
+        decoding): the requests then keep the on-device token, and a warning
+        names what was not applied, once per request.
+        """
+        if not self.on_device_sampling:
+            return []
+        rows = []
+        noted = self._host_sampling_noted
+        for row, req_id in enumerate(self.input_batch.req_ids):
+            reasons = self.host_sampling_reasons(req_id)
+            if not reasons:
+                continue
+            rows.append(row)
+            if noted.get(req_id) != reasons:
+                if len(noted) > 4096:
+                    noted.clear()
+                noted[req_id] = reasons
+                if path_unsupported is not None:
+                    logger.warning(
+                        "Request %s: on-device sampling with %s cannot apply %s; "
+                        "the request is sampled without them.",
+                        req_id, path_unsupported, ", ".join(reasons),
+                    )
+                else:
+                    logger.debug(
+                        "Request %s is sampled on the host: %s", req_id, ", ".join(reasons)
+                    )
+        return rows
 
     def _can_optimize_single_request_decode(self) -> bool:
         # Only the synchronous, single-batch EngineCore.step consumes a
@@ -11089,6 +11148,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self._tiny_validation_step = step + 1
 
         if self.use_async_scheduling:
+            self._host_sampling_rows("asynchronous scheduling")
             if spec_decode_metadata is not None:
                 # Async spec decode: keep the raw rejection-sampler output
                 # (device tensor [bs, num_spec+1]) as-is. Materialization is
@@ -11104,6 +11164,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # column n_jf.
             jf_tokens_active = getattr(self, "_jf_active_tokens", None)
             if jf_tokens_active and self.on_device_sampling:
+                self._host_sampling_rows("jump-forward decoding")
                 num_reqs = self.input_batch.num_reqs
                 req_ids = self.input_batch.req_ids
                 all_sampled = model_output_tensor.tolist()
@@ -11143,22 +11204,31 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     sampler_output.sampled_token_ids = output_token_ids
             else:
                 output_token_ids = [[x] for x in model_output_tensor.tolist()]
-                # Use gathered logits to compute logprobs via vLLM Sampler
                 logprobs = None
-                if (
-                    self._on_device_logits is not None
-                    and (sampling_metadata.max_num_logprobs or 0) > 0
-                ):
+                # Requests using anything beyond temperature/top-k/top-p
+                # (penalties, min-p, logit bias, seeds, logprobs, ...) are
+                # sampled by vLLM's own sampler from the gathered logits; the
+                # on-device token is discarded for them. Logprobs requests
+                # are among them, so their logprobs describe the emitted token.
+                host_rows = self._host_sampling_rows(
+                    None
+                    if self._on_device_logits is not None
+                    else "a decode graph that returns no logits (--max-logprobs 0)"
+                )
+                if host_rows and self._on_device_logits is not None:
                     logits_cpu = self._logits_for_host_sampler(
                         self._on_device_logits.to("cpu")
                     )
-                    logprobs_output = self.sampler(
+                    host_output = self.sampler(
                         logits=logits_cpu,
                         sampling_metadata=self._sampling_metadata_on(
                             sampling_metadata, logits_cpu.device
                         ),
                     )
-                    logprobs = logprobs_output.logprobs_tensors
+                    host_tokens = host_output.sampled_token_ids.reshape(-1).tolist()
+                    for row in host_rows:
+                        output_token_ids[row] = [host_tokens[row]]
+                    logprobs = host_output.logprobs_tensors
                 sampler_output = SamplerOutput(output_token_ids, logprobs)
             return sampler_output
 
@@ -11166,6 +11236,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         else:
             # On-device rejection sampling
             if self.on_device_sampling:
+                self._host_sampling_rows("speculative decoding")
                 # Model already performed rejection sampling on-device
                 # model_output_tensor: [batch_size, max_spec_len+1] with -1 padding
                 # Parse to list[list[int]] format expected by vLLM
@@ -11768,8 +11839,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             block_sizes=group_params.block_sizes,
             kernel_block_sizes=group_params.kernel_block_sizes,
             max_num_blocks_per_req=group_params.max_num_blocks_per_req,
-            logitsprocs=None,
-            logitsprocs_need_output_token_ids=False,
+            # min-p, logit bias and min-tokens are logits processors in vLLM
+            # v1; without them the sampler silently ignores those parameters.
+            # They run where the sampler runs: on the host.
+            logitsprocs=build_logitsprocs(
+                self.vllm_config,
+                torch.device("cpu"),
+                False,
+                self.is_pooling_model,
+                getattr(self, "_custom_logitsprocs", ()),
+            ),
+            logitsprocs_need_output_token_ids=bool(
+                getattr(self, "_custom_logitsprocs", ())
+            ),
             is_pooling_model=self.is_pooling_model,
         )
         # A new InputBatch brings new block-table buffers, so drop the staging rings and the

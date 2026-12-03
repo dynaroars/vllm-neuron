@@ -81,7 +81,7 @@ class DirectDecodeDispatch:
         self.lookahead_requested = lookahead and runner is not None
         self.lookahead = None  # list of (arg index, kind, group) once validated
         self.pending = None
-        self.stats = {"hits": 0, "launched": 0, "discarded": 0, "skipped": 0}
+        self.stats = {"hits": 0, "launched": 0, "discarded": 0, "skipped": 0, "host_sampled": 0}
         self.state = "capturing"  # -> "bound" | "disabled"
         self._captures: list = []
         self.executor = None
@@ -482,7 +482,7 @@ def _lookahead_methods():
         if queued is not None:
             queued.token = int(host.reshape(-1)[0])
             self.pending = queued
-        steps = self.stats["hits"] + self.stats["skipped"]
+        steps = self.stats["hits"] + self.stats["skipped"] + self.stats["host_sampled"]
         if steps and steps % 1024 == 0:
             logger.info("Decode lookahead stats: %s", self.stats)
         # Further outputs (the gathered logits, kept for logprobs requests) stay on
@@ -500,6 +500,13 @@ def _lookahead_methods():
         max_tokens = getattr(getattr(state, "sampling_params", None), "max_tokens", None)
         produced = len(getattr(state, "output_token_ids", ()) or ())
         nxt = position + 1
+        # A request vLLM's host sampler samples (penalties, seeds, logprobs, ...;
+        # see host_sampling.py) continues with the host's token, not the device's,
+        # so nothing can be queued ahead of it.
+        host_reasons = getattr(runner, "host_sampling_reasons", None)
+        if host_reasons is not None and host_reasons(request):
+            self.stats["host_sampled"] += 1
+            return None
         if (
             (max_tokens is not None and produced + 1 >= max_tokens)
             or nxt + 1 > (getattr(runner, "max_model_len", None) or nxt + 1)
